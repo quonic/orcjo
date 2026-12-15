@@ -616,6 +616,34 @@ Known gaps:
 - Not done yet: warm pools, a least-privilege `orcjo@pve` user, metrics, and other backends
   (plain QEMU, Podman).
 
+## 14. Deployment and runepad cutover (2026-12-15)
+
+- **Proxmox user.** `orcjo@pve`, with token `orcjo@pve!orcjo` (privsep 0: the token has the
+  user's rights), has only these rights:
+  - role `OrcJo` on `/pool/orcjo`: VM.Allocate, VM.Audit, VM.Clone, VM.Config.Options,
+    VM.PowerMgmt, VM.GuestAgent.Audit, VM.GuestAgent.FileWrite. The templates are in the pool too.
+  - `PVEDatastoreUser` on `/storage/local-zfs`.
+  - `PVESDNUser` on `/sdn/zones/localnetwork`.
+  - role `OrcJoNodes` (Sys.Audit) on `/nodes`, to read free memory per node.
+
+  The full cycle works with these rights: clone, tag, start, guest-agent write and destroy.
+  Clones go to pool `orcjo`, so `VM.Allocate` on the pool is enough for new VMIDs.
+- **Service VM.** `orcjo` was made by `deploy/create-vm.sh` (Ubuntu 24.04, 1 GB, 2 vCPU, VLAN 2,
+  `onboot=1`). `deploy/install.sh` installs the binary, config, secrets (`/etc/orcjo/orcjo.env`,
+  mode 0600) and `deploy/orcjo.service` (DynamicUser, sandboxed). The binary built on Fedora
+  runs there: it needs glibc 2.34 at most, and Ubuntu 24.04 has 2.39. The VM cannot resolve the
+  `pveN.spyingwind.com` names either, so the config keeps the `resolve` pin.
+- **Cutover.** The Windows pool also serves `windows-vm`. The persistent runner `win-runner`
+  (Forgejo runner 5) was deleted, and its libvirt VM was shut down with autostart off (it was
+  kept for rollback). The runner went first so that the two never competed for a job.
+  - Because Windows job VMs are new each time, runepad's `C:\ols` cache is whatever the template
+    had at build time. A change to `OLS_VERSION` costs about 30 s per job until template 9200 is
+    rebuilt.
+  - The Windows pool has `max = 1`, the same as `win-runner`.
+- **Forgejo token.** The service uses the same admin token as the spikes. A dedicated token
+  (scope `write:admin` only) would be better, and Forgejo only issues tokens to a password
+  login, so the user has to create it.
+
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/
 [neo]: https://github.com/neodymium6/forgejo-ephemeral-runner
