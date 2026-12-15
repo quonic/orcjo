@@ -1,4 +1,4 @@
-# OrchJo
+# OrcJo
 
 Forgejo runner orchestration for Proxmox
 
