@@ -640,9 +640,9 @@ Known gaps:
     had at build time. A change to `OLS_VERSION` costs about 30 s per job until template 9200 is
     rebuilt.
   - The Windows pool has `max = 1`, the same as `win-runner`.
-- **Forgejo token.** The service uses the same admin token as the spikes. A dedicated token
-  (scope `write:admin` only) would be better, and Forgejo only issues tokens to a password
-  login, so the user has to create it.
+- **Forgejo token.** The service has a dedicated token with scope `write:admin` only. The user
+  created it, because Forgejo issues tokens only to a password login. The admin token used by
+  the spikes is no longer on the service VM.
 
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/
