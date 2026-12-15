@@ -1,0 +1,21 @@
+#cloud-config
+# OrcJo Ubuntu 24.04 template build (vendor data). Used once while building the template;
+# the template itself carries no credentials. Clones get their runner token later through
+# the QEMU guest agent (file-write), then OrcJo starts `forgejo-runner one-job` (exec).
+package_update: true
+packages:
+  - qemu-guest-agent
+  - git
+  - curl
+  - ca-certificates
+  - jq
+write_files:
+  - path: /etc/orcjo/runner-version
+    content: "13.3.0\n"
+runcmd:
+  - [systemctl, enable, --now, qemu-guest-agent]
+  - [curl, -fsSL, --retry, "3", -o, /usr/local/bin/forgejo-runner, "https://code.forgejo.org/forgejo/runner/releases/download/v13.3.0/forgejo-runner-13.3.0-linux-amd64"]
+  - [sh, -c, "echo '29c95bf65db9444abdd08851c46c26fd81fc6849033d2b055cadcedb1014c5de  /usr/local/bin/forgejo-runner' | sha256sum -c - && chmod 0755 /usr/local/bin/forgejo-runner"]
+  - [useradd, --create-home, --shell, /bin/bash, runner]
+  - [install, -d, -o, runner, -g, runner, -m, "0700", /home/runner/work, /run/orcjo]
+  - [touch, /etc/orcjo/template-ready]

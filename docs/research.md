@@ -1,0 +1,588 @@
+# OrcJo research: ephemeral Forgejo runners on VMs and containers
+
+Status: research notes, 2026-12-15. Forgejo is at v17.0.x (LTS v15.0.x); Forgejo Runner at v13.3.0.
+
+## TL;DR
+
+- **Forgejo already has the building blocks** (since v15.0): an HTTP API to create *ephemeral*
+  runners in any scope, an API to list *waiting jobs* filtered by labels, and
+  `forgejo-runner one-job --handle <h>` to bind a runner to one specific job attempt.
+  OrcJo does not need to fake anything. It is a reconcile loop over two APIs.
+- **Not OAuth2, and webhooks only as an accelerator.** Use a personal access token of a
+  dedicated (admin) service account and **poll** the jobs API. Forgejo 17 added workflow/job
+  webhooks, but polling is the documented, reliable source of truth; a webhook can only
+  "poke" the loop to poll sooner.
+- **Proxmox is not the wrong choice**, especially for Windows: linked clones from a template
+  plus the QEMU guest agent via the PVE API cover the whole lifecycle. But put it behind a
+  provider interface so plain QEMU/KVM and Podman are peers, not afterthoughts.
+- **Windows Server 2025 is feasible but is the riskiest part.** Forgejo publishes **no Windows
+  runner binary**; it cross-compiles cleanly (verified: `GOOS=windows go build` of v13.3.0
+  produced a PE32+ exe), and the `host` backend has Windows-aware code (Path var, pwsh →
+  powershell fallback), but it is untested by us.
+- **Odin is a good fit** for the recommended design: libcurl (vendor package, system
+  libcurl 8.21 with unix-socket support) + `core:encoding/json` + `core:net`/`core:nbio` are
+  all that is needed. No third-party Odin packages required.
+
+## 1. The Forgejo side
+
+### 1.1 APIs we need (verified against Forgejo's swagger, 18.0-dev)
+
+Identical endpoint sets exist in four scopes. `{scope}` is one of
+`admin` (global), `orgs/{org}`, `repos/{owner}/{repo}`, `user`:
+
+| Purpose | Method + path |
+|---|---|
+| List waiting/running jobs | `GET /api/v1/{scope}/actions/runners/jobs?labels=a,b,c` |
+| Create runner | `POST /api/v1/{scope}/actions/runners` body `{"name","description","ephemeral":true}` → `{"id","uuid","token"}` |
+| Get runner | `GET /api/v1/{scope}/actions/runners/{runner_id}` |
+| Delete runner | `DELETE /api/v1/{scope}/actions/runners/{runner_id}` |
+| List runners | `GET /api/v1/{scope}/actions/runners?visible=&page=&limit=` |
+
+Job objects (`ActionRunJob`): `id, attempt, handle, run_id, repo_id, owner_id, name, needs,
+runs_on[], status, task_id, html_url, steps`.
+
+Important semantics (from Forgejo docs and the [autoscaling write-up][aahlenst]):
+
+- **Scope inheritance:** the admin (global) jobs list includes jobs from org/user/repo scopes.
+  A global ephemeral runner can take any job.
+- **Label filter is a superset match:** the `labels` query must contain *every* label in a
+  job's `runs-on`, otherwise the job is filtered out. Query with the union of all labels a
+  pool offers, then match each job to a pool locally (`job.runs_on ⊆ pool.labels`).
+- **Only "active" jobs are listed** (not jobs blocked by a concurrency group), but
+  `status: waiting` does not guarantee the job is ready ([forgejo#10259]). Hence the runner
+  must use `--wait`.
+- **`handle` identifies one attempt** of a job; `id` is stable across re-runs. Use `handle`.
+- **`--handle` only works reliably if every runner for those labels uses it**; a normal
+  runner can take the job first. OrcJo should own all runners for its labels.
+- **Ephemeral runners** get at most one job and are auto-removed after it. A runner that
+  never gets a job lingers. Forgejo has no timeout for this, so OrcJo must `DELETE` it
+  on its own timeout.
+- **Runner labels are not set at registration** via the API. The runner announces them
+  (`one-job --label name:scheme`).
+
+### 1.2 How the runner inside a VM gets started
+
+```
+forgejo-runner one-job \
+  --url https://forgejo.example \
+  --uuid <uuid from POST> \
+  --token-url file:/run/orcjo/token \
+  --label windows-2025:host \
+  --handle <job.handle> \
+  --wait
+```
+
+`--token-url` **only accepts `file:` URLs** (checked in source: `ResolveSecretURL`), so
+OrcJo has to put the token *into* the guest. Options:
+
+1. **QEMU guest agent** (`guest-file-write` + `guest-exec`): works for Linux and Windows,
+   needs no network path from guest to OrcJo, and allows warm pools (see §3.3). **Recommended.**
+2. cloud-init / cloudbase-init user-data: works, but bakes the credential into a config drive
+   at clone time and rules out warm pools.
+3. SSH/WinRM: needs guest networking + host keys; more moving parts.
+
+### 1.3 Authentication: OAuth2 vs webhook vs token
+
+| Option | Verdict |
+|---|---|
+| OAuth2 application | **No.** OAuth2 in Forgejo is for users signing in / delegating to an app. A daemon ends up holding a user token anyway, with an extra consent flow and refresh handling. |
+| Webhook | **Optional accelerator only.** Forgejo 17 added workflow/job status webhooks ([release coverage][fj17]), but semantics are still settling (e.g. [forgejo#13801]: run webhook fires for cancelled runs as failures). Webhooks also have to be configured per repo/org (or system-wide by an admin), and a lost delivery means a stuck job. Use it only to trigger an immediate poll. |
+| Personal access token (PAT) of a service account | **Yes.** Forgejo has no runner-only or org-level tokens, so the token has full power within its scope. Store it like a root credential. |
+
+Token scopes per runner scope (to be confirmed on your instance):
+global → `write:admin` (account must be site admin); org → `write:organization`;
+repo → `write:repository`; user → `write:user`.
+
+**Global vs org vs repo runners:** because the global jobs list already includes every
+scope, *global runners cover everything*. Org/repo pools are still useful as trust
+boundaries (e.g. a pool on a different Proxmox node/network for one org, or a repo-only
+Windows pool). Model it as a `scope` field on each pool; the code path is identical except
+for the URL prefix.
+
+**Minimum versions:** Forgejo ≥ 15.0 (ephemeral API, `--handle`), Forgejo Runner ≥ 12.8
+(API-created runners); runner ≥ 13.x for the plugin protocol (§2, option B). Webhook poke
+needs Forgejo ≥ 17.
+
+## 2. Two architectures
+
+### Option A: external orchestrator; runner runs inside the guest (recommended)
+
+```
+             poll jobs / create+delete runners (PAT)
+  Forgejo  <------------------------------------------  OrcJo (Odin daemon)
+     ^                                                     |
+     | runner protocol (job, logs)                         | provider API
+     |                                                     v
+  [ VM/CT: forgejo-runner one-job --handle h ]  <---  Proxmox | QEMU | Podman
+         (token pushed in via guest agent)
+```
+
+- Uses only stable, documented REST APIs on both sides. Plain JSON over HTTP, a good fit
+  for Odin + libcurl.
+- The guest runs the runner with the `host` backend. Inside a throwaway VM, that gives
+  full isolation for the job, but the job can read the runner token. Ephemeral mode limits
+  what a stolen token can do to that one job.
+- Linux guests may instead use the `docker://` backend inside the VM if you want
+  container-image jobs.
+- Cost: a runner binary + toolchain in every template; boot latency per job (mitigated by
+  warm pools).
+
+### Option B: runner backend plugin (watch, don't build first)
+
+Forgejo Runner v13 (present in your installed v13.2.1) has an **alpha gRPC "BackendPlugin"
+protocol** (`act/plugin/proto/v1alpha/plugin.proto`, MIT-licensed): `Capabilities, Create,
+Start, Exec (streaming), CopyIn/CopyOut (tar), Remove`. A label like
+`win:orcjo://win2025` routes a job to a plugin at `unix:///path` or `host:port`, configured
+under `plugins:` in the runner config. `CreateResponse` explicitly supports Windows
+(`path_separator`, `environment_case_insensitive`, `os`, `arch`).
+
+- Pro: no runner binary or Forgejo credential ever enters the guest. The runner stays on a
+  trusted Linux host, and the plugin just provisions VMs and executes commands.
+- Con: the protocol is **alpha and may change incompatibly**. It needs gRPC (HTTP/2 +
+  protobuf), which is heavy in Odin (you would bind nghttp2 and hand-roll protobuf). Go is the
+  natural language for it. Streaming `Exec` into a Windows VM needs SSH/WinRM; the
+  guest agent's `guest-exec` is poll-based, not streaming.
+- Verdict: design OrcJo's provider layer so a plugin front-end could be added later,
+  but ship Option A first.
+
+## 3. Execution providers
+
+A small internal interface keeps backends interchangeable:
+
+```
+provision(pool) -> instance   // clone/boot or create container
+ready(instance) -> bool       // guest agent ping / container running
+deliver(instance, files, cmd) // write token file, start one-job
+state(instance) -> running | exited | gone
+destroy(instance)
+list_owned() -> []instance     // for crash recovery (tagged resources)
+```
+
+### 3.1 Proxmox VE (REST, `Authorization: PVEAPIToken=user@realm!tokenid=secret`)
+
+| Step | Endpoint |
+|---|---|
+| Next VMID | `GET /api2/json/cluster/nextid` |
+| Linked clone of template | `POST /nodes/{node}/qemu/{tpl}/clone` `newid, name, full=0, pool, description` |
+| Wait for task | `GET /nodes/{node}/tasks/{upid}/status` |
+| Tag for ownership/recovery | `PUT /nodes/{node}/qemu/{vmid}/config` `tags=orcjo;pool-x` |
+| Start | `POST /nodes/{node}/qemu/{vmid}/status/start` |
+| Guest agent ready | `POST /nodes/{node}/qemu/{vmid}/agent/ping` |
+| Push token | `POST /nodes/{node}/qemu/{vmid}/agent/file-write` `file, content` |
+| Run runner | `POST /nodes/{node}/qemu/{vmid}/agent/exec` `command[]` → pid; `GET .../agent/exec-status?pid=` |
+| Destroy | `POST .../status/stop` then `DELETE /nodes/{node}/qemu/{vmid}?purge=1&destroy-unreferenced-disks=1` |
+| Linux containers | `/nodes/{node}/lxc/...` (clone/start/delete); PVE 9.1 can create LXC from OCI images (tech preview) |
+
+Notes: linked clones need thin storage (LVM-thin, ZFS, Ceph, qcow2 on dir). There are reports
+that templates created *via API* in one call didn't support linked clones; convert the
+template separately ([PVE forum][pve-linked]). The API token needs `VM.Clone,
+VM.Allocate, VM.Config.*, VM.PowerMgmt, VM.Audit, Datastore.AllocateSpace` plus the PVE 9
+guest-agent privileges `VM.GuestAgent.Audit` (ping), `VM.GuestAgent.FileWrite` (token
+delivery) and `VM.GuestAgent.Unrestricted` (`agent/exec`) on the target pool/storage. Make a dedicated pool and grant only on it.
+
+The CCCHH project [forgejo-runner-pve-ubuntu-latest][ccchh] is a useful reference for building
+a GitHub-runner-image-compatible Ubuntu template for PVE (Packer + `qm guest exec` to
+register). Theirs are long-lived runners, not ephemeral.
+
+### 3.2 Direct QEMU/KVM (no libvirt)
+
+- Instant linked clone: `qemu-img create -f qcow2 -b tpl.qcow2 -F qcow2 job.qcow2`.
+- Control over unix sockets with JSON: **QMP** (`-qmp unix:...`) for power/status and **QGA**
+  (`-chardev socket,...` + `virtserialport org.qemu.guest_agent.0`) for file-write/exec. Same
+  guest-agent protocol as Proxmox uses, so the guest-side setup is shared.
+- Big latency win available: **boot the template once, save RAM state, and start each job
+  from it** (`-incoming "exec:cat state"` or `loadvm` on an internal snapshot) for
+  second-scale "boots", even for Windows. Caveats: clock and DHCP lease resync after
+  restore. Use a host-only/NAT network per VM, and run `w32tm /resync` (or chrony) after
+  resume.
+- libvirt is optional. `virsh`/libvirt add XML and a daemon but no capability we need.
+  Skip it initially.
+
+### 3.3 Podman (libpod REST over `unix:///run/user/$UID/podman/podman.sock`)
+
+- libcurl `CURLOPT_UNIX_SOCKET_PATH` (present in Odin's vendor curl) talks to it directly.
+- Run `forgejo-runner one-job` in a fresh container per job, with the token passed as a
+  podman secret / bind-mounted file. Good for trusted Linux workloads. Weaker isolation
+  than a VM; for untrusted code, prefer VMs (or rootless podman + no nested container access).
+- Note the runner's own `docker://` backend can also point at the podman socket. That is the
+  simplest possible "Linux pool": an orchestrated `one-job` process on the host, one
+  container per job.
+
+### 3.4 Warm pools
+
+For each pool, keep `N` instances booted **without credentials**. When a job appears, the only
+critical-path work is `POST runner` + `file-write` + `exec`, i.e. about a second. Because the
+token goes in via the guest agent *after* boot, this works for Windows and Linux alike.
+Replenish in the background. This matters most for Windows (cold boot of a linked clone is
+roughly 30–90 s, plus 1–3 min if the template is sysprepped).
+
+## 4. Windows Server 2025 guests
+
+- **Runner binary:** build it yourself (`GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build`;
+  verified to compile for v13.3.0, ~34 MB). No official releases; a community build exists
+  (`Crown0815/forgejo-runner-windows`, unverified). Running on the `host` backend under Windows is the
+  #1 thing to spike.
+- **Template contents:** virtio-win drivers + **qemu-guest-agent** (from virtio-win ISO),
+  Git for Windows, Node.js LTS (required for JS actions like `actions/checkout`), PowerShell 7
+  (`pwsh`; the runner falls back to `powershell`), your toolchains (VS Build Tools, etc.).
+  Disable automatic Windows Update reboots and Defender-scan the workdir less aggressively.
+- **PVE settings:** OS type `win11` (used for 2025), q35, OVMF/UEFI, VirtIO SCSI, VirtIO net.
+- **Sysprep:** for throwaway, non-domain-joined VMs, skipping sysprep is common and saves
+  minutes per boot. Duplicate SIDs don't matter if the VM never joins a domain. If you need
+  unique hostnames, set them through the guest agent.
+- **Licensing:** evaluation media expires (180 days). Plan template rebuilds (Packer) or
+  use properly licensed media. Datacenter edition licensing of the host's cores covers
+  unlimited VMs on that host. Check your licensing situation; it is outside this project's scope.
+- **Build the template with Packer** (`proxmox-iso` builder or QEMU builder) so it is
+  reproducible. Community Packer templates for WS2019/2022/2025 on PVE exist
+  ([PVE forum][pve-packer]).
+
+## 5. Prior art
+
+| Project | What | Relevance |
+|---|---|---|
+| [KEDA Forgejo scaler][keda] | K8s ScaledJob per pending job, runs `one-job` | Same polling idea, K8s-only |
+| [neodymium6/forgejo-ephemeral-runner][neo] | K8s controller: poll jobs API → create ephemeral runner → Pod with `one-job --handle` → cleanup | **Closest to OrcJo's design**; read its timeouts/cleanup logic |
+| [ultimaterex/forgejo-runner-k8s][ultimaterex] | KEDA-based | K8s-only |
+| [GARM][garm] | Mature runner manager for GitHub + **Gitea** with pluggable providers (LXD, Incus, OpenStack, K8s, clouds) | No Proxmox provider, Forgejo untested, Go. A Forgejo-ephemeral-API-native tool is simpler |
+| Runner PR [#1382][fc] | Firecracker backend prototype | Plugin-style direction (Option B) |
+
+Nobody appears to have built a Proxmox/QEMU + Windows ephemeral orchestrator for Forgejo yet.
+
+## 6. Proposed OrcJo design (Option A)
+
+**Reconcile loop** (every ~5 s, or immediately on webhook poke):
+
+1. For each configured scope: `GET {scope}/actions/runners/jobs?labels=<union of pool labels>`.
+2. For each `waiting` job whose `handle` is not yet assigned, pick the first pool with
+   `runs_on ⊆ pool.labels` and free capacity.
+3. `POST {scope}/actions/runners {"name":"orcjo-<pool>-<short>","ephemeral":true}` → id/uuid/token.
+4. Take a warm instance (or provision one), push the token file, exec `one-job --handle ...
+   --wait`, and append `; shutdown` so the guest powers off when the job ends.
+5. Watch: when the instance is stopped/exited, destroy it, then `DELETE` the runner (harmless if
+   Forgejo already removed it).
+6. Timeouts: boot (e.g. 5 min), assignment (job vanished or taken by someone else, e.g. 10
+   min), max job duration (per pool). On timeout: destroy instance + delete runner.
+
+**Stateless crash recovery:** encode ownership in the resources themselves. Use the Proxmox tag
+`orcjo`, a VM description/QEMU pidfile metadata with `{pool, handle, runner_id}`, and runner
+names prefixed `orcjo-`. On startup, list both sides and reconcile, so no database is needed.
+
+**Config sketch** (INI/JSON; Odin has `core:encoding/ini` and `json`):
+
+```ini
+[forgejo]
+url = https://forgejo.example
+token_file = /etc/orcjo/forgejo.token
+poll_interval = 5s
+
+[provider.pve1]
+type = proxmox
+url = https://pve1:8006
+node = pve1
+token_id_env = PROXMOX_TOKEN_ID
+token_secret_env = PROXMOX_TOKEN_SECRET
+pool = orcjo
+
+[pool.win2025]
+provider = pve1
+scope = global                ; or org:myorg / repo:owner/name
+template = 9000
+labels = windows-2025:host,windows-latest:host
+max = 2
+warm = 1
+runner_path = C:\orcjo\forgejo-runner.exe
+token_path = C:\orcjo\token
+
+[pool.linux-podman]
+provider = podman-local
+scope = global
+image = code.forgejo.org/forgejo/runner:13
+labels = docker:docker://node:lts,ubuntu-latest:docker://node:lts
+max = 8
+```
+
+**Odin dependency budget:** `vendor:curl` (HTTP client for Forgejo, PVE, and Podman over unix
+socket), `core:encoding/json`, `core:encoding/ini`, `core:net` + `core:sys/posix` (QMP/QGA unix
+sockets; tiny HTTP/1.1 listener for webhook + `/metrics`), `core:thread`/`core:nbio`. That is
+zero third-party packages. Note that Proxmox's TLS cert is usually self-signed, so support
+`CURLOPT_CAINFO` with a pinned CA rather than disabling verification.
+
+## 7. Spikes, in order of risk
+
+1. **Windows host-mode runner:** in a WS2025 VM, run the self-built `forgejo-runner.exe one-job`
+   against your Forgejo with a manually API-created ephemeral runner; run a workflow using
+   `actions/checkout`, `pwsh`, and a cache/artifact step.
+2. **Proxmox happy path by hand** (curl): linked clone → start → `agent/ping` → `file-write` →
+   `exec` → shutdown → delete. Measure clone+boot time for Linux and Windows templates.
+3. **Forgejo API by hand:** create global ephemeral runner, list jobs with labels, confirm
+   `--handle` binding and auto-removal, confirm the PAT scopes needed on your instance.
+4. **Warm pool:** confirm a booted-but-idle VM can receive a token late and pick up its
+   assigned job; measure end-to-end queue latency.
+5. (Later) direct-QEMU provider with RAM-state restore; Podman provider.
+
+## 8. Target environment and what it implies
+
+| Fact | Value |
+|---|---|
+| Forgejo | 17 |
+| Proxmox | 3-node cluster `pve1`, `pve2`, `pve3`; API at `https://pve1.spyingwind.com:8006/` |
+| Storage | ZFS (local per node) |
+| OrcJo host | a VM on the Proxmox cluster |
+| Trust | PRs only from the owner and trusted friends, for now |
+
+**Forgejo 17:** every API in §1 is available, and so are the job webhooks. Plan: poll every
+~5–10 s, and register an optional system/org webhook that only triggers an immediate poll.
+
+**ZFS is local storage, so linked clones stay on one node.** A PVE linked clone on ZFS is a
+`zfs clone` of the template's snapshot. That is instant and thin, but only on the **same node
+and same storage** as the template. Consequences:
+
+- Keep **one template per node** for each image (e.g. `win2025` = VMID 9000 on pve1, 9001 on
+  pve2, 9002 on pve3). Build the image once (Packer), then restore/copy it to each node and
+  convert it to a template there. Pool config maps `node → template VMID`.
+- OrcJo's scheduler picks a node by free RAM/CPU (`GET /cluster/resources?type=node`)
+  and clones from that node's template. Never clone across nodes. That would be a full copy.
+- Any node's API proxies requests for every other node (`/nodes/pve2/...` via pve1). Still
+  configure all three API URLs so OrcJo survives pve1 being down.
+
+**OrcJo as a VM in the same cluster:**
+
+- Guest-agent delivery needs no network path from OrcJo to job VMs. Only OrcJo → PVE API
+  (8006) and OrcJo → Forgejo are required.
+- Job VMs need outbound access to Forgejo (the runner talks to Forgejo directly) and
+  usually to the internet. Put them on a dedicated **PVE SDN zone/VNet or VLAN** that can't
+  reach the LAN or the OrcJo VM. This matters once untrusted PRs are possible.
+- OrcJo must only touch resources it owns: the PVE pool `orcjo` **and** the tag `orcjo`. Its
+  own VM stays outside that pool.
+- The direct-QEMU provider is not needed in production (it would mean nested virtualization).
+  Keep it as a dev/test backend for this workstation, or drop it.
+
+**Trust model, now and later:**
+
+- Now (trusted contributors): unprivileged **LXC pools** on ZFS (instant clones, ~1–2 s start)
+  or Podman are fine for Linux jobs. VMs are needed only for Windows and for jobs that need
+  Docker/KVM inside.
+- If OrcJo is published or used for untrusted PRs: each pool gets a `trust` level, and
+  untrusted labels map only to VM pools on the isolated network. Require maintainer approval
+  before workflows from forks run.
+
+**Proxmox credentials:** the token in `.env` belongs to `root@pam`. Before OrcJo runs
+unattended, create a dedicated user (e.g. `orcjo@pve`) with a privilege-separated API token.
+Grant a custom role only on `/pool/orcjo`, the ZFS storage, the template VMIDs and the SDN
+zone. Root tokens are fine for the manual spikes below.
+
+**Connectivity / TLS:** the nodes serve **Let's Encrypt** certificates for
+`pveN.spyingwind.com` (no IP SANs). OrcJo must connect by hostname with normal CA
+verification. With an IP URL, verification fails, so map name → IP (curl `--resolve` /
+`CURLOPT_RESOLVE`) when DNS isn't available. The dev workstation currently can't resolve
+the `pveN` names, although `git.spyingwind.com` resolves publicly.
+
+### 8.1 Observed state (read-only probe, 2026-12-15)
+
+- **PVE 9.3.1**, cluster `home1`, quorate. pve1 192.168.1.17, pve2 192.168.1.20,
+  pve3 192.168.1.245. Each node has 16 vCPU and 64 GB RAM; pve1 has ~29 GB in use,
+  pve2/pve3 ~10–12 GB.
+- Storage: `local-zfs` (zfspool `rpool/data`, images+rootdir) and `local` (dir: iso,
+  vztmpl, snippets, backup) on every node. No shared storage. SDN: none configured.
+- Network: one VLAN-aware `vmbr0` per node. The existing template uses VLAN tag 2.
+- Existing pools: Development, GameServers, Monitoring, Test. **No `orcjo` pool yet.**
+- Templates: **999 `ubuntu-noble-cloudinit` on pve1** (agent enabled, cloud-init, 3.5 GB disk,
+  VLAN 2). 111 `win11-image` (pve1) and 109 `server22-image` (pve3) also exist.
+- ISOs: Windows Server **2022**, 2016, 2012 R2 and 2008, Win10/11, and `virtio-win.iso`.
+  **No Windows Server 2025 ISO** on any node yet.
+- The Forgejo server itself is VM 103 on pve1, and the PVE token can see and act on it.
+  That is one more reason for OrcJo to be fenced to its own pool + tag + a
+  least-privilege user.
+- **Forgejo 17.0.2.** The token's user is a site admin. One existing *non-ephemeral*
+  global runner: `win-runner` (v13.2.1, label `windows-vm`). OrcJo pools must use
+  **different labels** (e.g. `orcjo-win2025`, `orcjo-ubuntu-24.04`), because `--handle`
+  binding only works when no other runner can grab the same jobs (§1.1). The jobs
+  list was empty at probe time.
+
+## 9. Revised first spikes
+
+1. Forgejo (from anywhere): create a global ephemeral runner via API, list jobs, run
+   `one-job --handle` on a Linux box, confirm auto-removal. Confirm the PAT scopes.
+2. PVE by hand with curl: Ubuntu template on pve1 → linked clone → start → `agent/ping` →
+   `agent/file-write` → `agent/exec one-job` → shutdown → delete. Time each step.
+3. Same flow with an unprivileged LXC template (`/nodes/{node}/lxc/{id}/clone`), with the
+   token pushed via `pct push`-equivalent (the API has no file-write for LXC, so that path
+   needs an exec mechanism: SSH to the node, or bake a small fetch-once token server
+   into OrcJo on the isolated network).
+4. Windows Server 2025 template + self-built `forgejo-runner.exe`: run a real workflow.
+5. Template-per-node replication and the node scheduler.
+
+## 10. Spike 1+2 results: Linux ephemeral runner on PVE (2026-12-15) ✅
+
+Scripts: [`spikes/lib.sh`](../spikes/lib.sh), [`spikes/ubuntu-template/`](../spikes/ubuntu-template/)
+(template build), [`spikes/run-job.sh`](../spikes/run-job.sh) (one job, end to end).
+Test repo: `quonic/orcjo-test` (private), workflow `runs-on: orcjo-ubuntu-24.04`.
+
+**Timeline of one job** (template 9100 on pve3, linked clone, 2 vCPU / 4 GB):
+
+| t | step |
+|---|---|
+| 0 s | `GET /admin/actions/runners/jobs?labels=orcjo-ubuntu-24.04` → job with `handle` |
+| 0 s | `POST /admin/actions/runners {"ephemeral":true}` → id/uuid/token |
+| 2 s | ZFS linked clone done |
+| 4 s | VM started |
+| 16 s | guest agent answers (≈12 s boot) |
+| 19 s | token written (`agent/file-write`), `one-job --handle … --wait` started (`agent/exec` + `systemd-run`) |
+| 25 s | job finished, guest powered itself off |
+| 30 s | VM destroyed. **Forgejo had already removed the ephemeral runner.** |
+
+Job log confirms it ran in the clone (`Runner … v13.3.0 received task`, `Ubuntu 24.04.5`,
+`🏁 Job succeeded`). **Queue-to-running ≈ 19 s with a cold clone**; a warm pool would cut
+that to about 3 s.
+
+**Findings:**
+
+1. **Stock Ubuntu cloud images lack `qemu-guest-agent`.** OrcJo needs its own template.
+   It is built from template 999 with a cloud-init *vendor snippet* (agent, git, jq, the
+   checksum-verified `forgejo-runner` 13.3.0, `runner` user). Then `cloud-init clean
+   --machine-id`, then convert to template. The build takes ≈ 2 min.
+2. **The PVE API cannot upload snippets** (`content=snippets` is not an upload type). Template
+   builds need a shell on the node (scp to `/var/lib/vz/snippets/`), or a guest-agent-less
+   alternative. That is acceptable for an admin-time build step; the job loop itself is pure API.
+3. **pve1 and pve2 cannot currently give new VMs a working VLAN 2 network.** They run the
+   VLAN-aware `vmbr0` *and* a legacy `vmbr0v2` bridge on `enp2s0.2` (still used by running
+   VMs 103 Forgejo, 126, and 120). The `enp2s0.2` sub-interface swallows inbound VLAN 2
+   frames, so a newly started VM sends DHCP discovers, the offers from `192.168.2.1` arrive
+   on `enp2s0`, and the VM's tap transmits nothing. pve3 has no legacy bridge and works.
+   Fix (the user's call, with a maintenance window): restart/migrate the VMs on `vmbr0v2` so
+   they re-attach to the VLAN-aware bridge, then remove `enp2s0.2`/`vmbr0v2`. Until then,
+   OrcJo pools must use **pve3 only**.
+4. **VLAN 2 = `192.168.2.0/24`, DHCP/gateway `192.168.2.1`.** The PVE cloud-init network config
+   copies the host's resolver (`192.168.1.1`, `search spyingwind.com`) into guests. It
+   worked here, but setting `nameserver`/`searchdomain` on the template explicitly is better.
+5. **Forgejo token scopes:** `read:admin` was enough to *list* jobs and runners; **creating/
+   deleting runners needs `write:admin`**. Creating the test repo needed `write:user`
+   (spike-only). OrcJo in production: `write:admin` (+ `read:admin`).
+6. **`--handle` binding and ephemeral auto-removal work as documented** on Forgejo 17.0.2 +
+   runner 13.3.0. OrcJo's `DELETE` after the job is just a safety net. Forgejo returns 404
+   because the runner is already gone.
+7. **VM name becomes the guest hostname.** Labels with dots (`ubuntu-24.04`) truncated it.
+   Sanitize names (`[a-z0-9-]`).
+8. Bug found in our own helper: `curl … | python` without `pipefail` hid an HTTP 500 and made
+   a failed agent ping look like success. The Odin implementation must check HTTP status
+   *and* the PVE `data`/`message` fields explicitly.
+
+## 11. Windows plan (from the existing `runepad` VM)
+
+The current Windows runner (`win-runner`, label `windows-vm`) is a persistent libvirt VM on the
+dev workstation, built by `~/Projects/runepad/tools/vm/windows/` (`vm.sh`, `autounattend.xml.in`,
+`setup.ps1`, `provision.ps1`, `build-runner.sh`). It already shows that **`forgejo-runner`
+v13.2.1 cross-compiled for Windows works in host mode** on Windows Server 2025, so §7 spike 1 is
+largely de-risked. It may be decommissioned once OrcJo replaces it.
+
+Key constraint it reveals: **runepad's Windows jobs need an interactive desktop session**
+(tests open windows). That rules out starting the runner via `agent/exec`, because qemu-ga runs
+as SYSTEM in session 0. Design instead:
+
+- The template auto-logs on as Administrator (as runepad's `setup.ps1` does). A **logon
+  scheduled task** (interactive, highest privileges) runs an OrcJo bootstrap script that
+  **waits for a mailbox**: `C:\orcjo\job.json` (`url`, `uuid`, `label`, `handle`) +
+  `C:\orcjo\token`.
+- OrcJo delivers both with `agent/file-write` (works from session 0; only *starting* the
+  runner has to happen in the user session), then the task runs
+  `forgejo-runner.exe one-job --token-url file:///C:/orcjo/token --handle … --wait`, deletes
+  the token, and runs `shutdown /s /t 0`.
+- The same mailbox pattern also works for Linux (a systemd path unit) and for warm pools: the
+  VM idles at the mailbox until a job is assigned.
+
+Template build on PVE, adapted from `vm.sh create`:
+
+1. Upload `~/iso/Windows-Server-2025-Eval.iso` (8.2 GB) and the pinned `virtio-win-0.1.302.iso`
+   to `pve3:local` (API upload, `content=iso`). Build the unattend ISO (autounattend +
+   `setup.ps1` + SSH key + password) locally with `xorriso`, upload it, and delete it after
+   the install (it holds the password).
+2. Create the VM via API: `ostype=win11`, q35, OVMF (`efidisk0`, pre-enrolled keys off as in
+   runepad), `tpmstate0` v2.0, `cpu=host`, virtio-scsi + virtio-net on VLAN 2, `agent=1`,
+   8 vCPU / 16 GB, 120 GB on `local-zfs`.
+3. Unattended install. Additions to runepad's scripts: install **qemu-guest-agent** from the
+   virtio-win ISO (`guest-agent\qemu-ga-x86_64.msi`) and the virtio guest tools, and register
+   the **OrcJo mailbox task** instead of the persistent `daemon` task.
+4. Provision over SSH as today (Git, Node.js, VS Build Tools, Odin, ols, runner exe).
+   Toolchain contents stay runepad-specific, which suggests per-repo/per-pool Windows templates.
+5. Shut down → convert to template. Rebuild before the 180-day evaluation expiry (clones
+   inherit the template's install date).
+
+Capacity: at 8 vCPU / 16 GB per Windows job, each 16-core / 64 GB node fits about 2 Windows
+jobs alongside its normal load. Start with `max = 1–2` on pve3.
+
+Cut-over: OrcJo's Windows pool advertises **`windows-vm`** (the label runepad's `windows.yml`,
+`release.yml` and `nightly.yml` already use) only *after* `win-runner` is deleted from Forgejo
+(`DELETE /admin/actions/runners/5`) and the libvirt VM is shut down. Two runners on one label
+would break `--handle` binding (§1.1).
+
+## 12. Spike 3 results: Windows Server 2025 ephemeral runner on PVE (2026-12-15) ✅
+
+Prerequisite fixed by the owner: pve1/pve2 rebooted, so the legacy `vmbr0v2`/`enp2s0.2` are gone
+and all three nodes now have only the VLAN-aware `vmbr0` (finding 3 in §10 is resolved).
+
+Scripts: [`spikes/windows-template/`](../spikes/windows-template/) (`build.sh create|provision|finalize`,
+`autounattend.xml.in`, `setup.ps1`, `bootstrap.ps1`, `install-orcjo.ps1`),
+[`spikes/run-job-windows.sh`](../spikes/run-job-windows.sh), [`spikes/screenshot.sh`](../spikes/screenshot.sh)
+(QEMU `screendump` via the node, for watching unattended installs).
+
+**Template 9200 `orcjo-win2025` on pve3** (8 vCPU, 16 GB, 120 GB ZFS, OVMF, TPM 2.0, q35,
+virtio-scsi-single, VLAN 2, agent on):
+
+| stage | time | notes |
+|---|---|---|
+| ISO upload to pve3 (rsync) | ~75 s | 8.2 GB at ~115 MB/s; SHA-256 checked on both ends |
+| `create`: unattended install + first-logon setup | ~8 min | guest agent up at 470 s, SSH at 489 s |
+| `provision`: runepad toolchain + runner + mailbox task | ~20 min | VS Build Tools dominate; Odin + ols built |
+| `finalize` → template | 6 s | |
+
+Changes vs runepad's libvirt build: `vioscsi` driver paths (PVE uses virtio-scsi, runepad used
+virtio-blk), `virtio-win-gt-x64.msi` + `qemu-ga-x86_64.msi` at first logon, OrcJo's own key/password
+(`~/.local/share/orcjo-win`), and the **`orcjo-bootstrap` logon task** in place of runepad's
+persistent `daemon` task.
+
+**One job, end to end** (`runs-on: orcjo-win2025`, `actions/checkout@v4` + PowerShell):
+
+| t | step |
+|---|---|
+| 0 s | job found; ephemeral runner created |
+| 3 s | linked clone of 9200 |
+| 16 s | guest agent up (Windows boots + auto-logon in ≈12 s from a linked clone) |
+| 16 s | mailbox delivered: `C:\orcjo\token`, then `C:\orcjo\job.json` (two `agent/file-write`s) |
+| 52 s | job done, VM powered itself off |
+| 56 s | VM destroyed; Forgejo had already removed the runner |
+
+The job log confirms: `session id: 1  interactive: True` (the **interactive desktop session**, as
+runepad's GUI tests need), `Microsoft Windows Server 2025 Standard Evaluation`, 8 CPUs, git
+2.56, Node 26.13 (JS actions work), Odin `dev-2026-12`, checkout of the repo. `🏁 Job succeeded`.
+
+**Design conclusions:**
+
+- **The mailbox is the delivery mechanism for both OSes.** OrcJo only ever does `agent/file-write`
+  (token, then `job.json`). No `agent/exec`, no SSH, no `VM.GuestAgent.Unrestricted` privilege.
+  Linux templates should get the same bootstrap (a systemd unit waiting on `/run/orcjo/job.json`),
+  which also makes warm pools trivial: a booted VM simply waits at the mailbox.
+- A Windows linked clone is usable in ~16 s, so no RAM-snapshot tricks are needed.
+- Eval licence: the template was installed 2026-12-15, so rebuild it (`build.sh create`, ~30 min
+  in total) before **2027-06-13**.
+- Cut-over of `win-runner` waits for the OrcJo daemon. Today a job only runs when someone starts
+  `run-job-windows.sh`. Deleting `win-runner` now would leave runepad's `windows-vm` jobs queued.
+
+[aahlenst]: https://aahlenst.dev/blog/autoscaling-forgejo-runner/
+[forgejo#10259]: https://codeberg.org/forgejo/forgejo/issues/10259
+[forgejo#13801]: https://codeberg.org/forgejo/forgejo/issues/13801
+[fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
+[keda]: https://keda.sh/docs/2.20/scalers/forgejo/
+[neo]: https://github.com/neodymium6/forgejo-ephemeral-runner
+[ultimaterex]: https://github.com/ultimaterex/forgejo-runner-k8s
+[garm]: https://github.com/cloudbase/garm
+[fc]: https://code.forgejo.org/forgejo/runner/pulls/1382
+[ccchh]: https://git.hamburg.ccc.de/CCCHH/forgejo-runner-pve-ubuntu-latest
+[pve-linked]: https://forum.proxmox.com/threads/api-created-vm-template-doesnt-support-linked-clones.157434/
+[pve-packer]: https://forum.proxmox.com/posts/872990/
+
+Other sources: [Forgejo Actions security (ephemeral runners)](https://forgejo.org/docs/latest/admin/actions/security/),
+[Runner registration](https://forgejo.org/docs/latest/admin/actions/registration/),
+[Forgejo v15.0 release](https://forgejo.org/2026-04-release-v15-0/),
+[PVE qm docs](https://pve.proxmox.com/pve-docs/qm.1.html),
+[PVE 9.1 OCI in LXC](https://www.virtualizationhowto.com/2025/11/proxmox-ve-9-1-launches-with-oci-image-support-vtpm-snapshots-and-big-sdn-upgrades/).

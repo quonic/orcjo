@@ -1,0 +1,62 @@
+# OrcJo mailbox bootstrap for Windows job VMs. A scheduled task starts it at Administrator's
+# (automatic) logon, so the runner and its jobs run in the interactive desktop session.
+#
+# It waits for OrcJo to deliver, through the QEMU guest agent (agent/file-write):
+#   C:\orcjo\token      the ephemeral runner's token (written first)
+#   C:\orcjo\job.json   {"url": ..., "uuid": ..., "label": ..., "handle": ...} (written last: the trigger)
+# then runs `forgejo-runner one-job` for exactly that job attempt and powers the VM off. OrcJo
+# sees the VM stop and destroys it. The template itself idles here forever, which is harmless.
+$ErrorActionPreference = 'Stop'
+$Mailbox = 'C:\orcjo'
+$Log = Join-Path $Mailbox 'bootstrap.log'
+function Say($m) { Add-Content -Path $Log -Value "$(Get-Date -Format o) $m" }
+
+Say 'waiting for a job'
+$job = $null
+while (-not $job) {
+	if ((Test-Path "$Mailbox\job.json") -and (Test-Path "$Mailbox\token")) {
+		try { $job = Get-Content "$Mailbox\job.json" -Raw | ConvertFrom-Json } catch { Start-Sleep -Milliseconds 200 }
+	} else {
+		Start-Sleep -Milliseconds 500
+	}
+}
+foreach ($k in 'url', 'uuid', 'label', 'handle') {
+	if (-not $job.$k) { Say "job.json lacks $k"; shutdown.exe /s /t 0 /f; exit 1 }
+}
+Say "job handle $($job.handle) label $($job.label)"
+
+# The runner config: host mode in this session, work under C:\runner (excluded from Defender by
+# runepad's provision.ps1). --handle and --wait can only be given on the command line.
+$config = @"
+log:
+  level: info
+  job_level: info
+runner:
+  capacity: 1
+  timeout: 3h
+  shutdown_timeout: 1m
+  fetch_timeout: 30s
+  fetch_interval: 2s
+  labels:
+    - "$($job.label):host"
+cache:
+  enabled: false
+host:
+  workdir_parent: C:\runner\work
+server:
+  connections:
+    forgejo:
+      url: $($job.url)
+      uuid: $($job.uuid)
+      token_url: file:///C:/orcjo/token
+"@
+# No BOM: PowerShell 5.1's Set-Content -Encoding UTF8 would add one.
+[IO.File]::WriteAllText("$Mailbox\config.yml", $config, (New-Object Text.UTF8Encoding $false))
+New-Item -ItemType Directory -Force -Path C:\runner\work | Out-Null
+
+Say 'starting forgejo-runner one-job'
+# Through cmd.exe so runner.log stays UTF-8/ASCII (PowerShell 5.1 redirection writes UTF-16).
+& cmd.exe /c "C:\runner\forgejo-runner.exe -c $Mailbox\config.yml one-job --handle $($job.handle) --wait >> $Mailbox\runner.log 2>&1"
+Say "forgejo-runner exited with $LASTEXITCODE"
+Remove-Item -Force "$Mailbox\token" -ErrorAction SilentlyContinue
+shutdown.exe /s /t 0 /f
