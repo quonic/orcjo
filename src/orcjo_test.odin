@@ -13,14 +13,19 @@ test_form_encode :: proc(t: ^testing.T) {
 
 @(test)
 test_tags_roundtrip :: proc(t: ^testing.T) {
-	tags := vm_tags("win2025", "16C7117A-2fba-49df-9e68-d888743c0c30", 7)
-	testing.expect_value(t, tags, "orcjo-job;p-win2025;h-16c7117a-2fba-49df-9e68-d888743c0c30;r-7")
+	tags := vm_tags("win2025", "16C7117A-2fba-49df-9e68-d888743c0c30", 7, 4622, 23)
+	testing.expect_value(t, tags, "orcjo-job;p-win2025;h-16c7117a-2fba-49df-9e68-d888743c0c30;r-7;j-4622;rp-23")
 	o, ok := parse_owned(Pve_Vm{vmid = 121, node = "pve3", type = "qemu", status = "running", tags = tags, uptime = 30})
 	testing.expect(t, ok)
 	testing.expect_value(t, o.pool, "win2025")
 	testing.expect_value(t, o.handle, "16c7117a-2fba-49df-9e68-d888743c0c30")
 	testing.expect_value(t, o.runner_id, 7)
+	testing.expect_value(t, o.job_id, 4622)
+	testing.expect_value(t, o.repo_id, 23)
 	testing.expect_value(t, o.vmid, 121)
+	// Tags from before job and repository IDs: still owned, IDs zero.
+	o, ok = parse_owned(Pve_Vm{vmid = 122, type = "qemu", tags = "orcjo-job;p-x;h-abc;r-9"})
+	testing.expect(t, ok && o.runner_id == 9 && o.job_id == 0 && o.repo_id == 0)
 }
 
 @(test)
@@ -200,6 +205,10 @@ test_stuck_reason :: proc(t: ^testing.T) {
 	// Job cancelled before pickup: idle runner with the job gone, reaped after the grace, at any uptime.
 	keep(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = 10 * time.Second})
 	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = IDLE_GRACE}, "runner idle")
+	// With the job's status (read:repository): reaped at once when the job is over.
+	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", job_status = "cancelled"}, "job cancelled")
+	// Taken by another runner (running): only the idle grace applies.
+	keep(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", job_status = "running", idle_for = 10 * time.Second})
 	// Unknown job list: idleness proves nothing.
 	keep(t, p, {uptime = 700, jobs_known = false, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = time.Hour})
 	// Runner not connected yet while booting (offline), job already gone: keep until assign_timeout.

@@ -107,6 +107,34 @@ fj_get_runner :: proc(f: Forgejo, scope: string, id: i64) -> (r: Fj_Runner, foun
 	return r, err == "", err
 }
 
+// fj_repo_name returns a repository's "owner/name" from its ID (needs read:repository).
+fj_repo_name :: proc(f: Forgejo, id: i64) -> (full_name: string, err: string) {
+	Repo :: struct {
+		full_name: string,
+	}
+	r: Repo
+	if _, err = fj_call(f, "GET", fmt.tprintf("repositories/%d", id), &r); err != "" {
+		return
+	}
+	if r.full_name == "" {
+		return "", fmt.tprintf("Forgejo: repository %d has no full_name", id)
+	}
+	return r.full_name, ""
+}
+
+// fj_job_status returns a job's status: waiting, blocked, running, success, failure, cancelled
+// or skipped (needs read:repository).
+fj_job_status :: proc(f: Forgejo, repo: string, job_id: i64) -> (status: string, err: string) {
+	Job :: struct {
+		status: string,
+	}
+	j: Job
+	if _, err = fj_call(f, "GET", fmt.tprintf("repos/%s/actions/jobs/%d", repo, job_id), &j); err != "" {
+		return
+	}
+	return j.status, ""
+}
+
 fj_delete_runner :: proc(f: Forgejo, scope: string, id: i64) -> (err: string) {
 	status: int
 	status, err = fj_call(f, "DELETE", fmt.tprintf("%s/actions/runners/%d", scope, id), cast(^int)nil)

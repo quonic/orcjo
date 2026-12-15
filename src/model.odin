@@ -20,10 +20,21 @@ Owned_Vm :: struct {
 	pool:      string,
 	handle:    string,
 	runner_id: i64,
+	job_id:    i64, // 0 on VMs made before these tags existed
+	repo_id:   i64,
 }
 
-vm_tags :: proc(pool, handle: string, runner_id: i64, allocator := context.temp_allocator) -> string {
-	return fmt.aprintf("%s;p-%s;h-%s;r-%d", TAG_JOB, pool, strings.to_lower(handle, context.temp_allocator), runner_id, allocator = allocator)
+vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf(
+		"%s;p-%s;h-%s;r-%d;j-%d;rp-%d",
+		TAG_JOB,
+		pool,
+		strings.to_lower(handle, context.temp_allocator),
+		runner_id,
+		job_id,
+		repo_id,
+		allocator = allocator,
+	)
 }
 
 // parse_owned returns ok=false for VMs that are not OrcJo job VMs.
@@ -42,9 +53,16 @@ parse_owned :: proc(vm: Pve_Vm) -> (o: Owned_Vm, ok: bool) {
 		case strings.has_prefix(t, "h-"):
 			o.handle = t[2:]
 		case strings.has_prefix(t, "r-"):
-			id, iok := strconv.parse_i64(t[2:])
-			if iok {
+			if id, iok := strconv.parse_i64(t[2:]); iok {
 				o.runner_id = id
+			}
+		case strings.has_prefix(t, "j-"):
+			if id, iok := strconv.parse_i64(t[2:]); iok {
+				o.job_id = id
+			}
+		case strings.has_prefix(t, "rp-"):
+			if id, iok := strconv.parse_i64(t[3:]); iok {
+				o.repo_id = id
 			}
 		}
 	}
@@ -171,6 +189,16 @@ Vm_Facts :: struct {
 	runner_found:   bool,
 	runner_status:  string, // "active", "idle" or "offline"
 	idle_for:       time.Duration, // how long the runner has been idle in a row with its job gone
+	job_status:     string, // from Forgejo when the runner is idle with its job gone; "" if unknown
+}
+
+// job_over: a job in one of these states will never be run by anyone.
+job_over :: proc(status: string) -> bool {
+	switch status {
+	case "success", "failure", "cancelled", "skipped":
+		return true
+	}
+	return false
 }
 
 // stuck_reason says why a running job VM should be destroyed, or "" to keep it.
@@ -192,6 +220,8 @@ stuck_reason :: proc(p: Pool, f: Vm_Facts) -> string {
 		if past_assign {
 			return "runner offline"
 		}
+	case f.runner_status == "idle" && f.jobs_known && !f.job_waiting && job_over(f.job_status):
+		return fmt.tprintf("job %s before its runner took it", f.job_status)
 	case f.runner_status == "idle" && f.jobs_known && !f.job_waiting && f.idle_for >= IDLE_GRACE:
 		return fmt.tprintf("job no longer waiting and runner idle for %.0fs (cancelled, or taken by another runner)", time.duration_seconds(f.idle_for))
 	}

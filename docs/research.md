@@ -670,6 +670,15 @@ so the grace period starts over.
 **End-to-end test.** I dispatched a job and cancelled it while its VM was booting. OrcJo
 delivered the job 17 s after launch, then destroyed the VM and deleted the runner 68 s later.
 
+**With `read:repository`.** The user then gave the service token `read:repository`. Job VMs are
+now also tagged `j-<job id>;rp-<repository id>`. When a VM's runner is idle and its job has left
+the waiting list, OrcJo looks up the repository's name (`GET /repositories/{id}`, cached) and the
+job's status (`GET /repos/{owner}/{repo}/actions/jobs/{id}`). If the job is over (`cancelled`,
+`success`, `failure` or `skipped`), the VM is destroyed at once. If the job is running, another
+runner took it, and the 60 s idle rule still applies. The idle rule also covers VMs without the
+new tags and tokens without the scope. The same test then took 13 s from delivery to destroy, and
+a normal job (run 16) still succeeded.
+
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/
 [neo]: https://github.com/neodymium6/forgejo-ephemeral-runner

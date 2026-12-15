@@ -34,6 +34,7 @@ Daemon :: struct {
 	launching: map[string]Launch, // job handle -> in-flight launch (keys heap-owned)
 	backoff:   map[string]time.Time, // job handle -> no new launch before this time (guarded by mu; keys heap-owned)
 	idle_since: map[int]time.Time, // job VM -> when its runner was first seen idle with its job gone (main thread only)
+	repo_names: map[i64]string, // repository ID -> "owner/name" (main thread only; values heap-owned)
 	clone_mu:  sync.Mutex, // serializes nextid + clone (nextid is not a reservation)
 	tick:      int,
 }
@@ -112,6 +113,7 @@ main :: proc() {
 	d.launching = make(map[string]Launch)
 	d.backoff = make(map[string]time.Time)
 	d.idle_since = make(map[int]time.Time)
+	d.repo_names = make(map[i64]string)
 
 	for p in cfg.pools {
 		log.infof("pool %s: os=%v scope=%s labels=%v templates=%v max=%d", p.name, p.os, p.scope, p.labels, p.templates, p.max)
@@ -286,6 +288,7 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 					since = now
 				}
 				f.idle_for = time.diff(since, now)
+				f.job_status = job_status(d, o)
 			} else {
 				delete_key(&d.idle_since, o.vmid)
 			}
@@ -304,6 +307,30 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 		}
 	}
 	return true
+}
+
+// job_status asks Forgejo for the status of a job VM's job, or "" if that can't be known (a VM
+// tagged before job and repository IDs were, or a token without read:repository).
+job_status :: proc(d: ^Daemon, o: Owned_Vm) -> string {
+	if o.job_id == 0 || o.repo_id == 0 {
+		return ""
+	}
+	repo, cached := d.repo_names[o.repo_id]
+	if !cached {
+		name, err := fj_repo_name(d.fj, o.repo_id)
+		if err != "" {
+			log.debugf("vm %d: repository %d: %s", o.vmid, o.repo_id, err)
+			return ""
+		}
+		repo = strings.clone(name)
+		d.repo_names[o.repo_id] = repo
+	}
+	status, err := fj_job_status(d.fj, repo, o.job_id)
+	if err != "" {
+		log.debugf("vm %d: job %d: %s", o.vmid, o.job_id, err)
+		return ""
+	}
+	return status
 }
 
 destroy_vm :: proc(d: ^Daemon, node: string, vmid: int, running: bool) {
@@ -365,6 +392,7 @@ Launch_Args :: struct {
 	pool:    int,
 	tpl:     Template,
 	job_id:  i64,
+	repo_id: i64,
 	handle:  string, // heap
 	runs_on: []string, // heap
 	html:    string, // heap
@@ -381,7 +409,7 @@ start_launch :: proc(d: ^Daemon, job: Fj_Job, pool: int, tpl: Template) {
 		runs_on[i] = strings.clone(l)
 	}
 	args := new(Launch_Args)
-	args^ = Launch_Args{d = d, pool = pool, tpl = tpl, job_id = job.id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
+	args^ = Launch_Args{d = d, pool = pool, tpl = tpl, job_id = job.id, repo_id = job.repo_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
 	log.infof("job %d %v -> pool %s on %s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, tpl.node, job.html_url)
 	thread.create_and_start_with_poly_data(args, launch, self_cleanup = true)
 }
@@ -459,7 +487,7 @@ launch :: proc(a: ^Launch_Args) {
 		}
 		vmid = id
 	}
-	if err = pve_set_config(d.pve, a.tpl.node, vmid, {"tags", vm_tags(pool.name, a.handle, runner.id)}); err != "" {
+	if err = pve_set_config(d.pve, a.tpl.node, vmid, {"tags", vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id)}); err != "" {
 		log.errorf("job %d: tagging vm %d: %s", a.job_id, vmid, err)
 		return
 	}
