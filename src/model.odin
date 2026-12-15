@@ -6,6 +6,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 
 // A job VM carries its whole state in its PVE tags, so OrcJo can restart at any time:
 //   orcjo-job;p-<pool>;h-<job handle>;r-<runner id>
@@ -153,4 +154,46 @@ runner_handle :: proc(r: Fj_Runner) -> (handle: string, ok: bool) {
 		return "", false
 	}
 	return r.description[len(RUNNER_DESC_PREFIX):], true
+}
+
+// IDLE_GRACE: how long a job VM's runner may sit idle after its job left the waiting list.
+// Measured on Forgejo 17: a runner running a job is "active" throughout, even in a step that
+// prints nothing for minutes (its status reports keep it so), while `one-job --handle --wait`
+// for a job that was cancelled before it started polls forever and shows "idle".
+IDLE_GRACE :: 60 * time.Second
+
+// Vm_Facts is what reap knows about a running job VM this tick.
+Vm_Facts :: struct {
+	uptime:         i64, // seconds
+	jobs_known:     bool, // the waiting-job list of its scope could be read
+	job_waiting:    bool, // its job is in that list (no runner has taken it)
+	runner_checked: bool, // the runner was looked up; the next three are only set if so
+	runner_found:   bool,
+	runner_status:  string, // "active", "idle" or "offline"
+	idle_for:       time.Duration, // how long the runner has been idle in a row with its job gone
+}
+
+// stuck_reason says why a running job VM should be destroyed, or "" to keep it.
+stuck_reason :: proc(p: Pool, f: Vm_Facts) -> string {
+	past_assign := f.uptime > i64(p.assign_timeout)
+	switch {
+	case f.uptime > i64(p.max_lifetime):
+		return fmt.tprintf("exceeded max_lifetime (%ds)", p.max_lifetime)
+	case f.jobs_known && f.job_waiting:
+		if past_assign {
+			return fmt.tprintf("job not taken within assign_timeout (%ds)", p.assign_timeout)
+		}
+	case !f.runner_checked:
+	case !f.runner_found:
+		if past_assign {
+			return "runner gone but VM still running"
+		}
+	case f.runner_status == "offline":
+		if past_assign {
+			return "runner offline"
+		}
+	case f.runner_status == "idle" && f.jobs_known && !f.job_waiting && f.idle_for >= IDLE_GRACE:
+		return fmt.tprintf("job no longer waiting and runner idle for %.0fs (cancelled, or taken by another runner)", time.duration_seconds(f.idle_for))
+	}
+	return ""
 }

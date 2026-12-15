@@ -3,6 +3,7 @@ package orcjo
 import "core:encoding/json"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 @(test)
 test_form_encode :: proc(t: ^testing.T) {
@@ -179,4 +180,33 @@ test_runner_handle :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "never touch non-ephemeral runners")
 	_, ok = runner_handle(Fj_Runner{ephemeral = true, name = "win-runner"})
 	testing.expect(t, !ok)
+}
+
+@(test)
+test_stuck_reason :: proc(t: ^testing.T) {
+	p := Pool{assign_timeout = 600, max_lifetime = 10800}
+	keep :: proc(t: ^testing.T, p: Pool, f: Vm_Facts, loc := #caller_location) {
+		testing.expectf(t, stuck_reason(p, f) == "", "kept, got %q", stuck_reason(p, f), loc = loc)
+	}
+	reap :: proc(t: ^testing.T, p: Pool, f: Vm_Facts, want: string, loc := #caller_location) {
+		got := stuck_reason(p, f)
+		testing.expectf(t, strings.contains(got, want), "want %q, got %q", want, got, loc = loc)
+	}
+	// Booting, job still waiting: keep until assign_timeout, then reap.
+	keep(t, p, {uptime = 30, jobs_known = true, job_waiting = true})
+	reap(t, p, {uptime = 601, jobs_known = true, job_waiting = true}, "not taken")
+	// Job taken and running, quiet or not: the runner is active.
+	keep(t, p, {uptime = 5000, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"})
+	// Job cancelled before pickup: idle runner with the job gone, reaped after the grace, at any uptime.
+	keep(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = 10 * time.Second})
+	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = IDLE_GRACE}, "runner idle")
+	// Unknown job list: idleness proves nothing.
+	keep(t, p, {uptime = 700, jobs_known = false, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = time.Hour})
+	// Runner not connected yet while booting (offline), job already gone: keep until assign_timeout.
+	keep(t, p, {uptime = 60, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "offline"})
+	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "offline"}, "offline")
+	// Job done, ephemeral runner removed, VM about to power off.
+	keep(t, p, {uptime = 120, jobs_known = true, runner_checked = true, runner_found = false})
+	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = false}, "runner gone")
+	reap(t, p, {uptime = 10801, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"}, "max_lifetime")
 }

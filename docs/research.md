@@ -584,8 +584,8 @@ Each poll (default 5 s):
 1. List cluster VMs. VMs tagged `orcjo-job` are job VMs (state lives only in tags).
 2. List waiting jobs once per scope, with the union of that scope's pool labels.
 3. Reap job VMs that are stopped (job done), too old (`max_lifetime`), or past `assign_timeout`
-   while their job is still waiting or their runner is gone or offline. Runner `status` alone is
-   not used: a job with a quiet step can make an active runner look idle.
+   while their job is still waiting or their runner is gone or offline. A VM whose job has left the
+   waiting list while its runner stays idle for 60 s is reaped at any age (see §15).
 4. For each waiting job not already served: pick the first pool (by name) whose labels cover
    all of its runs-on, check `max`, pick the template on the online node with the most free
    memory, and start a launch thread: ephemeral runner (description `orcjo:<handle>`) → linked
@@ -610,7 +610,8 @@ deleted the runner and left the job waiting.
 
 Known gaps:
 
-- If a job is cancelled before a runner takes it, its VM idles until `max_lifetime`.
+- ~~If a job is cancelled before a runner takes it, its VM idles until `max_lifetime`.~~ Fixed,
+  see §15.
 - The Windows bootstrap passes only the first runs-on label to the runner, so jobs with more
   than one label are not supported on Windows. Fixing this needs a template rebuild.
 - Not done yet: warm pools, a least-privilege `orcjo@pve` user, metrics, and other backends
@@ -643,6 +644,31 @@ Known gaps:
 - **Forgejo token.** The service has a dedicated token with scope `write:admin` only. The user
   created it, because Forgejo issues tokens only to a password login. The admin token used by
   the spikes is no longer on the service VM.
+
+## 15. Jobs cancelled before pickup (2026-12-15) ✅
+
+**Problem.** A job can be cancelled after OrcJo has made its VM but before the runner takes it.
+This happens, for example, with runepad's `windows.yml`, whose `concurrency` setting cancels
+superseded runs. `forgejo-runner one-job --handle H --wait` then polls for ever (tested with a
+local runner: "received no task, trying again" every 2 s). The VM stayed up until `max_lifetime`
+(3 h), and with `max = 1` that blocked the Windows pool.
+
+**Detecting it.** The job-status endpoint, `GET /repos/{owner}/{repo}/actions/jobs/{id}`,
+needs `read:repository`, which the service token doesn't have. Runner status works instead. I
+measured it on Forgejo 17 with a local runner:
+
+- A runner in a job whose step printed nothing for 75 s was `active` at every 5 s sample. Its
+  regular status reports keep it active.
+- A runner waiting for a job that had been cancelled was `idle`.
+
+**Rule.** If a VM's job is no longer in the waiting list and its runner has been `idle` for
+`IDLE_GRACE` (60 s) in a row, nothing will run there: the job was cancelled, or another runner
+took it. The VM is destroyed at any age. `stuck_reason` in `model.odin` holds the decision, with a
+table test. The daemon keeps the idle observations in memory; after a restart they start again,
+so the grace period starts over.
+
+**End-to-end test.** I dispatched a job and cancelled it while its VM was booting. OrcJo
+delivered the job 17 s after launch, then destroyed the VM and deleted the runner 68 s later.
 
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/

@@ -33,6 +33,7 @@ Daemon :: struct {
 	mu:        sync.Mutex, // guards launching
 	launching: map[string]Launch, // job handle -> in-flight launch (keys heap-owned)
 	backoff:   map[string]time.Time, // job handle -> no new launch before this time (guarded by mu; keys heap-owned)
+	idle_since: map[int]time.Time, // job VM -> when its runner was first seen idle with its job gone (main thread only)
 	clone_mu:  sync.Mutex, // serializes nextid + clone (nextid is not a reservation)
 	tick:      int,
 }
@@ -110,6 +111,7 @@ main :: proc() {
 	d.fj = forgejo_make(cfg.forgejo_url, cfg.forgejo_token)
 	d.launching = make(map[string]Launch)
 	d.backoff = make(map[string]time.Time)
+	d.idle_since = make(map[int]time.Time)
 
 	for p in cfg.pools {
 		log.infof("pool %s: os=%v scope=%s labels=%v templates=%v max=%d", p.name, p.os, p.scope, p.labels, p.templates, p.max)
@@ -206,6 +208,20 @@ run_tick :: proc(d: ^Daemon) {
 	for _, l in inflight {
 		in_use[l.pool] += 1
 	}
+	// Forget idle observations of VMs that are gone.
+	live_vms := make(map[int]bool, len(owned), context.temp_allocator)
+	for o in owned {
+		live_vms[o.vmid] = true
+	}
+	gone := make([dynamic]int, 0, 4, context.temp_allocator)
+	for vmid in d.idle_since {
+		if vmid not_in live_vms {
+			append(&gone, vmid)
+		}
+	}
+	for vmid in gone {
+		delete_key(&d.idle_since, vmid)
+	}
 
 	schedule(d, all_jobs, inflight, handles, backoff, in_use)
 
@@ -239,7 +255,7 @@ waiting_jobs :: proc(d: ^Daemon) -> []Scope_Jobs {
 
 // reap destroys a job VM that is done, stuck or too old. Returns true if it was destroyed.
 // waiting holds the handles of jobs no runner has taken yet; scope_ok says which scopes' job
-// lists could be read this tick.
+// lists could be read this tick. The decision itself is stuck_reason's (model.odin).
 reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> bool {
 	p, known := pool_by_name(d.cfg.pools, o.pool)
 	scope := p.scope if known else "admin"
@@ -249,31 +265,39 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 		reason = "finished (powered off)"
 	case !known:
 		reason = "pool no longer configured"
-	case o.uptime > i64(p.max_lifetime):
-		reason = fmt.tprintf("exceeded max_lifetime (%ds)", p.max_lifetime)
-	case o.uptime > i64(p.assign_timeout):
-		// Runner status alone does not prove a VM is stuck (a quiet job step can look idle),
-		// so reap only if its job is still waiting, or its runner is gone or offline.
-		if scope_ok[scope] && o.handle in waiting {
-			reason = fmt.tprintf("job not taken within assign_timeout (%ds)", p.assign_timeout)
-			break
+	case:
+		f := Vm_Facts{uptime = o.uptime, jobs_known = scope_ok[scope], job_waiting = o.handle in waiting}
+		// The runner is looked up when its job has left the waiting list (taken, cancelled or
+		// done) or when the job list is unknown and the VM is past assign_timeout.
+		if (f.jobs_known && !f.job_waiting) || (!f.jobs_known && o.uptime > i64(p.assign_timeout)) {
+			r, found, err := fj_get_runner(d.fj, scope, o.runner_id)
+			if err != "" {
+				log.warnf("vm %d: checking runner %d: %s", o.vmid, o.runner_id, err)
+				return false
+			}
+			f.runner_checked = true
+			f.runner_found = found
+			f.runner_status = r.status
+			if found && r.status == "idle" && f.jobs_known && !f.job_waiting {
+				now := time.now()
+				since, seen := d.idle_since[o.vmid]
+				if !seen {
+					d.idle_since[o.vmid] = now
+					since = now
+				}
+				f.idle_for = time.diff(since, now)
+			} else {
+				delete_key(&d.idle_since, o.vmid)
+			}
 		}
-		r, found, err := fj_get_runner(d.fj, scope, o.runner_id)
-		if err != "" {
-			log.warnf("vm %d: checking runner %d: %s", o.vmid, o.runner_id, err)
-			return false
-		}
-		if !found {
-			reason = "runner gone but VM still running"
-		} else if r.status == "offline" {
-			reason = "runner offline"
-		}
+		reason = stuck_reason(p^, f)
 	}
 	if reason == "" {
 		return false
 	}
 	log.infof("vm %d (pool %s, job %s): %s; destroying", o.vmid, o.pool, o.handle, reason)
 	destroy_vm(d, o.node, o.vmid, o.status == "running")
+	delete_key(&d.idle_since, o.vmid)
 	if o.runner_id != 0 {
 		if err := fj_delete_runner(d.fj, scope, o.runner_id); err != "" {
 			log.warnf("deleting runner %d: %s", o.runner_id, err)
