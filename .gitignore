@@ -1,0 +1,7 @@
+# Environment files
+.env
+
+# Build artifacts
+build
+out
+dist
