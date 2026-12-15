@@ -1,0 +1,26 @@
+# OrcJo as a systemd service.
+#   install -m 0755 build/orcjo /usr/local/bin/orcjo
+#   install -D -m 0644 orcjo.example.ini /etc/orcjo/orcjo.ini   (then edit)
+#   install -m 0600 /dev/null /etc/orcjo/orcjo.env              (FORGEJO_TOKEN=..., PROXMOX_TOKEN_ID=..., PROXMOX_TOKEN_SECRET=...)
+#   install -m 0644 deploy/orcjo.service /etc/systemd/system/ && systemctl enable --now orcjo
+[Unit]
+Description=OrcJo: ephemeral Forgejo Actions runners on Proxmox VE
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/orcjo -c /etc/orcjo/orcjo.ini
+EnvironmentFile=/etc/orcjo/orcjo.env
+Restart=on-failure
+RestartSec=10s
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+#cloud-config
+# Vendor data for the VM that runs the OrcJo service (deploy/create-vm.sh). Users and SSH keys
+# come from PVE's own cloud-init settings (ciuser, sshkeys).
+package_update: true
+package_upgrade: true
+packages:
+  - qemu-guest-agent
+  - libcurl4t64
+  - ca-certificates
+  - unattended-upgrades
+runcmd:
+  - [systemctl, enable, --now, qemu-guest-agent]
+  - [install, -d, -m, "0755", /etc/orcjo]
