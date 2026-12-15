@@ -1,0 +1,143 @@
+package orcjo
+
+// Minimal HTTP client on libcurl (vendor:curl). One easy handle per request, so it is safe to
+// call from several threads at once (after http_init). Response bodies are allocated with the
+// caller's context.temp_allocator.
+
+import "base:runtime"
+import "core:c"
+import "core:fmt"
+import "core:strings"
+import curl "vendor:curl"
+
+Http_Response :: struct {
+	status: int,
+	body:   []u8,
+}
+
+Http_Request :: struct {
+	method:  string, // GET, POST, PUT, DELETE
+	url:     string,
+	headers: []string, // "Name: value"
+	body:    []u8, // sent as-is (set Content-Type in headers)
+	resolve: []string, // curl RESOLVE entries, "host:port:address"
+	timeout: int, // seconds, whole transfer; 0 = 60
+}
+
+USER_AGENT :: "orcjo/0.1"
+
+http_init :: proc() -> bool {
+	return curl.global_init(curl.GLOBAL_DEFAULT) == .E_OK
+}
+
+@(private = "file")
+write_body :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	context = runtime.default_context()
+	buf := cast(^[dynamic]u8)outstream
+	n := int(size * nitems)
+	append(buf, ..buffer[:n])
+	return c.size_t(n)
+}
+
+// http_do performs one request. err is empty on transport success, whatever the HTTP status.
+http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
+	h := curl.easy_init()
+	if h == nil {
+		return {}, "curl_easy_init failed"
+	}
+	defer curl.easy_cleanup(h)
+
+	ta := context.temp_allocator
+	body := make([dynamic]u8, 0, 4096, ta)
+	errbuf: [256]u8 // CURL_ERROR_SIZE
+
+	curl.easy_setopt(h, .URL, strings.clone_to_cstring(req.url, ta))
+	curl.easy_setopt(h, .USERAGENT, cstring(USER_AGENT))
+	curl.easy_setopt(h, .NOSIGNAL, c.long(1)) // required for multi-threaded use
+	curl.easy_setopt(h, .CONNECTTIMEOUT, c.long(10))
+	curl.easy_setopt(h, .TIMEOUT, c.long(req.timeout if req.timeout > 0 else 60))
+	curl.easy_setopt(h, .ERRORBUFFER, &errbuf[0])
+	curl.easy_setopt(h, .WRITEFUNCTION, write_body)
+	curl.easy_setopt(h, .WRITEDATA, &body)
+
+	method := req.method if req.method != "" else "GET"
+	if method != "GET" {
+		curl.easy_setopt(h, .CUSTOMREQUEST, strings.clone_to_cstring(method, ta))
+	}
+	if req.body != nil || method == "POST" || method == "PUT" {
+		// POSTFIELDS with an explicit size: binary-safe, and an empty body is still a POST.
+		data := req.body if req.body != nil else []u8{}
+		curl.easy_setopt(h, .POSTFIELDSIZE, c.long(len(data)))
+		curl.easy_setopt(h, .POSTFIELDS, rawptr(raw_data(data)) if len(data) > 0 else rawptr(&errbuf[0]))
+	}
+
+	headers: ^curl.slist
+	for hdr in req.headers {
+		headers = curl.slist_append(headers, strings.clone_to_cstring(hdr, ta))
+	}
+	defer curl.slist_free_all(headers)
+	if headers != nil {
+		curl.easy_setopt(h, .HTTPHEADER, headers)
+	}
+
+	resolve: ^curl.slist
+	for r in req.resolve {
+		resolve = curl.slist_append(resolve, strings.clone_to_cstring(r, ta))
+	}
+	defer curl.slist_free_all(resolve)
+	if resolve != nil {
+		curl.easy_setopt(h, .RESOLVE, resolve)
+	}
+
+	if rc := curl.easy_perform(h); rc != .E_OK {
+		msg := string(cstring(&errbuf[0]))
+		if msg == "" {
+			msg = string(curl.easy_strerror(rc))
+		}
+		return {}, fmt.tprintf("%s %s: %s", method, req.url, msg)
+	}
+	status: c.long
+	curl.easy_getinfo(h, .RESPONSE_CODE, &status)
+	return Http_Response{status = int(status), body = body[:]}, ""
+}
+
+// form_encode builds an application/x-www-form-urlencoded body from key/value pairs.
+form_encode :: proc(kvs: []Kv, allocator := context.temp_allocator) -> string {
+	b := strings.builder_make(allocator)
+	for kv, i in kvs {
+		if i > 0 {
+			strings.write_byte(&b, '&')
+		}
+		url_escape(&b, kv.key)
+		strings.write_byte(&b, '=')
+		url_escape(&b, kv.value)
+	}
+	return strings.to_string(b)
+}
+
+Kv :: struct {
+	key:   string,
+	value: string,
+}
+
+// url_escape percent-encodes everything except RFC 3986 unreserved characters.
+url_escape :: proc(b: ^strings.Builder, s: string) {
+	HEX := "0123456789ABCDEF"
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		switch ch {
+		case 'A' ..= 'Z', 'a' ..= 'z', '0' ..= '9', '-', '.', '_', '~':
+			strings.write_byte(b, ch)
+		case:
+			strings.write_byte(b, '%')
+			strings.write_byte(b, HEX[ch >> 4])
+			strings.write_byte(b, HEX[ch & 0xF])
+		}
+	}
+}
+
+url_escape_string :: proc(s: string, allocator := context.temp_allocator) -> string {
+	b := strings.builder_make(allocator)
+	url_escape(&b, s)
+	return strings.to_string(b)
+}

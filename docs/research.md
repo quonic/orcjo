@@ -571,6 +571,51 @@ runepad's GUI tests need), `Microsoft Windows Server 2025 Standard Evaluation`, 
 [aahlenst]: https://aahlenst.dev/blog/autoscaling-forgejo-runner/
 [forgejo#10259]: https://codeberg.org/forgejo/forgejo/issues/10259
 [forgejo#13801]: https://codeberg.org/forgejo/forgejo/issues/13801
+## 13. The OrcJo service, first version (2026-12-15) ✅
+
+`src/` is the daemon, in Odin with only `vendor:curl` (libcurl) beyond the core library:
+`http.odin` (libcurl wrapper), `proxmox.odin` and `forgejo.odin` (API clients), `config.odin`
+(INI config, secrets from env vars or files), `model.odin` (tags, pool matching, placement,
+mailbox) and `orcjo.odin` (main loop). `odin test src` covers the pure parts. Release build:
+about 830 KB.
+
+Each poll (default 5 s):
+
+1. List cluster VMs. VMs tagged `orcjo-job` are job VMs (state lives only in tags).
+2. List waiting jobs once per scope, with the union of that scope's pool labels.
+3. Reap job VMs that are stopped (job done), too old (`max_lifetime`), or past `assign_timeout`
+   while their job is still waiting or their runner is gone or offline. Runner `status` alone is
+   not used: a job with a quiet step can make an active runner look idle.
+4. For each waiting job not already served: pick the first pool (by name) whose labels cover
+   all of its runs-on, check `max`, pick the template on the online node with the most free
+   memory, and start a launch thread: ephemeral runner (description `orcjo:<handle>`) → linked
+   clone (nextid + clone serialized) → tags → start → wait for the guest agent → write token,
+   then job.json. A failed launch undoes its runner and VM, and the job is not retried for 60 s.
+5. Every 12th poll, delete OrcJo runners that no VM or launch refers to.
+
+The Ubuntu template (9101) now uses the same mailbox design as Windows:
+`orcjo-bootstrap.service` (with `RuntimeDirectory=/run/orcjo`, mode 0700) waits for the
+files, runs `forgejo-runner one-job --handle … --wait` as user `runner`, and powers off
+whatever happens. OrcJo makes no `agent/exec` calls.
+
+Test results (template 9101 and 9200 on pve3, both workflows dispatched together):
+
+| Job | Runner and VM made → job delivered | Delivered → VM destroyed | Result |
+|---|---|---|---|
+| Linux (run 4) | 17 s | 23 s | success |
+| Windows Server 2025 (run 5) | 18 s | 42 s | success |
+
+With Linux template 9100 (no bootstrap), delivery failed as expected. OrcJo destroyed the VM,
+deleted the runner and left the job waiting.
+
+Known gaps:
+
+- If a job is cancelled before a runner takes it, its VM idles until `max_lifetime`.
+- The Windows bootstrap passes only the first runs-on label to the runner, so jobs with more
+  than one label are not supported on Windows. Fixing this needs a template rebuild.
+- Not done yet: warm pools, a least-privilege `orcjo@pve` user, metrics, and other backends
+  (plain QEMU, Podman).
+
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/
 [neo]: https://github.com/neodymium6/forgejo-ephemeral-runner

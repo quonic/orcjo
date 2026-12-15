@@ -5,3 +5,6 @@
 build
 out
 dist
+
+# Local config
+orcjo.ini

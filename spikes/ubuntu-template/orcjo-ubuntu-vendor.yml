@@ -1,7 +1,8 @@
 #cloud-config
 # OrcJo Ubuntu 24.04 template build (vendor data). Used once while building the template;
-# the template itself carries no credentials. Clones get their runner token later through
-# the QEMU guest agent (file-write), then OrcJo starts `forgejo-runner one-job` (exec).
+# the template itself carries no credentials. Job VMs cloned from it run orcjo-bootstrap.service,
+# which waits for OrcJo to deliver a runner token and job.json through the QEMU guest agent
+# (agent/file-write into /run/orcjo), runs `forgejo-runner one-job` for that job, and powers off.
 package_update: true
 packages:
   - qemu-guest-agent
@@ -12,10 +13,62 @@ packages:
 write_files:
   - path: /etc/orcjo/runner-version
     content: "13.3.0\n"
+  - path: /usr/local/sbin/orcjo-bootstrap
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # OrcJo mailbox bootstrap (orcjo-bootstrap.service). OrcJo writes, via the guest agent:
+      #   /run/orcjo/token     the ephemeral runner's token (first)
+      #   /run/orcjo/job.json  {"url","uuid","label","labels":[...],"handle"} (last: the trigger)
+      # Whatever happens, the VM powers off at the end; OrcJo destroys stopped job VMs.
+      set -uo pipefail
+      MB=/run/orcjo
+      trap 'systemctl --no-block poweroff' EXIT
+      echo "waiting for a job"
+      until [[ -s $MB/token && -s $MB/job.json ]] && jq -e . "$MB/job.json" >/dev/null 2>&1; do
+      	sleep 0.5
+      done
+      url=$(jq -r '.url // empty' "$MB/job.json")
+      uuid=$(jq -r '.uuid // empty' "$MB/job.json")
+      handle=$(jq -r '.handle // empty' "$MB/job.json")
+      mapfile -t labels < <(jq -r '(.labels // [.label]) | .[] | select(type == "string" and . != "")' "$MB/job.json")
+      if [[ -z $url || -z $uuid || ! $handle =~ ^[A-Za-z0-9-]+$ || ${#labels[@]} -eq 0 ]]; then
+      	echo "job.json is incomplete" >&2
+      	exit 1
+      fi
+      args=()
+      for l in "${labels[@]}"; do args+=(--label "$l:host"); done
+      install -d -o runner -g runner -m 0700 /home/runner/.orcjo /home/runner/work
+      install -o runner -g runner -m 0600 "$MB/token" /home/runner/.orcjo/token
+      rm -f "$MB/token"
+      cloud-init status --wait >/dev/null 2>&1 || true
+      echo "job $handle labels ${labels[*]}: starting forgejo-runner one-job"
+      cd /home/runner/work || exit 1
+      runuser -u runner -- /usr/local/bin/forgejo-runner one-job --url "$url" --uuid "$uuid" \
+      	--token-url file:/home/runner/.orcjo/token "${args[@]}" --handle "$handle" --wait
+      echo "forgejo-runner exited with $?"
+      rm -f /home/runner/.orcjo/token
+  - path: /etc/systemd/system/orcjo-bootstrap.service
+    content: |
+      [Unit]
+      Description=OrcJo job mailbox bootstrap
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=simple
+      RuntimeDirectory=orcjo
+      RuntimeDirectoryMode=0700
+      ExecStart=/usr/local/sbin/orcjo-bootstrap
+
+      [Install]
+      WantedBy=multi-user.target
 runcmd:
   - [systemctl, enable, --now, qemu-guest-agent]
   - [curl, -fsSL, --retry, "3", -o, /usr/local/bin/forgejo-runner, "https://code.forgejo.org/forgejo/runner/releases/download/v13.3.0/forgejo-runner-13.3.0-linux-amd64"]
   - [sh, -c, "echo '29c95bf65db9444abdd08851c46c26fd81fc6849033d2b055cadcedb1014c5de  /usr/local/bin/forgejo-runner' | sha256sum -c - && chmod 0755 /usr/local/bin/forgejo-runner"]
   - [useradd, --create-home, --shell, /bin/bash, runner]
-  - [install, -d, -o, runner, -g, runner, -m, "0700", /home/runner/work, /run/orcjo]
+  - [install, -d, -o, runner, -g, runner, -m, "0700", /home/runner/work]
+  # Enabled, not started: it runs on the clones' boots, never in the template.
+  - [systemctl, enable, orcjo-bootstrap.service]
   - [touch, /etc/orcjo/template-ready]

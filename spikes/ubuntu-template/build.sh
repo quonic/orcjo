@@ -40,7 +40,7 @@ until pve POST "nodes/$NODE/qemu/$ID/agent/ping" >/dev/null 2>&1; do
 	sleep 5
 done; el "guest agent up"
 gexec cloud-init status --wait --long; el "cloud-init finished"
-gexec sh -c 'test -f /etc/orcjo/template-ready && /usr/local/bin/forgejo-runner --version && git --version && df -h / | tail -1'
+gexec sh -c 'test -f /etc/orcjo/template-ready && systemctl is-enabled orcjo-bootstrap.service && /usr/local/bin/forgejo-runner --version && git --version && df -h / | tail -1'
 gexec sh -c 'cloud-init clean --logs --machine-id --seed && rm -f /etc/ssh/ssh_host_* && sync'; el "cloud-init reset"
 UPID=$(pve POST "nodes/$NODE/qemu/$ID/status/shutdown" -d timeout=120); pve_wait_task "$NODE" "$UPID"; el "shut down"
 pve PUT "nodes/$NODE/qemu/$ID/config" -d delete=cicustom >/dev/null
