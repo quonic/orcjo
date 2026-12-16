@@ -931,5 +931,51 @@ shared a label, with `max = 1` each.
 After a cancel, Forgejo deletes the ephemeral runner, and forgejo-runner 13.3 retries its final log
 upload for about a minute before it exits. The slot stays taken until then.
 
+Found in production: the list request failed with "Empty reply from server" three times in 25
+minutes. The API service ends after 5 idle seconds and OrcJo polls every 5, so a request sometimes
+met it on its way out. `provider-host.sh` now sets `service_timeout = 0`.
+
 From inside a container, services on the loopback of `ama` (llama-swap) can't be reached. Its ssh
 port can, through `host.containers.internal`.
+
+## 21. libvirt provider (2026-12-16, #6, part 3) ✅
+
+**A user's own libvirt.** On `ama` the VMs belong to the same unprivileged `orcjo` user as the
+containers (`qemu:///session`), with the same forward-only key. Nothing OrcJo holds gives root
+there. libvirt normally starts a user's daemons only for local clients, so `provider-host.sh` runs
+them as user services: `virtqemud`, `virtstoraged` and `virtproxyd`, which offers both on one socket.
+
+**Loopback leak.** passt maps the gateway's address, as the VM sees it, to the host's loopback.
+From a job VM, `<gateway>:8081` was the llama-swap that listens on 127.0.0.1 of `ama`. libvirt has
+no setting for this. A `passt` wrapper, first in the daemons' PATH, adds `--no-map-gw`, and
+`--dns-forward 169.254.1.1` because the host's resolver is also on its loopback. Probed again from a
+VM: 8081, 6379, 631 and 4330 are closed at the gateway; DNS and HTTPS work. Podman's containers
+were closed already.
+
+**Overlays.** libvirt's `<transient shareBacking='yes'/>` disks looked simplest, but with two VMs at
+once the second failed with "Permission denied" on the shared image (cause not established). Instead,
+each VM gets a volume in a storage pool, with the template's disk as its backing store. Several VMs
+at once work that way, and OrcJo needs nothing but the socket. The domain is defined before its volume is made: it carries the tags, so if OrcJo dies in between, the
+reaper removes both. On removal the volume goes first, for the same reason.
+
+**virsh.** `list` runs `virsh list` and one `dumpxml` of all domains. A domain that can't be read
+fails the whole list, unless it is gone: taking it for "not ours" could start a job twice. The runner
+token goes to virsh's stdin, since arguments are visible to other users. stdin is a memfd: the first
+version filled a pipe before starting the command, which blocked when the kernel gave it a small
+one (a user with many open pipes gets those).
+
+**Live test.** Like section 20: throwaway Forgejo, OrcJo on the workstation, VMs on `ama` (libvirt
+12, Fedora, SELinux enforcing), `max = 3`, `warm = 1`.
+
+| Case | Result |
+|---|---|
+| 3 jobs at once | Warm VM: delivered in 0.2 s. Two cold clones: 8.4 s and 8.5 s. All succeeded |
+| Clones | Started 0.2–0.8 s after the decision; own host names and machine IDs |
+| ssh killed during a job | Tunnel back in the next tick; job succeeded |
+| `kill -9` of OrcJo, then `virtqemud` restarted, during a job | Job succeeded; the new OrcJo reaped the VM |
+| Job cancelled while running | VM powered off after about 80 s (forgejo-runner's retries, section 20) |
+| Template missing | Logged; no VM or runner left |
+| VM whose job was never delivered (OrcJo stopped mid-launch) | Reaped after `assign_timeout`, and the job ran |
+| `orcjo.service` on Ubuntu 24.04, `virsh` 10.0 | Works in the sandbox; cold job delivered in 10.3 s |
+
+Not tested: `mode = system`, and overflow between providers of different types in one daemon.

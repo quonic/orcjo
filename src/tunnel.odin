@@ -1,7 +1,8 @@
 package orcjo
 
 // An SSH tunnel to a Unix socket on another host, kept up by an ssh child process. Providers use
-// it to talk to an API that only listens on a local socket (Podman), without opening a port.
+// it to talk to an API that only listens on a local socket (Podman, libvirt), without opening a
+// port.
 //
 // The child is `ssh -L <local socket>:<remote socket> <destination> cat`, with its stdin a pipe
 // held by OrcJo. When OrcJo ends, however it ends, the pipe closes, cat exits, and so does ssh.
@@ -51,6 +52,43 @@ tunnel_socket :: proc(t: ^Ssh_Tunnel) -> (path: string, err: string) {
 		return "", err
 	}
 	return tunnel_path(t, "sock"), ""
+}
+
+// Host_Socket is a provider's Unix socket: a local one, or one on another host through a tunnel.
+Host_Socket :: struct {
+	local:  string, // path of a local socket, or "" to use the tunnel
+	tunnel: Ssh_Tunnel,
+}
+
+// host_socket_open reads a provider section's `url` (and `ssh_config`). example is the socket's
+// file name, for error messages.
+host_socket_open :: proc(hs: ^Host_Socket, s: Provider_Section, example: string) -> (err: string) {
+	url := section_get(s, "url")
+	switch {
+	case strings.has_prefix(url, "unix:///"):
+		hs.local = strings.clone(url[len("unix://"):])
+	case strings.has_prefix(url, "ssh://"):
+		rest := url[len("ssh://"):]
+		slash := strings.index_byte(rest, '/')
+		// The remote path goes into ssh -L, where ':' separates.
+		if slash <= 0 || slash == len(rest) - 1 || strings.contains(rest[slash:], ":") {
+			return fmt.tprintf("config: [%s] url: expected ssh://[user@]host[:port]/path/to/%s, got %q", s.section, example, url)
+		}
+		hs.tunnel.destination = strings.clone(url[:len("ssh://") + slash])
+		hs.tunnel.remote = strings.clone(rest[slash:])
+		hs.tunnel.config = strings.clone(section_get(s, "ssh_config"))
+	case:
+		return fmt.tprintf("config: [%s] url must be ssh://host/path/to/%s or unix:///path/to/%s", s.section, example, example)
+	}
+	return ""
+}
+
+// host_socket_path returns the local path to connect to, starting the tunnel if need be.
+host_socket_path :: proc(hs: ^Host_Socket) -> (path: string, err: string) {
+	if hs.local != "" {
+		return hs.local, ""
+	}
+	return tunnel_socket(&hs.tunnel)
 }
 
 @(private = "file")
@@ -107,7 +145,7 @@ tunnel_start :: proc(t: ^Ssh_Tunnel) -> (err: string) {
 		return fmt.tprintf("tunnel to %s: pipe: %v", t.destination, perr)
 	}
 	defer os.close(r)
-	process, serr := os.process_start({command = tunnel_command(t, local), stdin = r, stderr = messages})
+	process, serr := start_process({command = tunnel_command(t, local), stdin = r, stderr = messages})
 	if serr != nil {
 		os.close(w)
 		return fmt.tprintf("tunnel to %s: starting ssh: %v", t.destination, serr)
