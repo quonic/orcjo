@@ -107,10 +107,10 @@ url = https://git.example.com/
 token_env = FJ
 
 [proxmox]
-url = https://pve1.example.com:8006/
+url = https://pve3.example.com:8006/, https://pve1.example.com:8006   ; fallback
 token_id_env = ID
 token_secret_env = SECRET
-resolve = pve1.example.com:8006:192.0.2.1
+resolve = pve3.example.com:8006:192.0.2.3, pve1.example.com:8006:192.0.2.1
 
 [pool.win2025]
 os = windows
@@ -137,7 +137,9 @@ scope = org:acme
 	testing.expect_value(t, cfg.forgejo_token, "fjtoken")
 	testing.expect_value(t, cfg.pve_secret, "s3cret")
 	testing.expect_value(t, cfg.pve_pool, "orcjo")
-	testing.expect_value(t, len(cfg.pve_resolve), 1)
+	testing.expect_value(t, len(cfg.pve_urls), 2)
+	testing.expect_value(t, cfg.pve_urls[1], "https://pve1.example.com:8006")
+	testing.expect_value(t, len(cfg.pve_resolve), 2)
 	testing.expect_value(t, len(cfg.pools), 2)
 	u := cfg.pools[0] // sorted: ubuntu, win2025
 	testing.expect_value(t, u.name, "ubuntu")
@@ -153,6 +155,90 @@ scope = org:acme
 
 	_, err = config_load("[forgejo]\nurl = x\ntoken_env = NOPE\n", getenv, context.temp_allocator)
 	testing.expect(t, strings.contains(err, "NOPE"), err)
+
+	_, err = config_load("[forgejo]\nurl = x\ntoken_env = FJ\n[proxmox]\nurl = https://a:8006/, pve1:8006\n", getenv, context.temp_allocator)
+	testing.expect(t, strings.contains(err, "pve1:8006"), err)
+}
+
+@(test)
+test_pve_fail_over :: proc(t: ^testing.T) {
+	Case :: struct {
+		method: string,
+		resp:   Http_Response,
+		err:    string,
+		want:   bool,
+	}
+	cases := []Case {
+		{"GET", {status = 200}, "", false},
+		{"POST", {status = 500}, "", true},
+		{"GET", {status = 595}, "", true},
+		{"DELETE", {status = 404}, "", false},
+		{"GET", {status = 401}, "", false},
+		{"POST", {sent = false}, "Failed to connect", true}, // never reached the node
+		{"POST", {sent = true}, "Operation timed out", false}, // the node may have cloned
+		{"GET", {sent = true}, "Operation timed out", true},
+	}
+	for c in cases {
+		testing.expectf(t, pve_fail_over(c.method, c.resp, c.err) == c.want, "%v", c)
+	}
+}
+
+// fake_pve_transport: pve1 is down (no connection), pve2 answers 500, pve3 answers 200.
+@(private = "file")
+fake_pve_calls: [dynamic]string
+
+@(private = "file")
+fake_pve_transport :: proc(req: Http_Request) -> (Http_Response, string) {
+	append(&fake_pve_calls, req.url)
+	switch {
+	case strings.has_prefix(req.url, "https://pve1"):
+		return {sent = false}, "Failed to connect to pve1 port 8006"
+	case strings.has_prefix(req.url, "https://pve2"):
+		return {status = 500, body = transmute([]u8)string(`{"message":"no quorum"}`), sent = true}, ""
+	}
+	if strings.contains(req.url, "missing") {
+		return {status = 404, sent = true}, ""
+	}
+	return {status = 200, body = transmute([]u8)string(`{"data":"ok"}`), sent = true}, ""
+}
+
+@(test)
+test_pve_endpoint_fallback :: proc(t: ^testing.T) {
+	fake_pve_calls = make([dynamic]string, context.temp_allocator)
+	p := pve_make({"https://pve1:8006/", "https://pve2:8006", "https://pve3:8006"}, "id", "s", nil, context.temp_allocator)
+	p.transport = fake_pve_transport
+
+	s: string
+	err := pve_call(p, "GET", "version", &s, {"a", "b"})
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, s, "ok")
+	testing.expect_value(t, len(fake_pve_calls), 3)
+	testing.expect_value(t, fake_pve_calls[2], "https://pve3:8006/api2/json/version?a=b")
+	testing.expect_value(t, p.current^, 2) // remembered
+
+	// The next request goes straight to pve3, and a 4xx there is final.
+	clear(&fake_pve_calls)
+	err = pve_call(p, "GET", "missing", cast(^int)nil)
+	testing.expect(t, strings.contains(err, "HTTP 404"), err)
+	testing.expect_value(t, len(fake_pve_calls), 1)
+
+	// Nothing answers: every endpoint is tried once and the last error is returned.
+	q := pve_make({"https://pve1:8006", "https://pve2:8006"}, "id", "s", nil, context.temp_allocator)
+	q.transport = fake_pve_transport
+	clear(&fake_pve_calls)
+	err = pve_call(q, "POST", "nodes/pve1/qemu/100/status/start", cast(^int)nil)
+	testing.expect(t, strings.contains(err, "no quorum"), err)
+	testing.expect_value(t, len(fake_pve_calls), 2)
+	testing.expect_value(t, q.current^, 0)
+
+	// pve2's answer is reported, not pve1's "can't connect" that came after it.
+	q.current^ = 1
+	clear(&fake_pve_calls)
+	err = pve_call(q, "GET", "version", cast(^int)nil)
+	testing.expect(t, strings.contains(err, "no quorum"), err)
+	testing.expect_value(t, len(fake_pve_calls), 2)
+
+	testing.expect_value(t, pve_host("https://pve3.example.com:8006/api2/json"), "pve3.example.com:8006")
 }
 
 @(test)

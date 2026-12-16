@@ -375,8 +375,9 @@ zone. Root tokens are fine for the manual spikes below.
 **Connectivity / TLS:** the nodes serve **Let's Encrypt** certificates for
 `pveN.spyingwind.com` (no IP SANs). OrcJo must connect by hostname with normal CA
 verification. With an IP URL, verification fails, so map name → IP (curl `--resolve` /
-`CURLOPT_RESOLVE`) when DNS isn't available. The dev workstation currently can't resolve
-the `pveN` names, although `git.spyingwind.com` resolves publicly.
+`CURLOPT_RESOLVE`) when DNS isn't available. The dev workstation couldn't resolve the `pveN`
+names at first, although `git.spyingwind.com` resolves publicly. Since 2026-12-16 the names
+resolve on the workstation and on the service VM (§16).
 
 ### 8.1 Observed state (read-only probe, 2026-12-15)
 
@@ -633,7 +634,8 @@ Known gaps:
   `onboot=1`). `deploy/install.sh` installs the binary, config, secrets (`/etc/orcjo/orcjo.env`,
   mode 0600) and `deploy/orcjo.service` (DynamicUser, sandboxed). The binary built on Fedora
   runs there: it needs glibc 2.34 at most, and Ubuntu 24.04 has 2.39. The VM cannot resolve the
-  `pveN.spyingwind.com` names either, so the config keeps the `resolve` pin.
+  `pveN.spyingwind.com` names either, so the config keeps the `resolve` pin (dropped on 2026-12-16,
+§16).
 - **Cutover.** The Windows pool also serves `windows-vm`. The persistent runner `win-runner`
   (Forgejo runner 5) was deleted, and its libvirt VM was shut down with autostart off (it was
   kept for rollback). The runner went first so that the two never competed for a job.

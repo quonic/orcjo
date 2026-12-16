@@ -108,13 +108,14 @@ main :: proc() {
 
 	d := new(Daemon)
 	d.cfg = cfg
-	d.pve = pve_make(cfg.pve_url, cfg.pve_token_id, cfg.pve_secret, cfg.pve_resolve)
+	d.pve = pve_make(cfg.pve_urls, cfg.pve_token_id, cfg.pve_secret, cfg.pve_resolve)
 	d.fj = forgejo_make(cfg.forgejo_url, cfg.forgejo_token)
 	d.launching = make(map[string]Launch)
 	d.backoff = make(map[string]time.Time)
 	d.idle_since = make(map[int]time.Time)
 	d.repo_names = make(map[i64]string)
 
+	log.infof("proxmox endpoints: %v", cfg.pve_urls)
 	for p in cfg.pools {
 		log.infof("pool %s: os=%v scope=%s labels=%v templates=%v max=%d", p.name, p.os, p.scope, p.labels, p.templates, p.max)
 	}
