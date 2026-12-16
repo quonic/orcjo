@@ -876,3 +876,19 @@ Changes that matter when upgrading:
   can be listed.
 - **Proxmox clone.** The clone is now tagged inside the clone lock, in `create`, and a clone
   that could not be tagged is destroyed there.
+
+**Live test (2026-12-16).** Prod was stopped, and the branch ran on the workstation with the
+migrated prod config.
+
+| Job | Run | Path | Delivered | Result |
+|---|---|---|---|---|
+| 4680 | 34 | Cold clone of 9113 on pve2 (`vm pve/101`) | 16.9 s | success |
+| 4681 | 35 | Warm VM `pve/101` (tag `t-9113`) | 1.5 s | success |
+
+Both jobs were reaped when the VM powered off. After job 4681 took the warm VM, the pool
+cloned a replacement in the same tick (`pve/104`), which `warm = off --once` then removed. The
+timings match the old code (sections 17–18). No VMs or runners were left behind.
+
+The prod config (`orcjo-deploy/orcjo.ini`) is migrated to `[provider.pve]`, with a backup in
+`orcjo.ini.bak-2026-12-16-preproviders`. VM 121 still runs the old binary with its old
+`/etc/orcjo/orcjo.ini` until this is deployed.
