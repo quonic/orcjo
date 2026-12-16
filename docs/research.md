@@ -681,6 +681,33 @@ runner took it, and the 60 s idle rule still applies. The idle rule also covers 
 new tags and tokens without the scope. The same test then took 13 s from delivery to destroy, and
 a normal job (run 16) still succeeded.
 
+## 16. Every runs-on label on Windows; Proxmox endpoint fallback (2026-12-16) ✅
+
+**Windows labels (#2).** `bootstrap.ps1` wrote only `job.json`'s `label` (the first `runs-on`
+label) into the runner config, so a job with `runs-on: [windows-vm, gpu]` got a runner without
+`gpu`. It now writes one `'<label>:host'` entry per item of `labels` (falling back to `label`), as
+the Linux bootstrap does. Labels are single-quoted in the YAML and control characters are refused;
+the handle must match `[A-Za-z0-9-]+` before it reaches `cmd.exe`. Template **9201** on pve3 was
+built with it (`build.sh all pve3 9201`, 14 min) and production switched to it; 9200 is kept for
+rollback. `quonic/orcjo-test`'s `spike-windows.yml` now runs on `[orcjo-win2025, windows-vm]`:
+run 17 (job 4656) was delivered 20 s after it was queued and succeeded.
+
+**Proxmox endpoints (#4).** `[proxmox] url` takes a list. A request goes to the endpoint that
+last answered. On a 5xx, or a transport error that sent nothing (no connection, DNS, TLS), it
+moves on to the next, and the endpoint that answers is remembered for later requests. A GET also
+moves on after a timeout midway; a write does not, since the node may have acted on it. If all
+fail, the first error a node answered with is returned (a real `HTTP 500: ... does not exist`, not
+a later "can't connect"). Tested against the cluster with a dead address and an unresolvable name
+ahead of pve3: the first call took 1.1 s and the next went straight to pve3 (8 ms).
+
+**DNS.** The `pveN.spyingwind.com` names (and the short `pveN`) now resolve on the workstation and
+on the service VM, so production dropped its `resolve` pin and lists pve3, pve1 and pve2. URLs
+must use the full names: the certificates don't cover `pveN`, so `https://pve1:8006/` fails TLS.
+
+**Still open.** Both templates exist only on pve3, and linked clones are node-local, so jobs stop
+while pve3 is down even though the API answers elsewhere. Templates on other nodes, listed in
+`templates = pve3:…, pve1:…`, would close that gap.
+
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/
 [neo]: https://github.com/neodymium6/forgejo-ephemeral-runner
