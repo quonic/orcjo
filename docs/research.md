@@ -775,6 +775,13 @@ rule removed, it restarts the bootstrap, which powers the VM off.
 
 Production now lists 9111, 9112 and 9113. Three jobs dispatched together went to pve3 and pve2
 (runs 27–29), and one with the config narrowed to pve1 (run 30). All succeeded, delivered 17–22 s
-after pickup. Clones still run `apt upgrade` on first boot, and needrestart may still restart
-other services, for example `qemu-guest-agent` during a delivery. Setting `ciupgrade=0` on the
-templates would stop that and save boot time.
+after pickup.
+
+**`ciupgrade=0`.** Set on 9111–9113 afterwards (PVE allows it on a template; no rebuild), and
+`build.sh` now sets it when it converts a template, after the build's own upgrade. Clones skip
+`apt upgrade`, so needrestart has nothing to restart at all, `qemu-guest-agent` included. In a
+test clone of 9111, cloud-init finished 9.8 s after boot with no apt run (the newest apt history
+entry is the template build's). Runs 31 and 32 were delivered 16.8 s and 19.0 s after pickup, the
+same as before, since that wait is the guest agent. The jobs finished sooner, though, because the
+bootstrap waits for cloud-init before it starts the runner: delivered → VM destroyed took 6–11 s,
+against 18–21 s for runs 27–29. The rule from #9 stays, for any apt run later.

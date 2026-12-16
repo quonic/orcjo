@@ -43,5 +43,7 @@ gexec cloud-init status --wait --long; el "cloud-init finished"
 gexec sh -c 'test -f /etc/orcjo/template-ready && test -f /etc/needrestart/conf.d/orcjo.conf && systemctl is-enabled orcjo-bootstrap.service && /usr/local/bin/forgejo-runner --version && git --version && df -h / | tail -1'
 gexec sh -c 'cloud-init clean --logs --machine-id --seed && rm -f /etc/ssh/ssh_host_* && sync'; el "cloud-init reset"
 UPID=$(pve POST "nodes/$NODE/qemu/$ID/status/shutdown" -d timeout=120); pve_wait_task "$NODE" "$UPID"; el "shut down"
-pve PUT "nodes/$NODE/qemu/$ID/config" -d delete=cicustom >/dev/null
+# ciupgrade=0: clones skip apt upgrade on first boot (faster, and needrestart restarts nothing, #9).
+# The template itself was upgraded above, while it was built.
+pve PUT "nodes/$NODE/qemu/$ID/config" -d delete=cicustom -d ciupgrade=0 >/dev/null
 UPID=$(pve POST "nodes/$NODE/qemu/$ID/template"); [[ $UPID == null ]] || pve_wait_task "$NODE" "$UPID"; el "converted to template $ID"
