@@ -41,6 +41,23 @@ Requirements:
 
 ## How OrcJo tracks VMs
 
-OrcJo keeps no database. Job VMs carry PVE tags `orcjo-job;p-<pool>;h-<job handle>;r-<runner id>`,
-and its runners have the description `orcjo:<job handle>`. OrcJo only destroys VMs with those
-tags and only deletes ephemeral runners with that description.
+OrcJo keeps no database. Job VMs carry PVE tags
+`orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>`, and its runners
+have the description `orcjo:<job handle>`. Warm VMs carry `orcjo-warm;p-<pool>;t-<template vmid>`.
+OrcJo only destroys VMs with those tags and only deletes ephemeral runners with that description.
+
+## Warm VMs
+
+A pool with `warm = N` keeps up to N VMs cloned, booted and waiting at the mailbox, with no
+runner. A job takes one of them, if there is one, before a new clone is made: OrcJo registers
+the runner, re-tags the VM as a job VM (adding `a-<unix time>`, from which `assign_timeout` and
+`max_lifetime` count), and writes the mailbox. Warm VMs count against `max`. Waiting jobs come
+first; warm VMs are cloned in the background only into the slots they leave free.
+
+A warm VM is destroyed and replaced when it stops, when its guest agent has not answered within
+`boot_timeout`, when it is older than `warm_max_age`, when its template is no longer in the
+pool's `templates`, or when the pool has more than `warm` (also after `warm` is lowered or
+`[orcjo] warm = off`). `--once` never makes warm VMs.
+
+Before rebuilding a template in place, restart OrcJo with `warm = off`: PVE will not delete a
+template that still has linked clones.

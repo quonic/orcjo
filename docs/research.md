@@ -746,6 +746,57 @@ Other sources: [Forgejo Actions security (ephemeral runners)](https://forgejo.or
 [PVE qm docs](https://pve.proxmox.com/pve-docs/qm.1.html),
 [PVE 9.1 OCI in LXC](https://www.virtualizationhowto.com/2025/11/proxmox-ve-9-1-launches-with-oci-image-support-vtpm-snapshots-and-big-sdn-upgrades/).
 
+## 17. Warm pools (2026-12-16, #3)
+
+Implemented as decided in #3; README "Warm VMs" describes the behaviour. Notes on the code:
+
+- Warm VMs are tagged `orcjo-warm;p-<pool>;t-<template vmid>`. A refill thread clones, tags,
+  starts and returns; the main loop pings the guest agent of a warm VM once it is older than
+  `boot_timeout`, and remembers the answer. A job may take a warm VM that is still booting.
+- **Job age.** A formerly warm VM's uptime includes its wait, so assignment adds `a-<unix time>`
+  and reaping measures `assign_timeout` and `max_lifetime` from that.
+- **Single assignment.** The main loop alone chooses a warm VM for a job and records it in the
+  launch map before the launch thread starts (rather than under `clone_mu`, which only launch
+  and refill threads take). The tick snapshots launches and refills before listing VMs, and a
+  warm VM a job took is not offered again for 30 s, even if the VM list still shows its warm
+  tags (it still counts as warm, so no replacement is cloned for it).
+- **Stale status.** `cluster/resources` refreshes VM status about every 10 s, so a warm VM just
+  started is listed as `stopped`. A warm VM listed as stopped is checked with `status/current`
+  before it is destroyed.
+- **Failures.** Retag fails: the runner is deleted, the VM stays warm, and the job waits the
+  usual 60 s. A warm VM found not running, or a failure after retag: the VM is destroyed (or left
+  to the next poll) and the job is retried on the next poll without the 60 s backoff. A failed
+  refill holds off that pool's refills for 60 s.
+- Delivery logs say `warm` or `cold clone`. The jobs API gives no queue time, so the logged time
+  is from OrcJo picking the job up to delivery.
+
+Cluster test (2026-12-16, `warm = 1` on the ubuntu pool; the service on VM 121 stopped and this
+branch run from the workstation with the production config):
+
+| Case | Picked up → delivered | Result |
+|---|---|---|
+| One job, warm VM | 1.5 s (≈3 s after dispatch) | success |
+| Two jobs at once | warm: 1.5 s; cold clone: 19.5 s | warm success; cold: see below |
+| Job retried after its cold VM was destroyed | warm: 1.4 s | success |
+| Restart with `[orcjo] warm = off`, `--once` | warm VM destroyed on the first poll | |
+
+A warm VM is cloned and started in about 3.2 s, and a replacement is started as soon as a job takes one.
+Bugs found by the test and fixed: the launch thread read the warm VM's node name from memory
+the main loop had freed, and a just-started warm VM listed as `stopped` was destroyed while running
+(see "Stale status" above).
+
+**Template race (not warm pools; affects cold clones).** In the cold clone, the bootstrap took the mailbox
+at 17:37:39 and blocked in `cloud-init status --wait`. At 17:38:12 cloud-final ran
+`systemctl restart orcjo-bootstrap.service` (needrestart after apt), which killed it and wiped
+`/run/orcjo` (`RuntimeDirectory=`). The new instance waits forever for a mailbox that already
+came, so the VM idles until `assign_timeout`. A warm VM is past cloud-init when a job comes, so
+it doesn't hit this race. Fixed in the template (#9, §18).
+
+Test lesson: never run a second OrcJo against the same cluster; two daemons fight (each trims
+the other's warm VMs and refills, in a clone/destroy loop). A refill killed between clone and
+tag leaves a VM with the template's tags (`orcjo;template`) that no OrcJo run will remove; the
+same was already true of a cold launch killed at that point.
+
 ## 18. Ubuntu bootstrap survives needrestart; templates 9111–9113 (2026-12-16, #9) ✅
 
 **Cause.** PVE's `ciupgrade` is on unless set, so each clone's first boot runs `apt upgrade` in
