@@ -681,7 +681,7 @@ runner took it, and the 60 s idle rule still applies. The idle rule also covers 
 new tags and tokens without the scope. The same test then took 13 s from delivery to destroy, and
 a normal job (run 16) still succeeded.
 
-## 16. Every runs-on label on Windows; Proxmox endpoint fallback (2026-12-16) ✅
+## 16. Every runs-on label on Windows; Proxmox endpoint fallback; templates on every node (2026-12-16) ✅
 
 **Windows labels (#2).** `bootstrap.ps1` wrote only `job.json`'s `label` (the first `runs-on`
 label) into the runner config, so a job with `runs-on: [windows-vm, gpu]` got a runner without
@@ -704,9 +704,31 @@ ahead of pve3: the first call took 1.1 s and the next went straight to pve3 (8 m
 on the service VM, so production dropped its `resolve` pin and lists pve3, pve1 and pve2. URLs
 must use the full names: the certificates don't cover `pveN`, so `https://pve1:8006/` fails TLS.
 
-**Still open.** Both templates exist only on pve3, and linked clones are node-local, so jobs stop
-while pve3 is down even though the API answers elsewhere. Templates on other nodes, listed in
-`templates = pve3:…, pve1:…`, would close that gap.
+**Templates on every node.** Linked clones are node-local, so with templates only on pve3 jobs
+stopped while pve3 was down, even with the API answering elsewhere. Each node now has both:
+
+| node | Ubuntu | Windows |
+|------|--------|---------|
+| pve3 | 9101 | 9201 |
+| pve1 | 9102 | 9202 |
+| pve2 | 9103 | 9203 |
+
+9102 and 9103 were built from template 999 on pve1 (`ubuntu-template/build.sh pve1 999 9102 pve1`,
+then `… 9103 pve2`, which migrates the clone before first boot), about 2.5 min each. pve1's
+vendor snippet was the pre-mailbox one from 9100, and pve2 had none; both now have the repo's.
+The Windows ISOs were copied from pve3 (checksums match), and 9202/9203 were built one after the
+other (the build state in `~/.local/share/orcjo-win` is shared), 15 and 19 min. 9203's first
+provision stopped on a Git installer whose SHA-256 didn't match; the same URL hashed correctly
+here, so the download was damaged, and `build.sh provision pve2 9203` then `finalize` finished
+it. Template 9200 was deleted.
+
+Each template ran a job with the production config narrowed to it (runs 1846, 1847, 1849, 1850;
+the Windows runs on `[orcjo-win2025, windows-vm]`). Rebuilding a template now means rebuilding it
+on all three nodes.
+
+**Bursts.** `pick_template` takes the node with the most free memory, from a node list read once
+per poll. A new clone uses no memory until it boots, so every job launched in one poll went to the
+same node. Each pick now counts the template's `maxmem` against its node.
 
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/
