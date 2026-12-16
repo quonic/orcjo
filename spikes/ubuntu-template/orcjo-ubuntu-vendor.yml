@@ -63,6 +63,13 @@ write_files:
 
       [Install]
       WantedBy=multi-user.target
+  # A clone's first boot runs apt upgrade (PVE's ciupgrade defaults to on), and needrestart then
+  # restarts services. Restarting the bootstrap kills it while it holds a delivered job and wipes
+  # /run/orcjo (RuntimeDirectory), so the job is lost (#9).
+  - path: /etc/needrestart/conf.d/orcjo.conf
+    content: |
+      # OrcJo: never restart the job mailbox bootstrap (#9).
+      $nrconf{override_rc}{qr(^orcjo-bootstrap\.service$)} = 0;
 runcmd:
   - [systemctl, enable, --now, qemu-guest-agent]
   - [curl, -fsSL, --retry, "3", -o, /usr/local/bin/forgejo-runner, "https://code.forgejo.org/forgejo/runner/releases/download/v13.3.0/forgejo-runner-13.3.0-linux-amd64"]
