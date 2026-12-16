@@ -816,9 +816,10 @@ Tested in a clone of 9111 by reinstalling `bash` (so the bootstrap's bash is out
 being deferred", and the bootstrap (same PID) and a marker file in `/run/orcjo` survive. With the
 rule removed, it restarts the bootstrap, which powers the VM off.
 
-**Templates.** Built from 999 alongside the old ones, which are kept for rollback:
+**Templates.** Built from 999 alongside the old ones. The old ones were kept for rollback until
+the new ones had run in production, then deleted the same day:
 
-| node | new | old (rollback) | build |
+| node | new | old (deleted) | build |
 |------|-----|----------------|-------|
 | pve3 | 9111 | 9101 | 4 min |
 | pve1 | 9112 | 9102 | 2.5 min |
