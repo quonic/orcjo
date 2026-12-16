@@ -9,7 +9,7 @@ scheduler, the reaper, warm pools and the Forgejo side are shared by every provi
 |---|---|---|
 | `proxmox` | `src/provider_proxmox.odin` | Supported |
 | `podman` | `src/provider_podman.odin` | Supported |
-| `libvirt` | | Planned (#6) |
+| `libvirt` | `src/provider_libvirt.odin` | Supported; Linux guests only |
 | `fake` | `src/provider_fake_test.odin` | Unit tests only; the smallest complete example |
 
 ## Configuration
@@ -32,12 +32,34 @@ labels = orcjo-ubuntu-24.04
 templates = pve1:9111
 ```
 
+## libvirt
+
+Each job gets its own QEMU/KVM virtual machine. OrcJo drives libvirt with `virsh`, so install that
+where OrcJo runs (`libvirt-clients` on Debian and Ubuntu). A template is a shut-off domain with one
+disk. A job VM is a copy of the template's definition, and its disk is a qcow2 overlay on the
+template's, so cloning takes well under a second and the template is never written to. Memory and
+CPUs are the template's. `ORCJO_ID` anywhere in the template's definition becomes the VM's name; the
+Ubuntu template passes it to cloud-init as the host name and instance ID.
+
+**Network.** VMs of an unprivileged user go through passt. They can reach your LAN and the
+Internet, like the host itself, and nothing can connect to them. passt normally also lets a VM
+reach services on the host's loopback. `provider-host.sh` turns that off with a wrapper
+(`~orcjo/libexec/passt`), because libvirt has no setting for it. If you set up a host in another
+way, see to this yourself.
+
+**System mode.** With `mode = system` and the socket of the host's own libvirt, OrcJo can use
+bridged networks, but its key then controls every VM on that host, and is as good as root there.
+This mode has not been tested.
+
+**Limits.** Only templates that boot with BIOS firmware and have exactly one file-backed disk are
+supported; UEFI and Windows are planned (#13). To replace a template, build one with a new name,
+change `templates`, and remove the old one once no VM uses it.
+
 ## Podman
 
 Each job gets its own container, with limits on memory, CPUs and processes. The container's
 image has the same mailbox bootstrap as the VM templates. OrcJo uses the Podman REST API on the
-host's Unix socket. For a remote host, it runs `ssh` to forward that socket, so no port is opened,
-and starts `ssh` again if it ends.
+host's Unix socket.
 
 **Who may use it.** Containers share the host's kernel, which is a weaker wall than a VM. A pool
 must therefore name the repositories it trusts in `repos`, or have an `org:` or `repo:` scope.
@@ -48,23 +70,29 @@ and services on the host that listen on all addresses (but not those on its loop
 **Limits.** There are no warm containers, because a container's labels can't change after it is
 made. Jobs run straight in the container, so workflows can't use `container:` or `services:`.
 
-**Set up a host** with Podman 4 or later and systemd:
+## Setting up a libvirt or Podman host
+
+The host needs systemd, sshd, and Podman 4 or later, or libvirt with QEMU/KVM and
+[passt](https://passt.top/). One host can serve both.
 
 ```sh
-ssh-keygen -t ed25519 -N '' -f orcjo_ssh_key          # OrcJo's key for this host
-deploy/podman-host.sh root@box orcjo_ssh_key.pub      # user "orcjo", rootless socket, key
-images/build.sh root@box                              # localhost/orcjo-runner:ubuntu-24.04
+ssh-keygen -t ed25519 -N '' -f orcjo_ssh_key                        # OrcJo's key for this host
+deploy/provider-host.sh root@box orcjo_ssh_key.pub podman libvirt   # or only one of them
+images/build.sh root@box                        # podman: localhost/orcjo-runner:ubuntu-24.04
+spikes/libvirt-template/build.sh root@box       # libvirt: the domain orcjo-ubuntu-2404
 ```
 
-`podman-host.sh` prints the socket's path for `url`. The key can only forward connections; it
-gives no shell. Whoever holds it can still run any container as the host's `orcjo` user, so treat
-it as a secret. Run `images/build.sh` again now and then for security updates.
+`provider-host.sh` makes an unprivileged user `orcjo`, which owns the containers and VMs, and
+prints each socket's path for `url`. OrcJo runs `ssh` to forward that socket, so no port is
+opened, and starts `ssh` again if it ends. The key can only forward connections; it gives no
+shell. Whoever holds it can still run any container or VM as the host's `orcjo` user, so treat it
+as a secret. Rebuild the image and the template now and then for security updates.
 
 **When OrcJo runs as a service,** it has no home directory, so give it the key as a systemd
 credential and an `ssh_config` with absolute paths:
 
 ```ini
-# /etc/systemd/system/orcjo.service.d/podman.conf
+# /etc/systemd/system/orcjo.service.d/ssh.conf
 [Service]
 LoadCredential=ssh_key:/etc/orcjo/ssh_key
 ```
@@ -80,8 +108,8 @@ Host box
 	StrictHostKeyChecking yes
 ```
 
-Use one provider section per host and user. Two sections (or two OrcJos) on the same socket would
-each treat the other's containers as their own.
+Use one provider section per host, user and type. Two sections (or two OrcJos) on the same socket
+would each treat the other's machines as their own.
 
 ## What a provider must do
 
@@ -140,11 +168,12 @@ powers off. Every provider uses the same bootstrap. See `spikes/ubuntu-template/
 
 1. Create `src/provider_<type>.odin` with a `<type>_provider := Provider_Type{...}` value and
    its procedures. The client code for the platform can go in the same file. Use the
-   `http.odin` curl client, or `core:os` processes for CLI tools.
+   `http.odin` curl client, or `run_command` (`command.odin`) for CLI tools. `Host_Socket`
+   (`tunnel.odin`) reaches a Unix socket on another host.
 2. Add `&<type>_provider` to `provider_types` in `src/provider.odin`.
 3. Write unit tests for anything that maps platform data to `Machine` values without the
-   platform itself, as `test_pve_machines` and `provider_podman_test.odin` do. Daemon behaviour is already covered by the
-   fake provider's tests.
+   platform itself, as `test_pve_machines`, `provider_podman_test.odin` and `provider_libvirt_test.odin` do. Daemon
+   behaviour is already covered by the fake provider's tests.
 4. Document the section's keys at the top of your file and in `orcjo.example.ini`, and add a
    row to the table above.
 5. Test against a real host. A good check is one job, cold and warm, that ends in a destroyed

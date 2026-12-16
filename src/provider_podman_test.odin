@@ -18,7 +18,7 @@ pod_fake :: proc(req: Http_Request) -> (Http_Response, string) {
 @(private = "file")
 pod_test_provider :: proc() -> Provider {
 	pod := new(Podman, context.temp_allocator)
-	pod^ = Podman{socket = "/run/p.sock", memory = 4 << 30, cpus = 1.5, pids = 100, transport = pod_fake}
+	pod^ = Podman{socket = {local = "/run/p.sock"}, memory = 4 << 30, cpus = 1.5, pids = 100, transport = pod_fake}
 	pod_seen = make([dynamic]Http_Request, context.temp_allocator)
 	return Provider{name = "ama", type = &podman_provider, data = pod}
 }
@@ -81,8 +81,8 @@ test_podman_create :: proc(t: ^testing.T) {
 	testing.expect_value(t, pod_destroy(&p, "", "orcjo-x-2"), "")
 	testing.expect(t, pod_start(&p, "", "orcjo-x-2") != "")
 
-	a, _ := pod_new_id(&p, "lin")
-	b, _ := pod_new_id(&p, "lin")
+	a, _ := random_machine_id(&p, "lin")
+	b, _ := random_machine_id(&p, "lin")
 	testing.expect(t, strings.has_prefix(a, "orcjo-lin-") && len(a) == len("orcjo-lin-") + 8 && a != b, a)
 }
 
@@ -114,18 +114,18 @@ test_podman_config :: proc(t: ^testing.T) {
 	cfg, err := load(URL + "\nssh_config = /etc/orcjo/ssh_config\nmemory = 512m\ncpus = 0.5", "repos = quonic/orcjo, acme/*")
 	testing.expect_value(t, err, "")
 	pod := (^Podman)(cfg.providers[0].data)
-	testing.expect_value(t, pod.tunnel.destination, "ssh://orcjo@ama:2222")
-	testing.expect_value(t, pod.tunnel.remote, "/run/user/1001/podman/podman.sock")
+	testing.expect_value(t, pod.socket.tunnel.destination, "ssh://orcjo@ama:2222")
+	testing.expect_value(t, pod.socket.tunnel.remote, "/run/user/1001/podman/podman.sock")
 	testing.expect_value(t, pod.memory, 512 << 20)
 	testing.expect_value(t, pod.cpus, 0.5)
 	testing.expect_value(t, len(cfg.pools[0].repos), 2)
 	testing.expect_value(t, cfg.pools[0].templates[0].id, "localhost/orcjo-runner:ubuntu-24.04")
-	cmd := strings.join(tunnel_command(&pod.tunnel, "/tmp/s"), " ", context.temp_allocator)
+	cmd := strings.join(tunnel_command(&pod.socket.tunnel, "/tmp/s"), " ", context.temp_allocator)
 	testing.expect(t, strings.has_prefix(cmd, "ssh -F /etc/orcjo/ssh_config ") && strings.has_suffix(cmd, "-L /tmp/s:/run/user/1001/podman/podman.sock ssh://orcjo@ama:2222 cat"), cmd)
 
 	cfg, err = load("url = unix:///run/podman.sock", "scope = org:acme") // the scope already limits it
 	testing.expect_value(t, err, "")
-	testing.expect_value(t, (^Podman)(cfg.providers[0].data).socket, "/run/podman.sock")
+	testing.expect_value(t, (^Podman)(cfg.providers[0].data).socket.local, "/run/podman.sock")
 
 	Case :: struct {
 		provider, pool, want: string,

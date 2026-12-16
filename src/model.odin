@@ -350,7 +350,7 @@ warm_stale_reason :: proc(p: Pool, o: Owned_Vm) -> string {
 		}
 	}
 	if !tpl_ok {
-		return fmt.tprintf("template %s on %s is no longer one of the pool's templates", o.template, o.node)
+		return fmt.tprintf("template %s%s is no longer one of the pool's templates", o.template, on_node(o.node))
 	}
 	if o.uptime > i64(p.warm_max_age) {
 		return fmt.tprintf("older than warm_max_age (%ds)", p.warm_max_age)

@@ -19,6 +19,7 @@ package orcjo
 //   - Results (strings, slices) are allocated with context.temp_allocator; the caller frees it.
 //   - Errors are returned as messages ("" means success), ready to log.
 
+import "core:crypto"
 import "core:encoding/ini"
 import "core:fmt"
 import "core:os"
@@ -112,7 +113,7 @@ Provider_Type :: struct {
 }
 
 // provider_types: every provider type OrcJo knows. Add new ones here.
-provider_types := [?]^Provider_Type{&proxmox_provider, &podman_provider}
+provider_types := [?]^Provider_Type{&proxmox_provider, &podman_provider, &libvirt_provider}
 
 provider_type_by_name :: proc(name: string) -> (^Provider_Type, bool) {
 	for t in provider_types {
@@ -134,6 +135,13 @@ provider_type_names :: proc() -> string {
 // supports_warm: whether a provider's pools may keep warm machines.
 supports_warm :: proc(p: ^Provider) -> bool {
 	return p.type.set_tags != nil
+}
+
+// random_machine_id is a new_id for platforms where machines are named, not numbered.
+random_machine_id :: proc(p: ^Provider, pool: string) -> (id: string, err: string) {
+	r: [4]u8
+	crypto.rand_bytes(r[:])
+	return vm_name(pool, fmt.tprintf("%02x%02x%02x%02x", r[0], r[1], r[2], r[3])), ""
 }
 
 // provider_nodes lists the provider's nodes, or, for a provider without placement, makes one

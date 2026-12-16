@@ -17,7 +17,6 @@ package orcjo
 // about a second anyway. Containers share the host's kernel, so a pool must say which
 // repositories it trusts (Provider_Type.shared_kernel).
 
-import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strconv"
@@ -31,7 +30,7 @@ podman_provider := Provider_Type {
 	open            = pod_open,
 	parse_template  = pod_parse_template,
 	list            = pod_list,
-	new_id          = pod_new_id,
+	new_id          = random_machine_id,
 	create          = pod_create,
 	start           = pod_start,
 	stop            = pod_stop,
@@ -45,8 +44,7 @@ POD_LABEL_TAGS :: "orcjo.tags"
 POD_LABEL_DESCRIPTION :: "orcjo.description"
 
 Podman :: struct {
-	socket:    string, // local socket path, or "" to use the tunnel
-	tunnel:    Ssh_Tunnel,
+	socket:    Host_Socket,
 	memory:    i64, // bytes
 	cpus:      f64,
 	pids:      int,
@@ -68,23 +66,7 @@ pod_of :: proc(p: ^Provider) -> ^Podman {
 pod_open :: proc(s: Provider_Section) -> (data: rawptr, err: string) {
 	pod := new(Podman)
 	pod.transport = http_do
-	url := section_get(s, "url")
-	switch {
-	case strings.has_prefix(url, "unix:///"):
-		pod.socket = strings.clone(url[len("unix://"):])
-	case strings.has_prefix(url, "ssh://"):
-		rest := url[len("ssh://"):]
-		slash := strings.index_byte(rest, '/')
-		// The remote path goes into ssh -L, where ':' separates.
-		if slash <= 0 || slash == len(rest) - 1 || strings.contains(rest[slash:], ":") {
-			return nil, fmt.tprintf("config: [%s] url: expected ssh://[user@]host[:port]/path/to/podman.sock, got %q", s.section, url)
-		}
-		pod.tunnel.destination = strings.clone(url[:len("ssh://") + slash])
-		pod.tunnel.remote = strings.clone(rest[slash:])
-		pod.tunnel.config = strings.clone(section_get(s, "ssh_config"))
-	case:
-		return nil, fmt.tprintf("config: [%s] url must be ssh://host/path/to/podman.sock or unix:///path/to/podman.sock", s.section)
-	}
+	if err = host_socket_open(&pod.socket, s, "podman.sock"); err != "" {return nil, err}
 	ok: bool
 	if pod.memory, ok = parse_size(section_get(s, "memory", "4g")); !ok || pod.memory <= 0 {
 		return nil, fmt.tprintf("config: [%s] memory: expected a size such as 512m or 4g", s.section)
@@ -128,11 +110,9 @@ pod_parse_template :: proc(s: string) -> (t: Template, ok: bool) {
 @(private = "file")
 pod_request :: proc(p: ^Provider, method, path: string, ok: []int, body: []u8 = nil, content_type := "", timeout := 60) -> (resp: Http_Response, err: string) {
 	pod := pod_of(p)
-	socket := pod.socket
-	if socket == "" {
-		if socket, err = tunnel_socket(&pod.tunnel); err != "" {
-			return
-		}
+	socket: string
+	if socket, err = host_socket_path(&pod.socket); err != "" {
+		return
 	}
 	headers := make([dynamic]string, 0, 1, context.temp_allocator)
 	if content_type != "" {
@@ -229,12 +209,6 @@ pod_status :: proc(p: ^Provider, node, id: string) -> (st: Machine_Status, err: 
 		return {}, fmt.tprintf("podman: no container %s", id)
 	}
 	return Machine_Status{status = ms[0].status, uptime = ms[0].uptime}, ""
-}
-
-pod_new_id :: proc(p: ^Provider, pool: string) -> (id: string, err: string) {
-	r: [4]u8
-	crypto.rand_bytes(r[:])
-	return vm_name(pool, fmt.tprintf("%02x%02x%02x%02x", r[0], r[1], r[2], r[3])), ""
 }
 
 pod_create_body :: proc(pod: ^Podman, req: Create_Request) -> (body: []u8, ok: bool) {

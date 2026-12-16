@@ -2,7 +2,7 @@
 # Build an OrcJo runner image in the orcjo user's rootless storage on a Podman host.
 # Usage: images/build.sh ROOT@HOST [IMAGE_DIR]     (default ubuntu-24.04)
 # The result is localhost/orcjo-runner:<IMAGE_DIR>, which is what a pool's `templates` names.
-# Run deploy/podman-host.sh first. Running job containers keep the image they started with.
+# Run deploy/provider-host.sh first. Running job containers keep the image they started with.
 set -euo pipefail
 HOST=${1:?root@host} NAME=${2:-ubuntu-24.04}
 cd "$(dirname "$0")/$NAME"
