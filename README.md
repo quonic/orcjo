@@ -1,14 +1,15 @@
 # OrcJo
 
-Forgejo runner orchestration for Proxmox
+Forgejo runner orchestration for Proxmox and Podman
 
 OrcJo polls Forgejo for waiting Actions jobs. For each job it registers a single-use
 (ephemeral) runner, makes a linked clone of a VM template on Proxmox VE, and hands the clone
 the runner token and job details through the QEMU guest agent. The VM runs that one job and
 powers off, and OrcJo then destroys it. Linux and Windows Server 2025 templates are supported.
 
-Proxmox VE is the only provider so far; libvirt/QEMU and Podman are planned (#6).
-[docs/providers.md](docs/providers.md) explains how providers work and how to add one.
+Jobs of repositories you trust can also run in containers on a Podman host, which start in
+under a second. libvirt/QEMU is planned (#6). [docs/providers.md](docs/providers.md) explains how
+to set up each provider and how to add one.
 
 See [docs/research.md](docs/research.md) for the design research and spike results.
 
@@ -40,7 +41,9 @@ Requirements:
 - For each `[provider.NAME]` with `type = proxmox`: a Proxmox VE API token that can clone,
   configure, start, stop and destroy VMs in the resource pool named in that section (default
   `orcjo`), and use the guest agent.
-- VM templates with the OrcJo mailbox bootstrap, made by `spikes/ubuntu-template/build.sh` and
+- For each provider with `type = podman`: a host prepared with `deploy/podman-host.sh`, an image
+  built with `images/build.sh`, and `ssh` where OrcJo runs.
+- For Proxmox, VM templates with the OrcJo mailbox bootstrap, made by `spikes/ubuntu-template/build.sh` and
   `spikes/windows-template/build.sh`.
 
 ## How OrcJo tracks VMs
@@ -50,6 +53,15 @@ OrcJo keeps no database. Each job VM carries a tag string, which a provider stor
 `orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>`, and its runners
 have the description `orcjo:<job handle>`. Warm VMs carry `orcjo-warm;p-<pool>;t-<template id>`.
 OrcJo only destroys VMs with those tags and only deletes ephemeral runners with that description.
+
+## Which pool a job goes to
+
+A pool can run a job if its `labels` include every label in the job's `runs-on` and, when the
+pool has a `repos` list, the job's repository is on it. If several pools can, they are tried in
+the order of their names: first for a warm VM, then for a free slot. So give pools on different
+providers the same label to let jobs overflow from one to the next when it is full or down, and
+give a pool a label of its own to let workflows ask for that provider. A pool where a launch
+failed is tried last for five minutes.
 
 ## Warm VMs
 

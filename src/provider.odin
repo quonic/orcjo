@@ -74,6 +74,9 @@ Provider :: struct {
 Provider_Type :: struct {
 	name:            string, // the `type =` value
 	template_syntax: string, // how a template is written, for config errors ("node:vmid")
+	// shared_kernel: machines are containers on the host's kernel, a weaker wall than a VM. The
+	// config then only accepts Linux pools that name the repositories they trust.
+	shared_kernel:   bool,
 
 	// open reads the provider's config section and returns its state (allocated with
 	// context.allocator, kept for the life of the process). It must not contact the platform.
@@ -109,7 +112,7 @@ Provider_Type :: struct {
 }
 
 // provider_types: every provider type OrcJo knows. Add new ones here.
-provider_types := [?]^Provider_Type{&proxmox_provider}
+provider_types := [?]^Provider_Type{&proxmox_provider, &podman_provider}
 
 provider_type_by_name :: proc(name: string) -> (^Provider_Type, bool) {
 	for t in provider_types {

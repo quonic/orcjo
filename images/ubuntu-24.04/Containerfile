@@ -1,0 +1,28 @@
+# OrcJo job container: Ubuntu 24.04 with forgejo-runner and the mailbox bootstrap.
+# Meant to behave like the Ubuntu VM template (spikes/ubuntu-template), so one label can be
+# served by both. Build it on the Podman host with images/build.sh. It holds no credentials.
+FROM docker.io/library/ubuntu:24.04
+
+ARG RUNNER_VERSION=13.3.0
+ARG RUNNER_SHA256=29c95bf65db9444abdd08851c46c26fd81fc6849033d2b055cadcedb1014c5de
+
+# The first line matches the VM template's packages; the rest is in the Ubuntu cloud image
+# already, but not in the container image.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      git curl ca-certificates jq \
+      bzip2 file gnupg iproute2 iputils-ping less openssh-client procps python3 rsync unzip wget xz-utils zstd \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL --retry 3 -o /usr/local/bin/forgejo-runner \
+      "https://code.forgejo.org/forgejo/runner/releases/download/v${RUNNER_VERSION}/forgejo-runner-${RUNNER_VERSION}-linux-amd64" \
+ && echo "${RUNNER_SHA256}  /usr/local/bin/forgejo-runner" | sha256sum -c - \
+ && chmod 0755 /usr/local/bin/forgejo-runner
+
+# The ubuntu image has a user "ubuntu" with UID 1000; jobs run as "runner", as on the VMs.
+RUN userdel --remove ubuntu 2>/dev/null; useradd --create-home --shell /bin/bash runner \
+ && install -d -o runner -g runner -m 0700 /home/runner/work \
+ && install -d -m 0700 /run/orcjo
+
+COPY --chmod=0755 orcjo-bootstrap /usr/local/sbin/orcjo-bootstrap
+ENTRYPOINT ["/usr/local/sbin/orcjo-bootstrap"]

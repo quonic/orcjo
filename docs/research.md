@@ -892,3 +892,44 @@ timings match the old code (sections 17–18). No VMs or runners were left behin
 The prod config (`orcjo-deploy/orcjo.ini`) is migrated to `[provider.pve]`, with a backup in
 `orcjo.ini.bak-2026-12-16-preproviders`. VM 121 still runs the old binary with its old
 `/etc/orcjo/orcjo.ini` until this is deployed.
+
+## 20. Podman provider and label overflow (2026-12-16, #6, part 2) ✅
+
+**Remote access.** The daemon on VM 121 needs the rootless socket of a user on `ama`. Serving
+the API on a TCP port would hand control of that account to the network, so OrcJo runs `ssh -L <local socket>:<remote socket> host cat` and
+points curl at the local socket. The child's stdin is a pipe that OrcJo holds: when OrcJo ends,
+even by `kill -9`, `cat` sees the end of the pipe and ssh exits. The key is limited to
+`restrict,port-forwarding,command="cat"`.
+
+**Trust.** A pool has a `repos` list instead of a narrower Forgejo scope. Runners are launched for
+one job handle, so a global runner only ever runs the job OrcJo chose, and the service token needs
+no new permissions. A user's repositories are also not an organization, so `org:` scopes would not
+cover `quonic/*`. The repository's name is looked up for each job; if that fails, the pool does not
+take the job.
+
+**Jobs in several scopes.** The same waiting job is in the lists of its repository, its owner and
+the instance. With pools in more than one of those scopes, the old scheduler could launch it
+twice in one tick. Jobs are now merged by handle first.
+
+**Live test.** Two daemons on one Forgejo delete each other's runners in the orphan sweep. To leave
+production running, this used a throwaway Forgejo 17.0.2 container on the workstation, with OrcJo
+on the workstation and the containers on `ama` (Podman 5.8, SELinux enforcing). Pools `a` and `b`
+shared a label, with `max = 1` each.
+
+| Case | Result |
+|---|---|
+| 3 jobs at once | `a` took one and `b` the next; the third ran when `a` was free. All succeeded |
+| Delivery | 0.2 s after pickup (Proxmox: about 17 s cold, 1.5 s warm) |
+| Job of a repository not in `repos` | Stayed waiting; no container was made |
+| ssh killed during a job | Tunnel back in the next tick; job succeeded |
+| `kill -9` of OrcJo during a job | ssh exited too; the restarted OrcJo reaped the container. Job succeeded |
+| Image missing in `a` | Launch failed, and after the 60 s retry delay the job ran in `b` |
+| Host unreachable | Logged once; the provider's pools pause |
+| Job cancelled while running | Container stopped 65 s later (see below) |
+| Same sandbox as `orcjo.service`, key as a systemd credential | Tunnel came up |
+
+After a cancel, Forgejo deletes the ephemeral runner, and forgejo-runner 13.3 retries its final log
+upload for about a minute before it exits. The slot stays taken until then.
+
+From inside a container, services on the loopback of `ama` (llama-swap) can't be reached. Its ssh
+port can, through `host.containers.internal`.

@@ -20,6 +20,7 @@ Pool :: struct {
 	labels:         []string, // runner label names this pool serves (runs-on)
 	os:             Os_Kind,
 	scope:          string, // Forgejo API scope prefix: admin | orgs/X | repos/X/Y | user
+	repos:          []string, // only jobs of these repositories (owner/name or owner/*); empty: any in scope
 	templates:      []Template, // in the provider's syntax (Proxmox: one per node, node:vmid)
 	max:            int, // concurrent VMs
 	boot_timeout:   int, // seconds until the guest agent must answer
@@ -139,6 +140,20 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		if p.scope, ok = scope_prefix(get(m, section, "scope", "global")); !ok {
 			return {}, fmt.tprintf("config: [%s] scope must be global, org:NAME, repo:OWNER/NAME or user", section)
 		}
+		p.repos = split_list(get(m, section, "repos"))
+		for r in p.repos {
+			if !valid_repo_pattern(r) {
+				return {}, fmt.tprintf("config: [%s] repos: expected owner/name or owner/*, got %q", section, r)
+			}
+		}
+		if prov.type.shared_kernel {
+			if p.os != .Linux {
+				return {}, fmt.tprintf("config: [%s] os: provider %s (%s) only runs linux jobs", section, prov.name, prov.type.name)
+			}
+			if len(p.repos) == 0 && p.scope == "admin" {
+				return {}, fmt.tprintf("config: [%s] repos is required: jobs on provider %s (%s) share the host's kernel, so name the repositories you trust (owner/name, owner/*)", section, prov.name, prov.type.name)
+			}
+		}
 		tpls := make([dynamic]Template)
 		for t in split_list(get(m, section, "templates")) {
 			tpl, tok := prov.type.parse_template(t)
@@ -189,6 +204,12 @@ scope_prefix :: proc(s: string) -> (prefix: string, ok: bool) {
 		return strings.concatenate({"repos/", s[5:]}), true
 	}
 	return "", false
+}
+
+// valid_repo_pattern: owner/name or owner/*. The owner can't be a wildcard.
+valid_repo_pattern :: proc(s: string) -> bool {
+	owner, _, name := strings.partition(s, "/")
+	return owner != "" && name != "" && !strings.contains_any(owner, "* \t") && !strings.contains_any(name, "/ \t") && (name == "*" || !strings.contains(name, "*"))
 }
 
 // valid_tag_value: a template id or node goes into tag strings, which are ;-separated.
