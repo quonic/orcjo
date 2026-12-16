@@ -837,3 +837,58 @@ entry is the template build's). Runs 31 and 32 were delivered 16.8 s and 19.0 s 
 same as before, since that wait is the guest agent. The jobs finished sooner, though, because the
 bootstrap waits for cloud-init before it starts the runner: delivered → VM destroyed took 6–11 s,
 against 18–21 s for runs 27–29. The rule from #9 stays, for any apt run later.
+
+## 19. Provider interface (2026-12-16, #6, part 1)
+
+The daemon no longer calls the Proxmox client directly. A `Provider_Type` (`src/provider.odin`)
+lists what the daemon needs from a platform:
+
+- list machines, nodes (optional) and a new id;
+- create a tagged, stopped machine from a template;
+- start, stop, destroy and read the status of a machine;
+- set its tags (optional; without it there are no warm machines);
+- ping its agent and write a file into it.
+
+Proxmox is the first implementation (`src/provider_proxmox.odin`), and a fake provider runs
+whole daemon ticks in unit tests: a cold launch and its reap, a warm handout, and a provider
+that can't be listed. `docs/providers.md` explains how to add a provider.
+
+Decisions for #6, in brief:
+
+- One central daemon drives every provider.
+- libvirt is driven through `virsh`/`qemu-img` subprocesses, with Ubuntu guests first; Windows
+  is #13.
+- Podman is for trusted repositories only, with a runner image built from this repository,
+  rootless.
+- A label may be served by pools on several providers, and a job overflows from one to the next
+  when the first is full.
+
+Changes that matter when upgrading:
+
+- **Config.** `[proxmox]` is now `[provider.NAME]` with `type = proxmox` and the same keys. A
+  pool names its `provider`, which may be left out when there is only one. An old config is
+  refused with a message that says so.
+- **Tags.** The tag strings are unchanged, so VMs made by an older OrcJo are still recognised.
+  Template ids in warm tags are strings now (`t-9111` reads the same).
+- **Machine keys.** Logs name machines as `<provider>/<id>`, for example `vm pve/131`.
+- **A provider that can't be listed** no longer stops the whole tick. Its pools neither reap
+  nor launch, other providers carry on, and the orphan-runner sweep waits until every provider
+  can be listed.
+- **Proxmox clone.** The clone is now tagged inside the clone lock, in `create`, and a clone
+  that could not be tagged is destroyed there.
+
+**Live test (2026-12-16).** Prod was stopped, and the branch ran on the workstation with the
+migrated prod config.
+
+| Job | Run | Path | Delivered | Result |
+|---|---|---|---|---|
+| 4680 | 34 | Cold clone of 9113 on pve2 (`vm pve/101`) | 16.9 s | success |
+| 4681 | 35 | Warm VM `pve/101` (tag `t-9113`) | 1.5 s | success |
+
+Both jobs were reaped when the VM powered off. After job 4681 took the warm VM, the pool
+cloned a replacement in the same tick (`pve/104`), which `warm = off --once` then removed. The
+timings match the old code (sections 17–18). No VMs or runners were left behind.
+
+The prod config (`orcjo-deploy/orcjo.ini`) is migrated to `[provider.pve]`, with a backup in
+`orcjo.ini.bak-2026-12-16-preproviders`. VM 121 still runs the old binary with its old
+`/etc/orcjo/orcjo.ini` until this is deployed.

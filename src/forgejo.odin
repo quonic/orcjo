@@ -8,8 +8,9 @@ import "core:fmt"
 import "core:strings"
 
 Forgejo :: struct {
-	base: string, // https://host/api/v1
-	auth: string, // "Authorization: token ..."
+	base:      string, // https://host/api/v1
+	auth:      string, // "Authorization: token ..."
+	transport: proc(req: Http_Request) -> (Http_Response, string), // http_do; tests replace it
 }
 
 Fj_Job :: struct {
@@ -46,6 +47,7 @@ forgejo_make :: proc(url, token: string, allocator := context.allocator) -> Forg
 	return Forgejo {
 		base = strings.concatenate({u, "/api/v1"}, allocator),
 		auth = fmt.aprintf("Authorization: token %s", token, allocator = allocator),
+		transport = http_do,
 	}
 }
 
@@ -58,7 +60,7 @@ fj_call :: proc(f: Forgejo, method, path: string, out: ^$T, body: string = "") -
 		append(&headers, "Content-Type: application/json")
 		req_body = transmute([]u8)body
 	}
-	resp, herr := http_do({method = method, url = fmt.tprintf("%s/%s", f.base, path), headers = headers[:], body = req_body})
+	resp, herr := f.transport({method = method, url = fmt.tprintf("%s/%s", f.base, path), headers = headers[:], body = req_body})
 	if herr != "" {
 		return 0, herr
 	}

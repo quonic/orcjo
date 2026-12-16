@@ -269,3 +269,201 @@ pve_agent_file_write :: proc(p: Pve, node: string, vmid: int, file, content: str
 truncate :: proc(s: string, n: int) -> string {
 	return s if len(s) <= n else s[:n]
 }
+
+// ---- The Proxmox VE provider ----
+//
+// [provider.NAME]
+// type = proxmox
+// url = https://pve1.example.com:8006/, ...   any cluster nodes' API endpoints, tried in order
+// token_id_env / token_id_file                 user@realm!tokenname
+// token_secret_env / token_secret_file
+// resolve = host:port:address, ...             optional curl RESOLVE pins
+// pool = orcjo                                 PVE resource pool for OrcJo's VMs (must exist)
+//
+// Templates are node:vmid (linked clones are node-local, so one template per node). Machines are
+// VMs, named by VMID; OrcJo's tag string is the VM's PVE tags.
+
+proxmox_provider := Provider_Type {
+	name            = "proxmox",
+	template_syntax = "node:vmid",
+	open            = pve_open,
+	parse_template  = pve_parse_template,
+	list            = pve_list,
+	nodes           = pve_list_nodes,
+	new_id          = pve_new_id,
+	create          = pve_create,
+	start           = pve_provider_start,
+	stop            = pve_provider_stop,
+	destroy         = pve_provider_destroy,
+	status          = pve_provider_status,
+	set_tags        = pve_set_tags,
+	agent_ping      = pve_provider_ping,
+	write_file      = pve_write_file,
+}
+
+Pve_Provider :: struct {
+	using api: Pve,
+	pool:      string, // PVE resource pool
+}
+
+@(private = "file")
+pve_of :: proc(p: ^Provider) -> ^Pve_Provider {
+	return (^Pve_Provider)(p.data)
+}
+
+@(private = "file")
+api_of :: proc(p: ^Provider) -> Pve {
+	return pve_of(p).api
+}
+
+@(private = "file")
+vmid_of :: proc(id: string) -> (int, string) {
+	v, ok := strconv.parse_int(id)
+	if !ok || v <= 0 {
+		return 0, fmt.tprintf("proxmox: not a VMID: %q", id)
+	}
+	return v, ""
+}
+
+pve_open :: proc(s: Provider_Section) -> (data: rawptr, err: string) {
+	urls := section_list(s, "url")
+	if len(urls) == 0 {
+		return nil, fmt.tprintf("config: [%s] url is required", s.section)
+	}
+	for u in urls {
+		if !strings.has_prefix(u, "https://") && !strings.has_prefix(u, "http://") {
+			return nil, fmt.tprintf("config: [%s] url: not an http(s) URL: %q", s.section, u)
+		}
+	}
+	token_id, token_secret: string
+	if token_id, err = section_secret(s, "token_id"); err != "" {return}
+	if token_secret, err = section_secret(s, "token_secret"); err != "" {return}
+	pp := new(Pve_Provider)
+	pp.api = pve_make(urls, token_id, token_secret, section_list(s, "resolve"))
+	pp.pool = strings.clone(section_get(s, "pool", "orcjo"))
+	return pp, ""
+}
+
+pve_parse_template :: proc(s: string) -> (t: Template, ok: bool) {
+	node, _, id := strings.partition(s, ":")
+	if _, vok := strconv.parse_int(id); node == "" || !vok {
+		return {}, false
+	}
+	return Template{node = node, id = id}, true
+}
+
+// pve_machines maps PVE's VM list to machines: QEMU VMs only (containers are not OrcJo's).
+pve_machines :: proc(vms: []Pve_Vm) -> []Machine {
+	out := make([dynamic]Machine, 0, len(vms), context.temp_allocator)
+	for vm in vms {
+		if vm.type != "qemu" {
+			continue
+		}
+		append(&out, Machine {
+			id = fmt.tprint(vm.vmid),
+			node = vm.node,
+			status = vm.status,
+			uptime = vm.uptime,
+			tags = vm.tags,
+			template = vm.template != 0,
+			mem = vm.maxmem,
+		})
+	}
+	return out[:]
+}
+
+pve_list :: proc(p: ^Provider) -> (machines: []Machine, err: string) {
+	vms: []Pve_Vm
+	if vms, err = pve_vms(api_of(p)); err != "" {
+		return
+	}
+	return pve_machines(vms), ""
+}
+
+pve_list_nodes :: proc(p: ^Provider) -> (nodes: []Node, err: string) {
+	pn: []Pve_Node
+	if pn, err = pve_nodes(api_of(p)); err != "" {
+		return
+	}
+	out := make([]Node, len(pn), context.temp_allocator)
+	for n, i in pn {
+		out[i] = Node{name = n.node, online = n.status == "online", mem = n.mem, maxmem = n.maxmem}
+	}
+	return out, ""
+}
+
+pve_new_id :: proc(p: ^Provider, pool: string) -> (id: string, err: string) {
+	v: int
+	if v, err = pve_nextid(api_of(p)); err != "" {
+		return
+	}
+	return fmt.tprint(v), ""
+}
+
+// pve_create: linked clone, then tags. A clone that failed halfway, or could not be tagged, is
+// destroyed here: untagged, nothing else would ever remove it.
+pve_create :: proc(p: ^Provider, req: Create_Request) -> (err: string) {
+	pp := pve_of(p)
+	vmid, tvmid: int
+	if vmid, err = vmid_of(req.id); err != "" {return}
+	if tvmid, err = vmid_of(req.template.id); err != "" {return}
+	node := req.template.node
+	if err = pve_clone(pp.api, node, tvmid, vmid, vm_name(req.pool, req.id), pp.pool, req.description); err != "" {
+		if _, serr := pve_vm_status(pp.api, node, vmid); serr == "" {
+			if derr := pve_destroy(pp.api, node, vmid); derr != "" {
+				err = fmt.tprintf("%s; removing the partial clone %d: %s", err, vmid, derr)
+			}
+		}
+		return
+	}
+	if err = pve_set_config(pp.api, node, vmid, {"tags", req.tags}); err != "" {
+		if derr := pve_destroy(pp.api, node, vmid); derr != "" {
+			err = fmt.tprintf("%s; removing the untagged clone %d: %s", err, vmid, derr)
+		}
+	}
+	return
+}
+
+pve_provider_start :: proc(p: ^Provider, node, id: string) -> string {
+	vmid, err := vmid_of(id)
+	return err if err != "" else pve_start(api_of(p), node, vmid)
+}
+
+pve_provider_stop :: proc(p: ^Provider, node, id: string) -> string {
+	vmid, err := vmid_of(id)
+	return err if err != "" else pve_stop(api_of(p), node, vmid)
+}
+
+pve_provider_destroy :: proc(p: ^Provider, node, id: string) -> string {
+	vmid, err := vmid_of(id)
+	return err if err != "" else pve_destroy(api_of(p), node, vmid)
+}
+
+pve_provider_status :: proc(p: ^Provider, node, id: string) -> (st: Machine_Status, err: string) {
+	vmid: int
+	if vmid, err = vmid_of(id); err != "" {return}
+	s: Pve_Vm_Status
+	if s, err = pve_vm_status(api_of(p), node, vmid); err != "" {return}
+	return Machine_Status{status = s.status, uptime = s.uptime}, ""
+}
+
+pve_set_tags :: proc(p: ^Provider, node, id, tags, description: string) -> string {
+	vmid, err := vmid_of(id)
+	if err != "" {
+		return err
+	}
+	if description != "" {
+		return pve_set_config(api_of(p), node, vmid, {"tags", tags}, {"description", description})
+	}
+	return pve_set_config(api_of(p), node, vmid, {"tags", tags})
+}
+
+pve_provider_ping :: proc(p: ^Provider, node, id: string) -> bool {
+	vmid, err := vmid_of(id)
+	return err == "" && pve_agent_ping(api_of(p), node, vmid)
+}
+
+pve_write_file :: proc(p: ^Provider, node, id, path, content: string) -> string {
+	vmid, err := vmid_of(id)
+	return err if err != "" else pve_agent_file_write(api_of(p), node, vmid, path, content)
+}
