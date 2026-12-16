@@ -1,6 +1,7 @@
 package orcjo
 
 import "core:encoding/json"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -63,16 +64,49 @@ test_pool_matching :: proc(t: ^testing.T) {
 		{name = "b", scope = "admin", labels = {"windows-vm"}},
 		{name = "c", scope = "orgs/acme", labels = {"linux"}},
 	}
-	i, ok := find_pool(pools, "admin", {"linux"})
-	testing.expect(t, ok && i == 0)
-	i, ok = find_pool(pools, "admin", {"orcjo-ubuntu-24.04", "linux"})
-	testing.expect(t, ok && i == 0)
-	_, ok = find_pool(pools, "admin", {"linux", "gpu"})
-	testing.expect(t, !ok, "every runs-on label must be served")
-	i, ok = find_pool(pools, "orgs/acme", {"linux"})
-	testing.expect(t, ok && i == 2, "scopes are separate")
-	_, ok = find_pool(pools, "admin", {})
-	testing.expect(t, !ok)
+	find :: proc(pools: []Pool, scopes, runs_on: []string, failing: map[string]bool = nil) -> []int {
+		return find_pools(pools, scopes, runs_on, failing)
+	}
+	same :: slice.equal
+	testing.expect(t, same(find(pools, {"admin"}, {"linux"}), []int{0}))
+	testing.expect(t, same(find(pools, {"admin"}, {"orcjo-ubuntu-24.04", "linux"}), []int{0}))
+	testing.expect(t, len(find(pools, {"admin"}, {"linux", "gpu"})) == 0, "every runs-on label must be served")
+	testing.expect(t, same(find(pools, {"orgs/acme"}, {"linux"}), []int{2}), "scopes are separate")
+	testing.expect(t, same(find(pools, {"orgs/acme", "admin"}, {"linux"}), []int{0, 2}), "a job can be in several scopes")
+	testing.expect(t, len(find(pools, {"admin"}, {})) == 0)
+	failing := make(map[string]bool, context.temp_allocator)
+	failing["a"] = true
+	testing.expect(t, same(find(pools, {"orgs/acme", "admin"}, {"linux"}, failing), []int{2, 0}), "failing pools come last")
+}
+
+@(test)
+test_merge_jobs :: proc(t: ^testing.T) {
+	jobs := merge_jobs({
+		{scope = "admin", ok = true, jobs = {{id = 1, handle = "A-1", status = "waiting"}, {id = 2, handle = "b-2", status = "waiting"}, {id = 3, handle = "c", status = "running"}}},
+		{scope = "repos/q/x", ok = true, jobs = {{id = 1, handle = "a-1", status = "waiting"}}},
+	})
+	testing.expect_value(t, len(jobs), 2) // one entry per job, so it is launched once
+	testing.expect_value(t, jobs[0].key, "a-1")
+	testing.expect_value(t, len(jobs[0].scopes), 2)
+	testing.expect_value(t, len(jobs[1].scopes), 1)
+}
+
+@(test)
+test_repo_allowed :: proc(t: ^testing.T) {
+	repos := []string{"quonic/orcjo", "acme/*"}
+	testing.expect(t, repo_allowed(repos, "quonic/orcjo"))
+	testing.expect(t, repo_allowed(repos, "Quonic/OrcJo"), "Forgejo names ignore case")
+	testing.expect(t, repo_allowed(repos, "acme/anything"))
+	testing.expect(t, !repo_allowed(repos, "quonic/other"))
+	testing.expect(t, !repo_allowed(repos, "acme-evil/x"))
+	testing.expect(t, !repo_allowed(repos, ""), "an unknown repository is not trusted")
+	testing.expect(t, repo_allowed({}, ""))
+	for ok in ([]string{"a/b", "a/*"}) {
+		testing.expect(t, valid_repo_pattern(ok), ok)
+	}
+	for bad in ([]string{"a", "*/*", "*/b", "a/", "/b", "a/b/c", "a/b*", "a b/c"}) {
+		testing.expect(t, !valid_repo_pattern(bad), bad)
+	}
 }
 
 @(test)
@@ -209,7 +243,7 @@ scope = org:acme
 	bad(t, cat(fj, "[provider.pve]\ntype = proxmox\nurl = https://a:8006/, pve1:8006\n"), "pve1:8006", getenv)
 	bad(t, cat(fj, "[proxmox]\nurl = https://a:8006/\n"), "[provider.NAME]", getenv)
 	bad(t, cat(fj, "[pool.a]\nlabels = a\ntemplates = pve:1\n"), "no [provider.NAME]", getenv)
-	bad(t, cat(fj, "[provider.x]\ntype = vmware\n"), "type must be one of: proxmox", getenv)
+	bad(t, cat(fj, "[provider.x]\ntype = vmware\n"), "type must be one of: proxmox, podman", getenv)
 	bad(t, cat(fj, pve, "[pool.a]\nprovider = nope\nlabels = a\ntemplates = pve:1\n"), "no [provider.nope]", getenv)
 	bad(t, cat(fj, pve, "[pool.a]\nlabels = a\ntemplates = 9100\n"), "expected node:vmid", getenv)
 	two := cat(pve, "[provider.pve-b]\ntype = proxmox\nurl = https://b:8006/\ntoken_id_env = ID\ntoken_secret_env = SECRET\n")

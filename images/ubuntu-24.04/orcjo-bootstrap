@@ -1,0 +1,31 @@
+#!/bin/bash
+# OrcJo mailbox bootstrap, container edition: the container's entrypoint. The protocol is the one
+# in spikes/ubuntu-template/orcjo-ubuntu-vendor.yml. OrcJo writes:
+#   /run/orcjo/token     the ephemeral runner's token (first)
+#   /run/orcjo/job.json  {"url","uuid","label","labels":[...],"handle"} (last: the trigger)
+# When this script ends the container stops, and OrcJo removes stopped job containers.
+set -uo pipefail
+MB=/run/orcjo
+echo "waiting for a job"
+until [[ -s $MB/token && -s $MB/job.json ]] && jq -e . "$MB/job.json" >/dev/null 2>&1; do
+	sleep 0.2
+done
+url=$(jq -r '.url // empty' "$MB/job.json")
+uuid=$(jq -r '.uuid // empty' "$MB/job.json")
+handle=$(jq -r '.handle // empty' "$MB/job.json")
+mapfile -t labels < <(jq -r '(.labels // [.label]) | .[] | select(type == "string" and . != "")' "$MB/job.json")
+if [[ -z $url || -z $uuid || ! $handle =~ ^[A-Za-z0-9-]+$ || ${#labels[@]} -eq 0 ]]; then
+	echo "job.json is incomplete" >&2
+	exit 1
+fi
+args=()
+for l in "${labels[@]}"; do args+=(--label "$l:host"); done
+install -d -o runner -g runner -m 0700 /home/runner/.orcjo
+install -o runner -g runner -m 0600 "$MB/token" /home/runner/.orcjo/token
+rm -f "$MB/token"
+echo "job $handle labels ${labels[*]}: starting forgejo-runner one-job"
+cd /home/runner/work || exit 1
+export HOME=/home/runner USER=runner LOGNAME=runner
+runuser -u runner -- /usr/local/bin/forgejo-runner one-job --url "$url" --uuid "$uuid" \
+	--token-url file:/home/runner/.orcjo/token "${args[@]}" --handle "$handle" --wait
+echo "forgejo-runner exited with $?"

@@ -8,7 +8,7 @@ scheduler, the reaper, warm pools and the Forgejo side are shared by every provi
 | Type | File | Status |
 |---|---|---|
 | `proxmox` | `src/provider_proxmox.odin` | Supported |
-| `podman` | | Planned (#6) |
+| `podman` | `src/provider_podman.odin` | Supported |
 | `libvirt` | | Planned (#6) |
 | `fake` | `src/provider_fake_test.odin` | Unit tests only; the smallest complete example |
 
@@ -32,6 +32,57 @@ labels = orcjo-ubuntu-24.04
 templates = pve1:9111
 ```
 
+## Podman
+
+Each job gets its own container, with limits on memory, CPUs and processes. The container's
+image has the same mailbox bootstrap as the VM templates. OrcJo uses the Podman REST API on the
+host's Unix socket. For a remote host, it runs `ssh` to forward that socket, so no port is opened,
+and starts `ssh` again if it ends.
+
+**Who may use it.** Containers share the host's kernel, which is a weaker wall than a VM. A pool
+must therefore name the repositories it trusts in `repos`, or have an `org:` or `repo:` scope.
+That trusts everyone who can run a workflow in those repositories, which includes pull requests
+from forks once they are approved to run. Job containers can reach the host's network: your LAN,
+and services on the host that listen on all addresses (but not those on its loopback).
+
+**Limits.** There are no warm containers, because a container's labels can't change after it is
+made. Jobs run straight in the container, so workflows can't use `container:` or `services:`.
+
+**Set up a host** with Podman 4 or later and systemd:
+
+```sh
+ssh-keygen -t ed25519 -N '' -f orcjo_ssh_key          # OrcJo's key for this host
+deploy/podman-host.sh root@box orcjo_ssh_key.pub      # user "orcjo", rootless socket, key
+images/build.sh root@box                              # localhost/orcjo-runner:ubuntu-24.04
+```
+
+`podman-host.sh` prints the socket's path for `url`. The key can only forward connections; it
+gives no shell. Whoever holds it can still run any container as the host's `orcjo` user, so treat
+it as a secret. Run `images/build.sh` again now and then for security updates.
+
+**When OrcJo runs as a service,** it has no home directory, so give it the key as a systemd
+credential and an `ssh_config` with absolute paths:
+
+```ini
+# /etc/systemd/system/orcjo.service.d/podman.conf
+[Service]
+LoadCredential=ssh_key:/etc/orcjo/ssh_key
+```
+
+```
+# /etc/orcjo/ssh_config   (ssh_config = /etc/orcjo/ssh_config in the provider's section)
+Host box
+	HostName 192.0.2.30
+	User orcjo
+	IdentityFile ${CREDENTIALS_DIRECTORY}/ssh_key
+	IdentitiesOnly yes
+	UserKnownHostsFile /etc/orcjo/known_hosts
+	StrictHostKeyChecking yes
+```
+
+Use one provider section per host and user. Two sections (or two OrcJos) on the same socket would
+each treat the other's containers as their own.
+
 ## What a provider must do
 
 A provider type is a `Provider_Type` value (`src/provider.odin`). It has a name, a config
@@ -51,6 +102,9 @@ whose `data` field holds the state that `open` returned.
 | `set_tags(node, id, tags, description)` | Optional. Replace the tags of a running machine. Without it, the provider's pools cannot have warm machines. |
 | `agent_ping(node, id)` | Say whether the agent inside the machine answers. |
 | `write_file(node, id, path, content)` | Write a whole file inside the running machine. This is how the mailbox is delivered. |
+
+If machines of this type share the host's kernel, set `shared_kernel`. The config then refuses
+pools that don't name the repositories they trust.
 
 ### Rules
 
@@ -89,7 +143,7 @@ powers off. Every provider uses the same bootstrap. See `spikes/ubuntu-template/
    `http.odin` curl client, or `core:os` processes for CLI tools.
 2. Add `&<type>_provider` to `provider_types` in `src/provider.odin`.
 3. Write unit tests for anything that maps platform data to `Machine` values without the
-   platform itself, as `test_pve_machines` does. Daemon behaviour is already covered by the
+   platform itself, as `test_pve_machines` and `provider_podman_test.odin` do. Daemon behaviour is already covered by the
    fake provider's tests.
 4. Document the section's keys at the top of your file and in `orcjo.example.ini`, and add a
    row to the table above.

@@ -39,7 +39,7 @@ Fake_Provider :: struct {
 	next:     int,
 	machines: [dynamic]Fake_Machine,
 	creates:  int,
-	fail_list: bool,
+	fail_list, fail_create: bool,
 }
 
 @(private = "file")
@@ -78,6 +78,9 @@ fake_new_id :: proc(p: ^Provider, pool: string) -> (string, string) {
 fake_create :: proc(p: ^Provider, req: Create_Request) -> string {
 	f := fake_of(p)
 	sync.guard(&f.mu)
+	if f.fail_create {
+		return "fake: create failed"
+	}
 	f.creates += 1
 	append(&f.machines, Fake_Machine{id = strings.clone(req.id), template = strings.clone(req.template.id), tags = strings.clone(req.tags), status = strings.clone("stopped")})
 	return ""
@@ -170,6 +173,13 @@ fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 	fj_fake := fj_fakes[host]
 	sync.mutex_unlock(&fj_fakes_mu)
 	sync.guard(&fj_fake.mu)
+	// Repository IDs: 5 is quonic/trusted, 6 is mallory/evil, others can't be looked up.
+	if strings.has_suffix(req.url, "/repositories/5") {
+		return {status = 200, sent = true, body = transmute([]u8)string(`{"full_name":"quonic/trusted"}`)}, ""
+	}
+	if strings.has_suffix(req.url, "/repositories/6") {
+		return {status = 200, sent = true, body = transmute([]u8)string(`{"full_name":"mallory/evil"}`)}, ""
+	}
 	_, _, path := strings.partition(req.url, "/api/v1/admin/actions/runners")
 	switch {
 	case strings.has_prefix(path, "/jobs"):
@@ -220,6 +230,26 @@ fake_daemon :: proc(host: string, warm: int) -> (d: ^Daemon, f: ^Fake_Provider, 
 	fj_fakes[strings.clone(host)] = fj
 	sync.mutex_unlock(&fj_fakes_mu)
 	return
+}
+
+// add_provider gives the daemon a second provider, "fk2", with a pool "more" for the same label.
+// It sorts after "lin", so it gets what "lin" can't take.
+@(private = "file")
+add_provider :: proc(d: ^Daemon, repos: []string) -> ^Fake_Provider {
+	f := new(Fake_Provider)
+	providers := make([]Provider, 2)
+	providers[0] = d.cfg.providers[0]
+	providers[1] = Provider{name = "fk2", type = &fake_provider_type, data = f}
+	pools := make([]Pool, 2)
+	pools[0] = d.cfg.pools[0]
+	pools[1] = pools[0]
+	pools[1].name = "more"
+	pools[1].provider = 1
+	pools[1].repos = repos
+	d.cfg.providers = providers
+	d.cfg.pools = pools
+	d.provider_down = make([]bool, 2)
+	return f
 }
 
 @(private = "file")
@@ -326,4 +356,47 @@ test_daemon_provider_down :: proc(t: ^testing.T) {
 	f.fail_list = false
 	tick(d)
 	testing.expect_value(t, f.creates, 1)
+}
+
+@(test)
+test_daemon_overflow :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("overflow", 0) // pool lin: max 2
+	f2 := add_provider(d, {"quonic/*"})
+	for repo, i in ([]i64{5, 5, 6, 7, 5}) {
+		append(&fj_fake.jobs, Fj_Job{id = i64(20 + i), repo_id = repo, handle = fmt.aprintf("o-%d", i), runs_on = {"linux"}, status = "waiting"})
+	}
+	tick(d)
+	testing.expect_value(t, f.creates, 2) // lin is full
+	testing.expect_value(t, f2.creates, 1) // only the trusted repository's job overflows
+	o, ok := parse_owned(Machine{id = "x", tags = f2.machines[0].tags})
+	testing.expect(t, ok && o.pool == "more" && o.handle == "o-4" && o.repo_id == 5, f2.machines[0].tags)
+}
+
+@(test)
+test_daemon_overflow_provider_trouble :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("trouble", 0)
+	f2 := add_provider(d, nil)
+	// The first pool's provider can't be listed: the job goes to the second.
+	f.fail_list = true
+	level := context.logger.lowest_level
+	context.logger.lowest_level = .Fatal
+	append(&fj_fake.jobs, Fj_Job{id = 30, handle = "t-0", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	context.logger.lowest_level = level
+	testing.expect_value(t, f.creates, 0)
+	testing.expect_value(t, f2.creates, 1)
+
+	// It lists again but can't create: its job is retried later, and other jobs avoid it.
+	f.fail_list = false
+	f.fail_create = true
+	append(&fj_fake.jobs, Fj_Job{id = 31, handle = "t-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, f2.creates, 1)
+	testing.expect(t, "t-1" in d.backoff)
+	append(&fj_fake.jobs, Fj_Job{id = 32, handle = "t-2", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, f2.creates, 2)
+	testing.expect_value(t, f.creates, 0)
 }

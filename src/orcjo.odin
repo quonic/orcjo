@@ -47,6 +47,8 @@ Daemon :: struct {
 	warm_backoff:  map[string]time.Time, // pool -> no new warm VM before this time (guarded by mu)
 	warm_ready:    map[string]bool, // warm VMs whose guest agent has answered (main thread only)
 	handed_out:    map[string]time.Time, // warm VM -> when a job took it (main thread only); see tend_warm
+	pool_failed:   map[string]time.Time, // pool -> when a launch on it last failed (guarded by mu; keys are pool names)
+	provider_down: []bool, // whether each provider could not be listed last time (main thread only)
 }
 
 machine_key :: proc(d: ^Daemon, provider: int, id: string, allocator := context.temp_allocator) -> string {
@@ -92,6 +94,7 @@ g_logger: log.Logger
 SWEEP_EVERY :: 12 // ticks between orphan-runner sweeps
 HANDED_OUT_HOLD :: 30 * time.Second // a warm VM a job took is not offered again within this
 RETRY_BACKOFF :: 60 * time.Second // after a failed launch, wait this long before retrying the job
+POOL_FAILED_HOLD :: 5 * time.Minute // after a failed launch, prefer other pools for this long
 
 main :: proc() {
 	config_path := "orcjo.ini"
@@ -191,6 +194,8 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.warm_backoff = make(map[string]time.Time)
 	d.warm_ready = make(map[string]bool)
 	d.handed_out = make(map[string]time.Time)
+	d.pool_failed = make(map[string]time.Time)
+	d.provider_down = make([]bool, len(cfg.providers))
 	d.once = once
 	return d
 }
@@ -243,6 +248,10 @@ run_tick :: proc(d: ^Daemon) {
 	for k in d.filling_vms {
 		filling_vms[strings.clone(k, context.temp_allocator)] = true
 	}
+	failing := make(map[string]bool, len(d.pool_failed), context.temp_allocator)
+	for k, t in d.pool_failed {
+		failing[k] = time.diff(t, now) < POOL_FAILED_HOLD
+	}
 	sync.mutex_unlock(&d.mu)
 
 	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
@@ -252,9 +261,17 @@ run_tick :: proc(d: ^Daemon) {
 	for &pr, pi in d.cfg.providers {
 		machines, err := pr.type.list(&pr)
 		if err != "" {
-			log.errorf("provider %s: listing machines: %s", pr.name, err)
+			// Once per outage: this comes back every tick.
+			if !d.provider_down[pi] {
+				log.errorf("provider %s: listing machines: %s; its pools pause until it answers", pr.name, err)
+			}
+			d.provider_down[pi] = true
 			all_ok = false
 			continue
+		}
+		if d.provider_down[pi] {
+			log.infof("provider %s answers again", pr.name)
+			d.provider_down[pi] = false
 		}
 		tp[pi] = Tick_Provider{machines = machines, ok = true}
 		any_ok = true
@@ -324,7 +341,7 @@ run_tick :: proc(d: ^Daemon) {
 		}
 	}
 
-	schedule(d, all_jobs, inflight, handles, backoff, &in_use, &warm, tp)
+	schedule(d, merge_jobs(all_jobs), inflight, handles, backoff, failing, &in_use, &warm, tp)
 	if !d.once {
 		refill_warm(d, warm, filling, held, &in_use, tp)
 	}
@@ -690,55 +707,91 @@ refill :: proc(a: ^Refill_Args) {
 	log.infof("pool %s: warm vm %s started%s (%.1fs)", pool.name, reserved, on_node(a.tpl.node), time.duration_seconds(time.since(t0)))
 }
 
-schedule :: proc(d: ^Daemon, all_jobs: []Scope_Jobs, inflight: map[string]Launch, handles, backoff: map[string]bool, in_use: ^map[string]int, warm: ^map[string][dynamic]Owned_Vm, tp: []Tick_Provider) {
-	for sj in all_jobs {
-		scope := sj.scope
-		for job in sj.jobs {
-			if job.status != "waiting" || job.handle == "" {
-				continue
-			}
-			handle := strings.to_lower(job.handle, context.temp_allocator)
-			if handle in handles || handle in inflight || handle in backoff {
-				continue
-			}
-			pi, ok := find_pool(d.cfg.pools, scope, job.runs_on)
-			if !ok {
-				log.debugf("job %d %v: no pool serves all its labels", job.id, job.runs_on)
-				continue
-			}
-			pool := d.cfg.pools[pi]
-			if !tp[pool.provider].ok {
-				continue // its provider could not be listed: in_use is unknown
-			}
-			// A warm VM already counts against max; taking it changes nothing there.
-			if list, found := &warm[pool.name]; found && len(list) > 0 {
-				o := list[0]
-				ordered_remove(list, 0)
-				key_put(&d.handed_out, owned_key(d, o), time.now())
-				// The pool's own Template, not one built from o: o's strings live in this tick's
-				// temp allocator, which is freed while the launch thread still runs.
-				// warm_stale_reason has made sure the template is there.
-				tpl: Template
-				for t in pool.templates {
-					if t.node == o.node && t.id == o.template {
-						tpl = t
-					}
-				}
-				start_launch(d, job, pi, tpl, o.id)
-				continue
-			}
-			if in_use[pool.name] >= pool.max {
-				log.debugf("job %d: pool %s is full (%d/%d)", job.id, pool.name, in_use[pool.name], pool.max)
-				continue
-			}
-			tpl, tok := place(d, pool, tp)
-			if !tok {
-				continue
-			}
-			in_use[pool.name] += 1
-			start_launch(d, job, pi, tpl, "")
+// schedule starts a launch for each waiting job that has none. Of the pools that can run it, a
+// job takes the first with a warm VM, else the first with a slot free: so it overflows to the
+// next pool when one is full, its provider is down or no node has a template.
+schedule :: proc(d: ^Daemon, jobs: []Scoped_Job, inflight: map[string]Launch, handles, backoff, failing: map[string]bool, in_use: ^map[string]int, warm: ^map[string][dynamic]Owned_Vm, tp: []Tick_Provider) {
+	for job in jobs {
+		if job.key in handles || job.key in inflight || job.key in backoff {
+			continue
+		}
+		repo: Job_Repo
+		pools := find_pools(d.cfg.pools, job.scopes[:], job.runs_on, failing)
+		if len(pools) == 0 {
+			log.debugf("job %d %v: no pool serves all its labels", job.id, job.runs_on)
+			continue
+		}
+		if !take_warm(d, job, pools, warm, &repo, tp) && !take_slot(d, job, pools, in_use, &repo, tp) {
+			log.debugf("job %d %v: no free slot in the pools that can run it", job.id, job.runs_on)
 		}
 	}
+}
+
+@(private = "file")
+take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][dynamic]Owned_Vm, repo: ^Job_Repo, tp: []Tick_Provider) -> bool {
+	for pi in pools {
+		pool := d.cfg.pools[pi]
+		// A warm VM already counts against max; taking it changes nothing there.
+		list, found := &warm[pool.name]
+		if !found || len(list) == 0 || !tp[pool.provider].ok || !job_allowed(d, pool, job, repo) {
+			continue
+		}
+		o := list[0]
+		ordered_remove(list, 0)
+		key_put(&d.handed_out, owned_key(d, o), time.now())
+		// The pool's own Template, not one built from o: o's strings live in this tick's
+		// temp allocator, which is freed while the launch thread still runs.
+		// warm_stale_reason has made sure the template is there.
+		tpl: Template
+		for t in pool.templates {
+			if t.node == o.node && t.id == o.template {
+				tpl = t
+			}
+		}
+		start_launch(d, job, pi, tpl, o.id)
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string]int, repo: ^Job_Repo, tp: []Tick_Provider) -> bool {
+	for pi in pools {
+		pool := d.cfg.pools[pi]
+		// If the provider could not be listed, in_use is unknown.
+		if !tp[pool.provider].ok || in_use[pool.name] >= pool.max || !job_allowed(d, pool, job, repo) {
+			continue
+		}
+		tpl := place(d, pool, tp) or_continue
+		in_use[pool.name] += 1
+		start_launch(d, job, pi, tpl, "")
+		return true
+	}
+	return false
+}
+
+// Job_Repo is the name of a job's repository, looked up when a pool first asks for it.
+Job_Repo :: struct {
+	loaded: bool,
+	name:   string, // "" if it could not be looked up
+}
+
+// job_allowed: whether a pool's `repos` covers the job's repository. The name is asked of Forgejo
+// each time rather than taken from repo_names: a repository can be renamed or change owner.
+@(private = "file")
+job_allowed :: proc(d: ^Daemon, pool: Pool, job: Scoped_Job, repo: ^Job_Repo) -> bool {
+	if len(pool.repos) == 0 {
+		return true
+	}
+	if !repo.loaded {
+		repo.loaded = true
+		err: string
+		if repo.name, err = fj_repo_name(d.fj, job.repo_id); err != "" {
+			log.warnf("job %d: looking up repository %d: %s; pools with a repos list won't take it", job.id, job.repo_id, err)
+			repo.name = ""
+		}
+	}
+	return repo_allowed(pool.repos, repo.name)
 }
 
 Launch_Args :: struct {
@@ -792,6 +845,7 @@ launch :: proc(a: ^Launch_Args) {
 	id := "" // the machine this launch owns, once it does
 	ok := false
 	retry_now := false // the failure was this warm VM's, not the job's: retry at once
+	machine_failed := false // set while a failure would be the provider's, not Forgejo's
 	defer {
 		if !ok {
 			if id != "" {
@@ -804,6 +858,9 @@ launch :: proc(a: ^Launch_Args) {
 			}
 		}
 		sync.mutex_lock(&d.mu)
+		if machine_failed && !ok {
+			d.pool_failed[pool.name] = time.now()
+		}
 		if !ok && !retry_now && a.handle not_in d.backoff {
 			d.backoff[strings.clone(a.handle)] = time.time_add(time.now(), RETRY_BACKOFF)
 		}
@@ -833,6 +890,7 @@ launch :: proc(a: ^Launch_Args) {
 	}
 	sync.mutex_unlock(&d.mu)
 
+	machine_failed = a.warm == ""
 	desc := fmt.tprintf("OrcJo job VM\njob: %s\nhandle: %s\nrunner: %d", a.html, a.handle, runner.id)
 	tags := vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id)
 	if a.warm != "" {
@@ -934,7 +992,7 @@ sweep_runners :: proc(d: ^Daemon) {
 		for &pr, pi in d.cfg.providers {
 			machines, verr := pr.type.list(&pr)
 			if verr != "" {
-				log.warnf("sweep: provider %s: listing machines: %s", pr.name, verr)
+				log.debugf("sweep: provider %s: listing machines: %s", pr.name, verr)
 				return
 			}
 			for m in machines {

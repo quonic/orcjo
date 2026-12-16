@@ -23,6 +23,7 @@ Http_Request :: struct {
 	body:    []u8, // sent as-is (set Content-Type in headers)
 	resolve: []string, // curl RESOLVE entries, "host:port:address"
 	timeout: int, // seconds, whole transfer; 0 = 60
+	unix_socket: string, // connect to this Unix socket instead of the URL's host
 }
 
 USER_AGENT :: "orcjo/0.1"
@@ -61,6 +62,10 @@ http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 	curl.easy_setopt(h, .ERRORBUFFER, &errbuf[0])
 	curl.easy_setopt(h, .WRITEFUNCTION, write_body)
 	curl.easy_setopt(h, .WRITEDATA, &body)
+
+	if req.unix_socket != "" {
+		curl.easy_setopt(h, .UNIX_SOCKET_PATH, strings.clone_to_cstring(req.unix_socket, ta))
+	}
 
 	method := req.method if req.method != "" else "GET"
 	if method != "GET" {

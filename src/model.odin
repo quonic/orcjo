@@ -130,13 +130,67 @@ pool_matches :: proc(pool: Pool, runs_on: []string) -> bool {
 	return true
 }
 
-find_pool :: proc(pools: []Pool, scope: string, runs_on: []string) -> (idx: int, ok: bool) {
-	for p, i in pools {
-		if p.scope == scope && pool_matches(p, runs_on) {
-			return i, true
+// Scoped_Job: a waiting job and every scope whose list had it (a repository's job is in the
+// lists of the repository, its owner and the whole instance).
+Scoped_Job :: struct {
+	using job: Fj_Job,
+	key:       string, // the handle in lower case, as in tags
+	scopes:    [dynamic]string,
+}
+
+// merge_jobs makes one entry per waiting job from the per-scope lists, in the order listed.
+merge_jobs :: proc(lists: []Scope_Jobs) -> []Scoped_Job {
+	out := make([dynamic]Scoped_Job, 0, 16, context.temp_allocator)
+	index := make(map[string]int, 16, context.temp_allocator)
+	for sj in lists {
+		for job in sj.jobs {
+			if job.status != "waiting" || job.handle == "" {
+				continue
+			}
+			key := strings.to_lower(job.handle, context.temp_allocator)
+			i, seen := index[key]
+			if !seen {
+				i = len(out)
+				index[key] = i
+				append(&out, Scoped_Job{job = job, key = key, scopes = make([dynamic]string, 0, 2, context.temp_allocator)})
+			}
+			append(&out[i].scopes, sj.scope)
 		}
 	}
-	return -1, false
+	return out[:]
+}
+
+// find_pools returns the pools that can run a job, in the order to try them: by name (as pools
+// are sorted), with the ones in failing last.
+find_pools :: proc(pools: []Pool, scopes, runs_on: []string, failing: map[string]bool) -> []int {
+	out := make([dynamic]int, 0, len(pools), context.temp_allocator)
+	for last in ([2]bool{false, true}) {
+		for p, i in pools {
+			if failing[p.name] == last && slice.contains(scopes, p.scope) && pool_matches(p, runs_on) {
+				append(&out, i)
+			}
+		}
+	}
+	return out[:]
+}
+
+// repo_allowed: whether a pool's repos list covers a repository ("owner/name"; Forgejo ignores
+// case in both). An empty list covers every repository in the pool's scope.
+repo_allowed :: proc(repos: []string, full_name: string) -> bool {
+	if len(repos) == 0 {
+		return true
+	}
+	owner, _, name := strings.partition(full_name, "/")
+	if owner == "" || name == "" {
+		return false
+	}
+	for r in repos {
+		o, _, n := strings.partition(r, "/")
+		if strings.equal_fold(o, owner) && (n == "*" || strings.equal_fold(n, name)) {
+			return true
+		}
+	}
+	return false
 }
 
 pool_by_name :: proc(pools: []Pool, name: string) -> (^Pool, bool) {
