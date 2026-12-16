@@ -4,13 +4,19 @@ package orcjo
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
 
 // A job VM carries its whole state in its PVE tags, so OrcJo can restart at any time:
-//   orcjo-job;p-<pool>;h-<job handle>;r-<runner id>
+//   orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>[;a-<unix time>]
+// a- is set on a VM that was warm: when its job was assigned, since its uptime includes the wait.
+// A warm VM (cloned and booted, waiting at its mailbox for a job) has no job or runner yet:
+//   orcjo-warm;p-<pool>;t-<template vmid>
+// Assigning a job to a warm VM replaces its tags with job tags.
 TAG_JOB :: "orcjo-job"
+TAG_WARM :: "orcjo-warm"
 
 Owned_Vm :: struct {
 	vmid:      int,
@@ -22,10 +28,17 @@ Owned_Vm :: struct {
 	runner_id: i64,
 	job_id:    i64, // 0 on VMs made before these tags existed
 	repo_id:   i64,
+	assigned:  i64, // unix time the job was assigned to a formerly warm VM; 0 if cloned for its job
+	warm:      bool, // a warm VM: no handle, runner, job or repository yet
+	template:  int, // warm VMs: the template it was cloned from
 }
 
-vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, allocator := context.temp_allocator) -> string {
-	return fmt.aprintf(
+warm_tags :: proc(pool: string, template: int, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("%s;p-%s;t-%d", TAG_WARM, pool, template, allocator = allocator)
+}
+
+vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, assigned: i64 = 0, allocator := context.temp_allocator) -> string {
+	tags := fmt.tprintf(
 		"%s;p-%s;h-%s;r-%d;j-%d;rp-%d",
 		TAG_JOB,
 		pool,
@@ -33,21 +46,43 @@ vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, allocator
 		runner_id,
 		job_id,
 		repo_id,
-		allocator = allocator,
 	)
+	if assigned != 0 {
+		return fmt.aprintf("%s;a-%d", tags, assigned, allocator = allocator)
+	}
+	return strings.clone(tags, allocator)
 }
 
-// parse_owned returns ok=false for VMs that are not OrcJo job VMs.
+// job_age: how long a job VM has been working on its job, in seconds.
+job_age :: proc(o: Owned_Vm, now_unix: i64) -> i64 {
+	if o.assigned != 0 {
+		return max(0, now_unix - o.assigned)
+	}
+	return o.uptime
+}
+
+// parse_owned returns ok=false for VMs that are not OrcJo job or warm VMs. A VM tagged both
+// ways (which OrcJo never does) counts as a job VM, the case that destroys nothing by mistake.
 parse_owned :: proc(vm: Pve_Vm) -> (o: Owned_Vm, ok: bool) {
 	if vm.type != "qemu" || vm.template != 0 {
 		return {}, false
 	}
-	is_job := false
+	is_job, is_warm := false, false
 	for tag in strings.split(vm.tags, ";", context.temp_allocator) {
 		t := strings.trim_space(tag)
 		switch {
 		case t == TAG_JOB:
 			is_job = true
+		case t == TAG_WARM:
+			is_warm = true
+		case strings.has_prefix(t, "a-"):
+			if v, iok := strconv.parse_i64(t[2:]); iok {
+				o.assigned = v
+			}
+		case strings.has_prefix(t, "t-"):
+			if id, iok := strconv.parse_int(t[2:]); iok {
+				o.template = id
+			}
 		case strings.has_prefix(t, "p-"):
 			o.pool = t[2:]
 		case strings.has_prefix(t, "h-"):
@@ -66,9 +101,10 @@ parse_owned :: proc(vm: Pve_Vm) -> (o: Owned_Vm, ok: bool) {
 			}
 		}
 	}
-	if !is_job {
+	if !is_job && !is_warm {
 		return {}, false
 	}
+	o.warm = !is_job
 	o.vmid = vm.vmid
 	o.node = vm.node
 	o.status = vm.status
@@ -197,7 +233,7 @@ IDLE_GRACE :: 60 * time.Second
 
 // Vm_Facts is what reap knows about a running job VM this tick.
 Vm_Facts :: struct {
-	uptime:         i64, // seconds
+	uptime:         i64, // seconds on its job (job_age)
 	jobs_known:     bool, // the waiting-job list of its scope could be read
 	job_waiting:    bool, // its job is in that list (no runner has taken it)
 	runner_checked: bool, // the runner was looked up; the next three are only set if so
@@ -241,4 +277,42 @@ stuck_reason :: proc(p: Pool, f: Vm_Facts) -> string {
 		return fmt.tprintf("job no longer waiting and runner idle for %.0fs (cancelled, or taken by another runner)", time.duration_seconds(f.idle_for))
 	}
 	return ""
+}
+
+// warm_stale_reason says why a warm VM should be destroyed without looking inside it, or "".
+// The caller handles pools that are gone and VMs above the pool's warm count.
+warm_stale_reason :: proc(p: Pool, o: Owned_Vm) -> string {
+	if o.status == "stopped" {
+		return "stopped"
+	}
+	tpl_ok := false
+	for t in p.templates {
+		if t.vmid == o.template && t.node == o.node {
+			tpl_ok = true
+		}
+	}
+	if !tpl_ok {
+		return fmt.tprintf("template %d on %s is no longer one of the pool's templates", o.template, o.node)
+	}
+	if o.uptime > i64(p.warm_max_age) {
+		return fmt.tprintf("older than warm_max_age (%ds)", p.warm_max_age)
+	}
+	return ""
+}
+
+// warm_order sorts warm VMs so the one that has been up longest comes first: jobs take from the
+// front, and VMs above the pool's warm count are dropped from the back.
+warm_order :: proc(vms: []Owned_Vm) {
+	slice.sort_by(vms, proc(a, b: Owned_Vm) -> bool {
+		if a.uptime != b.uptime {
+			return a.uptime > b.uptime
+		}
+		return a.vmid < b.vmid
+	})
+}
+
+// warm_refills: how many warm VMs to start cloning for a pool now, given how many it has (or is
+// making) and how many VMs count against its max.
+warm_refills :: proc(p: Pool, have, in_use: int) -> int {
+	return max(0, min(p.warm - have, p.max - in_use))
 }

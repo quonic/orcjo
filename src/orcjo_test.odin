@@ -314,3 +314,89 @@ test_stuck_reason :: proc(t: ^testing.T) {
 	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = false}, "runner gone")
 	reap(t, p, {uptime = 10801, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"}, "max_lifetime")
 }
+
+@(test)
+test_warm_tags :: proc(t: ^testing.T) {
+	tags := warm_tags("ubuntu", 9101)
+	testing.expect_value(t, tags, "orcjo-warm;p-ubuntu;t-9101")
+	o, ok := parse_owned(Pve_Vm{vmid = 130, node = "pve3", type = "qemu", status = "running", tags = tags, uptime = 40})
+	testing.expect(t, ok)
+	testing.expect(t, o.warm)
+	testing.expect_value(t, o.pool, "ubuntu")
+	testing.expect_value(t, o.template, 9101)
+	testing.expect_value(t, o.handle, "")
+	testing.expect_value(t, o.runner_id, 0)
+
+	// Assigned: job tags with the assignment time; job age counts from it, not from boot.
+	tags = vm_tags("ubuntu", "abc", 7, 8, 9, 1_000_000)
+	testing.expect_value(t, tags, "orcjo-job;p-ubuntu;h-abc;r-7;j-8;rp-9;a-1000000")
+	o, ok = parse_owned(Pve_Vm{vmid = 130, type = "qemu", status = "running", tags = tags, uptime = 3000})
+	testing.expect(t, ok && !o.warm && o.assigned == 1_000_000)
+	testing.expect_value(t, job_age(o, 1_000_030), 30)
+	o.assigned = 0
+	testing.expect_value(t, job_age(o, 1_000_030), 3000)
+
+	// Both tags (never written by OrcJo): treated as a job VM.
+	o, ok = parse_owned(Pve_Vm{vmid = 131, type = "qemu", tags = "orcjo-warm;orcjo-job;p-x;h-abc"})
+	testing.expect(t, ok && !o.warm)
+}
+
+@(test)
+test_warm_stale_reason :: proc(t: ^testing.T) {
+	p := Pool{templates = {{node = "pve3", vmid = 9101}, {node = "pve1", vmid = 9102}}, warm_max_age = 3600}
+	o := Owned_Vm{node = "pve3", template = 9101, status = "running", uptime = 100, warm = true}
+	testing.expect_value(t, warm_stale_reason(p, o), "")
+	o.status = "stopped"
+	testing.expect_value(t, warm_stale_reason(p, o), "stopped")
+	o.status = "running"
+	o.uptime = 3601
+	testing.expect(t, strings.contains(warm_stale_reason(p, o), "warm_max_age"))
+	o.uptime = 100
+	o.template = 9100 // the pool's template on pve3 was replaced
+	testing.expect(t, strings.contains(warm_stale_reason(p, o), "template 9100"))
+	o.template = 9102 // the template exists, on another node
+	testing.expect(t, warm_stale_reason(p, o) != "")
+}
+
+@(test)
+test_warm_order_and_refills :: proc(t: ^testing.T) {
+	vms := []Owned_Vm{{vmid = 1, uptime = 10}, {vmid = 2, uptime = 500}, {vmid = 3, uptime = 500}, {vmid = 4, uptime = 90}}
+	warm_order(vms)
+	testing.expect(t, vms[0].vmid == 2 && vms[1].vmid == 3 && vms[2].vmid == 4 && vms[3].vmid == 1, "longest up first")
+
+	p := Pool{max = 4, warm = 2}
+	testing.expect_value(t, warm_refills(p, 0, 0), 2)
+	testing.expect_value(t, warm_refills(p, 1, 3), 1)
+	testing.expect_value(t, warm_refills(p, 0, 3), 1) // only one slot left under max
+	testing.expect_value(t, warm_refills(p, 0, 4), 0)
+	testing.expect_value(t, warm_refills(p, 2, 2), 0)
+	testing.expect_value(t, warm_refills(p, 3, 3), 0) // more than warm: tend_warm trims, refill adds none
+	p.warm = 0
+	testing.expect_value(t, warm_refills(p, 0, 0), 0)
+}
+
+@(test)
+test_config_warm :: proc(t: ^testing.T) {
+	getenv :: proc(key: string) -> string {return "x"}
+	base := "[forgejo]\nurl = https://git.example.com/\ntoken_env = FJ\n[proxmox]\nurl = https://pve:8006/\ntoken_id_env = ID\ntoken_secret_env = S\n"
+	pools := "[pool.a]\nlabels = a\ntemplates = pve:9100\nmax = 3\nwarm = 2\nwarm_max_age = 600\n[pool.b]\nlabels = b\ntemplates = pve:9101\n"
+
+	cfg, err := config_load(strings.concatenate({base, pools}, context.temp_allocator), getenv, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect(t, cfg.warm)
+	testing.expect_value(t, cfg.pools[0].warm, 2)
+	testing.expect_value(t, cfg.pools[0].warm_max_age, 600)
+	testing.expect_value(t, cfg.pools[1].warm, 0) // off unless asked for
+	testing.expect_value(t, cfg.pools[1].warm_max_age, 3600)
+
+	cfg, err = config_load(strings.concatenate({"[orcjo]\nwarm = off\n", base, pools}, context.temp_allocator), getenv, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect(t, !cfg.warm)
+	testing.expect_value(t, cfg.pools[0].warm, 0) // the global switch wins
+
+	_, err = config_load(strings.concatenate({"[orcjo]\nwarm = maybe\n", base, pools}, context.temp_allocator), getenv, context.temp_allocator)
+	testing.expect(t, strings.contains(err, "warm"), err)
+
+	_, err = config_load(strings.concatenate({base, "[pool.a]\nlabels = a\ntemplates = pve:9100\nmax = 1\nwarm = 2\n"}, context.temp_allocator), getenv, context.temp_allocator)
+	testing.expect(t, strings.contains(err, "may not exceed max"), err)
+}

@@ -4,6 +4,9 @@
 # Clones SRC on NODE; if BUILD_NODE differs, migrates the clone there (offline) before first boot.
 # Needs the snippet spikes/ubuntu-template/orcjo-ubuntu-vendor.yml copied to
 # /var/lib/vz/snippets/ on BUILD_NODE (the PVE API cannot upload snippets).
+# Replacing a template that OrcJo uses with warm VMs (`warm = N`): its warm VMs are linked clones,
+# and PVE will not delete a template that has them. Restart OrcJo with `warm = off` in [orcjo]
+# first (it destroys them on its next poll), rebuild, then turn warm back on.
 set -euo pipefail
 . spikes/lib.sh
 NODE=${1:-pve1} SRC=${2:-999} ID=${3:-9100} BUILD_NODE=${4:-${1:-pve1}}

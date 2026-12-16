@@ -30,6 +30,8 @@ Pool :: struct {
 	boot_timeout:   int, // seconds until the guest agent must answer
 	assign_timeout: int, // seconds a VM may wait without its runner becoming active
 	max_lifetime:   int, // seconds before a job VM is killed regardless
+	warm:           int, // VMs kept cloned, booted and waiting for a job (0 = none); counts against max
+	warm_max_age:   int, // seconds before a warm VM is replaced
 }
 
 Config :: struct {
@@ -42,6 +44,7 @@ Config :: struct {
 	pve_secret:     string,
 	pve_resolve:    []string,
 	pve_pool:       string, // PVE resource pool that holds OrcJo's VMs
+	warm:           bool, // [orcjo] warm = on|off; off sets every pool's warm to 0
 	pools:          []Pool, // sorted by name
 }
 
@@ -94,6 +97,14 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 	e: string
 	if cfg.poll_interval, e = get_int(m, "orcjo", "poll_interval", 5); e != "" {return {}, e}
 	cfg.log_level = strings.clone(get(m, "orcjo", "log_level", "info"))
+	switch get(m, "orcjo", "warm", "on") {
+	case "on", "true", "yes", "1":
+		cfg.warm = true
+	case "off", "false", "no", "0":
+		cfg.warm = false
+	case:
+		return {}, "config: [orcjo] warm must be on or off"
+	}
 
 	cfg.forgejo_url = strings.clone(get(m, "forgejo", "url"))
 	if cfg.forgejo_url == "" {return {}, "config: [forgejo] url is required"}
@@ -154,6 +165,14 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		if p.boot_timeout, e = get_int(m, section, "boot_timeout", 300); e != "" {return {}, e}
 		if p.assign_timeout, e = get_int(m, section, "assign_timeout", 600); e != "" {return {}, e}
 		if p.max_lifetime, e = get_int(m, section, "max_lifetime", 3 * 3600); e != "" {return {}, e}
+		if p.warm, e = get_int(m, section, "warm", 0); e != "" {return {}, e}
+		if p.warm > p.max {
+			return {}, fmt.tprintf("config: [%s] warm (%d) may not exceed max (%d)", section, p.warm, p.max)
+		}
+		if !cfg.warm {
+			p.warm = 0
+		}
+		if p.warm_max_age, e = get_int(m, section, "warm_max_age", 3600); e != "" {return {}, e}
 		append(&pools, p)
 	}
 	if len(pools) == 0 {

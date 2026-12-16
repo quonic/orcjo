@@ -12,6 +12,9 @@
 # The ISOs must already be on NODE as local:iso/orcjo-windows-server-2025-eval.iso and
 # local:iso/orcjo-virtio-win-0.1.302.iso. SSH key and Administrator password are generated on the
 # first create and kept in ~/.local/share/orcjo-win (mode 700).
+# Replacing a template that OrcJo uses with warm VMs (`warm = N`): its warm VMs are linked clones,
+# and PVE will not delete a template that has them. Restart OrcJo with `warm = off` in [orcjo]
+# first (it destroys them on its next poll), rebuild, then turn warm back on.
 set -euo pipefail
 shopt -s inherit_errexit
 . spikes/lib.sh
