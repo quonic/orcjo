@@ -15,27 +15,45 @@ test_form_encode :: proc(t: ^testing.T) {
 test_tags_roundtrip :: proc(t: ^testing.T) {
 	tags := vm_tags("win2025", "16C7117A-2fba-49df-9e68-d888743c0c30", 7, 4622, 23)
 	testing.expect_value(t, tags, "orcjo-job;p-win2025;h-16c7117a-2fba-49df-9e68-d888743c0c30;r-7;j-4622;rp-23")
-	o, ok := parse_owned(Pve_Vm{vmid = 121, node = "pve3", type = "qemu", status = "running", tags = tags, uptime = 30})
+	o, ok := parse_owned(Machine{id = "121", node = "pve3", status = "running", tags = tags, uptime = 30}, 1)
 	testing.expect(t, ok)
 	testing.expect_value(t, o.pool, "win2025")
 	testing.expect_value(t, o.handle, "16c7117a-2fba-49df-9e68-d888743c0c30")
 	testing.expect_value(t, o.runner_id, 7)
 	testing.expect_value(t, o.job_id, 4622)
 	testing.expect_value(t, o.repo_id, 23)
-	testing.expect_value(t, o.vmid, 121)
+	testing.expect_value(t, o.id, "121")
+	testing.expect_value(t, o.provider, 1)
 	// Tags from before job and repository IDs: still owned, IDs zero.
-	o, ok = parse_owned(Pve_Vm{vmid = 122, type = "qemu", tags = "orcjo-job;p-x;h-abc;r-9"})
+	o, ok = parse_owned(Machine{id = "122", tags = "orcjo-job;p-x;h-abc;r-9"})
 	testing.expect(t, ok && o.runner_id == 9 && o.job_id == 0 && o.repo_id == 0)
 }
 
 @(test)
 test_parse_owned_ignores_others :: proc(t: ^testing.T) {
-	_, ok := parse_owned(Pve_Vm{vmid = 103, type = "qemu", tags = "debian;linux;server"})
+	_, ok := parse_owned(Machine{id = "103", tags = "debian;linux;server"})
 	testing.expect(t, !ok, "an unrelated VM is not owned")
-	_, ok = parse_owned(Pve_Vm{vmid = 9200, type = "qemu", template = 1, tags = "orcjo-job;p-x"})
+	_, ok = parse_owned(Machine{id = "9200", template = true, tags = "orcjo-job;p-x"})
 	testing.expect(t, !ok, "templates are never job VMs")
-	_, ok = parse_owned(Pve_Vm{vmid = 105, type = "lxc", tags = "orcjo-job"})
-	testing.expect(t, !ok, "containers are not handled yet")
+}
+
+@(test)
+test_pve_machines :: proc(t: ^testing.T) {
+	ms := pve_machines({
+		{vmid = 121, node = "pve3", type = "qemu", status = "running", tags = "orcjo-job;p-x", uptime = 30, maxmem = 4096},
+		{vmid = 105, node = "pve1", type = "lxc", tags = "orcjo-job"},
+		{vmid = 9111, node = "pve3", type = "qemu", template = 1, maxmem = 2048},
+	})
+	testing.expect_value(t, len(ms), 2) // containers are not OrcJo's
+	testing.expect_value(t, ms[0], Machine{id = "121", node = "pve3", status = "running", tags = "orcjo-job;p-x", uptime = 30, mem = 4096})
+	testing.expect(t, ms[1].template && ms[1].id == "9111")
+
+	tpl, ok := pve_parse_template("pve3:9111")
+	testing.expect(t, ok && tpl == Template{node = "pve3", id = "9111"})
+	_, ok = pve_parse_template("pve3:x")
+	testing.expect(t, !ok)
+	_, ok = pve_parse_template(":9111")
+	testing.expect(t, !ok)
 }
 
 @(test)
@@ -59,28 +77,36 @@ test_pool_matching :: proc(t: ^testing.T) {
 
 @(test)
 test_pick_template :: proc(t: ^testing.T) {
-	pool := Pool{templates = {{node = "pve1", vmid = 9000}, {node = "pve3", vmid = 9002}}}
-	nodes := []Pve_Node {
-		{node = "pve1", status = "online", mem = 30, maxmem = 64},
-		{node = "pve2", status = "online", mem = 0, maxmem = 64}, // no template there
-		{node = "pve3", status = "online", mem = 10, maxmem = 64},
+	pool := Pool{templates = {{node = "pve1", id = "9000"}, {node = "pve3", id = "9002"}}}
+	nodes := []Node {
+		{name = "pve1", online = true, mem = 30, maxmem = 64},
+		{name = "pve2", online = true, mem = 0, maxmem = 64}, // no template there
+		{name = "pve3", online = true, mem = 10, maxmem = 64},
 	}
 	tpl, ok := pick_template(pool, nodes)
 	testing.expect(t, ok)
 	testing.expect_value(t, tpl.node, "pve3")
-	testing.expect_value(t, tpl.vmid, 9002)
+	testing.expect_value(t, tpl.id, "9002")
 
 	// A burst in one poll: each pick counts the template's memory against its node.
-	vms := []Pve_Vm{{vmid = 9002, node = "pve3", maxmem = 24}, {vmid = 9000, node = "pve1", maxmem = 24}}
-	reserve_template_mem(nodes, tpl, vms)
+	ms := []Machine{{id = "9002", node = "pve3", mem = 24, template = true}, {id = "9000", node = "pve1", mem = 24, template = true}}
+	reserve_template_mem(nodes, tpl, ms)
 	testing.expect_value(t, nodes[2].mem, 34) // pve3: 64-34=30 free, pve1: 34 free
 	tpl, ok = pick_template(pool, nodes)
 	testing.expect(t, ok && tpl.node == "pve1")
 
 	nodes[0].mem = 30
-	nodes[2].status = "offline"
+	nodes[2].online = false
 	tpl, ok = pick_template(pool, nodes)
 	testing.expect(t, ok && tpl.node == "pve1")
+
+	// A provider without placement: one node per template node, the first template wins.
+	single := Pool{templates = {{id = "ubuntu"}, {id = "ubuntu-2"}}}
+	fake := Provider{name = "x", type = &fake_provider_type}
+	ns, _ := provider_nodes(&fake, single.templates)
+	testing.expect_value(t, len(ns), 1)
+	tpl, ok = pick_template(single, ns)
+	testing.expect(t, ok && tpl.id == "ubuntu")
 }
 
 @(test)
@@ -115,7 +141,8 @@ poll_interval = 3   ; seconds
 url = https://git.example.com/
 token_env = FJ
 
-[proxmox]
+[provider.pve]
+type = proxmox
 url = https://pve3.example.com:8006/, https://pve1.example.com:8006   ; fallback
 token_id_env = ID
 token_secret_env = SECRET
@@ -128,6 +155,7 @@ templates = pve3:9200, pve1:9201
 max = 2
 
 [pool.ubuntu]
+provider = pve
 labels = orcjo-ubuntu-24.04, linux
 templates = pve3:9100
 scope = org:acme
@@ -144,11 +172,16 @@ scope = org:acme
 	testing.expect_value(t, err, "")
 	testing.expect_value(t, cfg.poll_interval, 3)
 	testing.expect_value(t, cfg.forgejo_token, "fjtoken")
-	testing.expect_value(t, cfg.pve_secret, "s3cret")
-	testing.expect_value(t, cfg.pve_pool, "orcjo")
-	testing.expect_value(t, len(cfg.pve_urls), 2)
-	testing.expect_value(t, cfg.pve_urls[1], "https://pve1.example.com:8006")
-	testing.expect_value(t, len(cfg.pve_resolve), 2)
+	testing.expect_value(t, len(cfg.providers), 1)
+	pr := cfg.providers[0]
+	testing.expect_value(t, pr.name, "pve")
+	testing.expect_value(t, pr.type.name, "proxmox")
+	pp := (^Pve_Provider)(pr.data)
+	testing.expect_value(t, pp.auth, "Authorization: PVEAPIToken=root@pam!orcjo=s3cret")
+	testing.expect_value(t, pp.pool, "orcjo")
+	testing.expect_value(t, len(pp.bases), 2)
+	testing.expect_value(t, pp.bases[1], "https://pve1.example.com:8006/api2/json")
+	testing.expect_value(t, len(pp.resolve), 2)
 	testing.expect_value(t, len(cfg.pools), 2)
 	u := cfg.pools[0] // sorted: ubuntu, win2025
 	testing.expect_value(t, u.name, "ubuntu")
@@ -159,14 +192,31 @@ scope = org:acme
 	testing.expect_value(t, w.os, Os_Kind.Windows)
 	testing.expect_value(t, w.max, 2)
 	testing.expect_value(t, w.templates[1].node, "pve1")
-	testing.expect_value(t, w.templates[1].vmid, 9201)
+	testing.expect_value(t, w.templates[1].id, "9201")
 	testing.expect_value(t, w.scope, "admin")
+	testing.expect_value(t, w.provider, 0) // the only provider, by default
 
 	_, err = config_load("[forgejo]\nurl = x\ntoken_env = NOPE\n", getenv, context.temp_allocator)
 	testing.expect(t, strings.contains(err, "NOPE"), err)
 
-	_, err = config_load("[forgejo]\nurl = x\ntoken_env = FJ\n[proxmox]\nurl = https://a:8006/, pve1:8006\n", getenv, context.temp_allocator)
-	testing.expect(t, strings.contains(err, "pve1:8006"), err)
+	fj := "[forgejo]\nurl = x\ntoken_env = FJ\n"
+	pve := "[provider.pve]\ntype = proxmox\nurl = https://a:8006/\ntoken_id_env = ID\ntoken_secret_env = SECRET\n"
+	bad :: proc(t: ^testing.T, src, want: string, getenv: proc(key: string) -> string, loc := #caller_location) {
+		_, err := config_load(src, getenv, context.temp_allocator)
+		testing.expectf(t, strings.contains(err, want), "want %q in %q", want, err, loc = loc)
+	}
+	cat :: proc(parts: ..string) -> string {return strings.concatenate(parts, context.temp_allocator)}
+	bad(t, cat(fj, "[provider.pve]\ntype = proxmox\nurl = https://a:8006/, pve1:8006\n"), "pve1:8006", getenv)
+	bad(t, cat(fj, "[proxmox]\nurl = https://a:8006/\n"), "[provider.NAME]", getenv)
+	bad(t, cat(fj, "[pool.a]\nlabels = a\ntemplates = pve:1\n"), "no [provider.NAME]", getenv)
+	bad(t, cat(fj, "[provider.x]\ntype = vmware\n"), "type must be one of: proxmox", getenv)
+	bad(t, cat(fj, pve, "[pool.a]\nprovider = nope\nlabels = a\ntemplates = pve:1\n"), "no [provider.nope]", getenv)
+	bad(t, cat(fj, pve, "[pool.a]\nlabels = a\ntemplates = 9100\n"), "expected node:vmid", getenv)
+	two := cat(pve, "[provider.pve-b]\ntype = proxmox\nurl = https://b:8006/\ntoken_id_env = ID\ntoken_secret_env = SECRET\n")
+	bad(t, cat(fj, two, "[pool.a]\nlabels = a\ntemplates = pve:1\n"), "provider is required", getenv)
+	cfg, err = config_load(cat(fj, two, "[pool.a]\nprovider = pve-b\nlabels = a\ntemplates = pve:1\n"), getenv, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, cfg.pools[0].provider, 1) // providers sorted by name: pve, pve-b
 }
 
 @(test)
@@ -317,34 +367,34 @@ test_stuck_reason :: proc(t: ^testing.T) {
 
 @(test)
 test_warm_tags :: proc(t: ^testing.T) {
-	tags := warm_tags("ubuntu", 9101)
+	tags := warm_tags("ubuntu", "9101")
 	testing.expect_value(t, tags, "orcjo-warm;p-ubuntu;t-9101")
-	o, ok := parse_owned(Pve_Vm{vmid = 130, node = "pve3", type = "qemu", status = "running", tags = tags, uptime = 40})
+	o, ok := parse_owned(Machine{id = "130", node = "pve3", status = "running", tags = tags, uptime = 40})
 	testing.expect(t, ok)
 	testing.expect(t, o.warm)
 	testing.expect_value(t, o.pool, "ubuntu")
-	testing.expect_value(t, o.template, 9101)
+	testing.expect_value(t, o.template, "9101")
 	testing.expect_value(t, o.handle, "")
 	testing.expect_value(t, o.runner_id, 0)
 
 	// Assigned: job tags with the assignment time; job age counts from it, not from boot.
 	tags = vm_tags("ubuntu", "abc", 7, 8, 9, 1_000_000)
 	testing.expect_value(t, tags, "orcjo-job;p-ubuntu;h-abc;r-7;j-8;rp-9;a-1000000")
-	o, ok = parse_owned(Pve_Vm{vmid = 130, type = "qemu", status = "running", tags = tags, uptime = 3000})
+	o, ok = parse_owned(Machine{id = "130", status = "running", tags = tags, uptime = 3000})
 	testing.expect(t, ok && !o.warm && o.assigned == 1_000_000)
 	testing.expect_value(t, job_age(o, 1_000_030), 30)
 	o.assigned = 0
 	testing.expect_value(t, job_age(o, 1_000_030), 3000)
 
 	// Both tags (never written by OrcJo): treated as a job VM.
-	o, ok = parse_owned(Pve_Vm{vmid = 131, type = "qemu", tags = "orcjo-warm;orcjo-job;p-x;h-abc"})
+	o, ok = parse_owned(Machine{id = "131", tags = "orcjo-warm;orcjo-job;p-x;h-abc"})
 	testing.expect(t, ok && !o.warm)
 }
 
 @(test)
 test_warm_stale_reason :: proc(t: ^testing.T) {
-	p := Pool{templates = {{node = "pve3", vmid = 9101}, {node = "pve1", vmid = 9102}}, warm_max_age = 3600}
-	o := Owned_Vm{node = "pve3", template = 9101, status = "running", uptime = 100, warm = true}
+	p := Pool{templates = {{node = "pve3", id = "9101"}, {node = "pve1", id = "9102"}}, warm_max_age = 3600}
+	o := Owned_Vm{node = "pve3", template = "9101", status = "running", uptime = 100, warm = true}
 	testing.expect_value(t, warm_stale_reason(p, o), "")
 	o.status = "stopped"
 	testing.expect_value(t, warm_stale_reason(p, o), "stopped")
@@ -352,17 +402,17 @@ test_warm_stale_reason :: proc(t: ^testing.T) {
 	o.uptime = 3601
 	testing.expect(t, strings.contains(warm_stale_reason(p, o), "warm_max_age"))
 	o.uptime = 100
-	o.template = 9100 // the pool's template on pve3 was replaced
+	o.template = "9100" // the pool's template on pve3 was replaced
 	testing.expect(t, strings.contains(warm_stale_reason(p, o), "template 9100"))
-	o.template = 9102 // the template exists, on another node
+	o.template = "9102" // the template exists, on another node
 	testing.expect(t, warm_stale_reason(p, o) != "")
 }
 
 @(test)
 test_warm_order_and_refills :: proc(t: ^testing.T) {
-	vms := []Owned_Vm{{vmid = 1, uptime = 10}, {vmid = 2, uptime = 500}, {vmid = 3, uptime = 500}, {vmid = 4, uptime = 90}}
+	vms := []Owned_Vm{{id = "1", uptime = 10}, {id = "20", uptime = 500}, {id = "3", uptime = 500}, {id = "4", uptime = 90}}
 	warm_order(vms)
-	testing.expect(t, vms[0].vmid == 2 && vms[1].vmid == 3 && vms[2].vmid == 4 && vms[3].vmid == 1, "longest up first")
+	testing.expect(t, vms[0].id == "3" && vms[1].id == "20" && vms[2].id == "4" && vms[3].id == "1", "longest up first, then by id")
 
 	p := Pool{max = 4, warm = 2}
 	testing.expect_value(t, warm_refills(p, 0, 0), 2)
@@ -378,7 +428,7 @@ test_warm_order_and_refills :: proc(t: ^testing.T) {
 @(test)
 test_config_warm :: proc(t: ^testing.T) {
 	getenv :: proc(key: string) -> string {return "x"}
-	base := "[forgejo]\nurl = https://git.example.com/\ntoken_env = FJ\n[proxmox]\nurl = https://pve:8006/\ntoken_id_env = ID\ntoken_secret_env = S\n"
+	base := "[forgejo]\nurl = https://git.example.com/\ntoken_env = FJ\n[provider.pve]\ntype = proxmox\nurl = https://pve:8006/\ntoken_id_env = ID\ntoken_secret_env = S\n"
 	pools := "[pool.a]\nlabels = a\ntemplates = pve:9100\nmax = 3\nwarm = 2\nwarm_max_age = 600\n[pool.b]\nlabels = b\ntemplates = pve:9101\n"
 
 	cfg, err := config_load(strings.concatenate({base, pools}, context.temp_allocator), getenv, context.temp_allocator)
@@ -399,4 +449,13 @@ test_config_warm :: proc(t: ^testing.T) {
 
 	_, err = config_load(strings.concatenate({base, "[pool.a]\nlabels = a\ntemplates = pve:9100\nmax = 1\nwarm = 2\n"}, context.temp_allocator), getenv, context.temp_allocator)
 	testing.expect(t, strings.contains(err, "may not exceed max"), err)
+}
+
+@(test)
+test_example_config :: proc(t: ^testing.T) {
+	getenv :: proc(key: string) -> string {return "x"}
+	cfg, err := config_load(#load("../orcjo.example.ini", string), getenv, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, len(cfg.providers), 1)
+	testing.expect_value(t, len(cfg.pools), 2)
 }

@@ -7,7 +7,6 @@ import "core:encoding/ini"
 import "core:fmt"
 import "core:os"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
 
 Os_Kind :: enum {
@@ -15,17 +14,13 @@ Os_Kind :: enum {
 	Windows,
 }
 
-Template :: struct {
-	node: string,
-	vmid: int,
-}
-
 Pool :: struct {
 	name:           string, // [a-z0-9-], also used in VM tags
+	provider:       int, // index in Config.providers
 	labels:         []string, // runner label names this pool serves (runs-on)
 	os:             Os_Kind,
 	scope:          string, // Forgejo API scope prefix: admin | orgs/X | repos/X/Y | user
-	templates:      []Template, // one template per node (linked clones are node-local on ZFS)
+	templates:      []Template, // in the provider's syntax (Proxmox: one per node, node:vmid)
 	max:            int, // concurrent VMs
 	boot_timeout:   int, // seconds until the guest agent must answer
 	assign_timeout: int, // seconds a VM may wait without its runner becoming active
@@ -39,11 +34,7 @@ Config :: struct {
 	log_level:      string,
 	forgejo_url:    string,
 	forgejo_token:  string,
-	pve_urls:       []string, // API endpoints, tried in order when one is down
-	pve_token_id:   string,
-	pve_secret:     string,
-	pve_resolve:    []string,
-	pve_pool:       string, // PVE resource pool that holds OrcJo's VMs
+	providers:      []Provider, // sorted by name
 	warm:           bool, // [orcjo] warm = on|off; off sets every pool's warm to 0
 	pools:          []Pool, // sorted by name
 }
@@ -56,43 +47,9 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		return {}, "config: out of memory"
 	}
 
-	get :: proc(m: ini.Map, section, key: string, def := "") -> string {
-		if s, ok := m[section]; ok {
-			if v, ok2 := s[key]; ok2 {
-				return strip_comment(v)
-			}
-		}
-		return def
-	}
-	get_int :: proc(m: ini.Map, section, key: string, def: int) -> (int, string) {
-		v := get(m, section, key)
-		if v == "" {
-			return def, ""
-		}
-		n, ok := strconv.parse_int(v)
-		if !ok || n < 0 {
-			return 0, fmt.tprintf("config: [%s] %s: not a non-negative integer: %q", section, key, v)
-		}
-		return n, ""
-	}
-	secret :: proc(m: ini.Map, section, key: string, getenv: proc(key: string) -> string) -> (string, string) {
-		// key_env = VAR names an environment variable; key_file = path reads a file.
-		if name := get(m, section, fmt.tprintf("%s_env", key)); name != "" {
-			v := strings.trim_space(getenv(name))
-			if v == "" {
-				return "", fmt.tprintf("config: [%s] %s_env: environment variable %s is empty", section, key, name)
-			}
-			return v, ""
-		}
-		if path := get(m, section, fmt.tprintf("%s_file", key)); path != "" {
-			data, rerr := os.read_entire_file_from_path(path, context.allocator)
-			if rerr != nil {
-				return "", fmt.tprintf("config: [%s] %s_file: cannot read %s", section, key, path)
-			}
-			return strings.trim_space(string(data)), ""
-		}
-		return "", fmt.tprintf("config: [%s] needs %s_env or %s_file", section, key, key)
-	}
+	get :: ini_get
+	get_int :: ini_get_int
+	secret :: ini_secret
 
 	e: string
 	if cfg.poll_interval, e = get_int(m, "orcjo", "poll_interval", 5); e != "" {return {}, e}
@@ -110,17 +67,33 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 	if cfg.forgejo_url == "" {return {}, "config: [forgejo] url is required"}
 	if cfg.forgejo_token, e = secret(m, "forgejo", "token", getenv); e != "" {return {}, e}
 
-	cfg.pve_urls = split_list(get(m, "proxmox", "url"))
-	if len(cfg.pve_urls) == 0 {return {}, "config: [proxmox] url is required"}
-	for u in cfg.pve_urls {
-		if !strings.has_prefix(u, "https://") && !strings.has_prefix(u, "http://") {
-			return {}, fmt.tprintf("config: [proxmox] url: not an http(s) URL: %q", u)
-		}
+	if "proxmox" in m {
+		return {}, "config: [proxmox] is now [provider.NAME] with type = proxmox (see orcjo.example.ini)"
 	}
-	if cfg.pve_token_id, e = secret(m, "proxmox", "token_id", getenv); e != "" {return {}, e}
-	if cfg.pve_secret, e = secret(m, "proxmox", "token_secret", getenv); e != "" {return {}, e}
-	cfg.pve_resolve = split_list(get(m, "proxmox", "resolve"))
-	cfg.pve_pool = strings.clone(get(m, "proxmox", "pool", "orcjo"))
+	providers := make([dynamic]Provider)
+	for section in m {
+		if !strings.has_prefix(section, "provider.") {
+			continue
+		}
+		pr := Provider{name = strings.clone(section[len("provider."):])}
+		if !valid_name(pr.name) {
+			return {}, fmt.tprintf("config: [%s]: provider names may only use a-z, 0-9 and -", section)
+		}
+		type_name := get(m, section, "type")
+		ok: bool
+		if pr.type, ok = provider_type_by_name(type_name); !ok {
+			return {}, fmt.tprintf("config: [%s] type must be one of: %s", section, provider_type_names())
+		}
+		if pr.data, e = pr.type.open(Provider_Section{section = section, name = pr.name, m = m, getenv = getenv}); e != "" {
+			return {}, e
+		}
+		append(&providers, pr)
+	}
+	if len(providers) == 0 {
+		return {}, "config: no [provider.NAME] sections"
+	}
+	slice.sort_by(providers[:], proc(a, b: Provider) -> bool {return a.name < b.name})
+	cfg.providers = providers[:]
 
 	pools := make([dynamic]Pool)
 	for section in m {
@@ -132,6 +105,24 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		if !valid_name(p.name) {
 			return {}, fmt.tprintf("config: [%s]: pool names may only use a-z, 0-9 and -", section)
 		}
+		prov_name := get(m, section, "provider")
+		if prov_name == "" {
+			if len(cfg.providers) > 1 {
+				return {}, fmt.tprintf("config: [%s] provider is required when there is more than one provider", section)
+			}
+			prov_name = cfg.providers[0].name
+		}
+		found := false
+		for pr, i in cfg.providers {
+			if pr.name == prov_name {
+				p.provider = i
+				found = true
+			}
+		}
+		if !found {
+			return {}, fmt.tprintf("config: [%s] provider: no [provider.%s]", section, prov_name)
+		}
+		prov := &cfg.providers[p.provider]
 		p.labels = split_list(get(m, section, "labels"))
 		if len(p.labels) == 0 {
 			return {}, fmt.tprintf("config: [%s] labels is required", section)
@@ -150,16 +141,15 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		}
 		tpls := make([dynamic]Template)
 		for t in split_list(get(m, section, "templates")) {
-			node, _, id := strings.partition(t, ":")
-			vmid, vok := strconv.parse_int(id)
-			if node == "" || !vok {
-				return {}, fmt.tprintf("config: [%s] templates: expected node:vmid, got %q", section, t)
+			tpl, tok := prov.type.parse_template(t)
+			if !tok || !valid_tag_value(tpl.id) || !valid_tag_value(tpl.node) {
+				return {}, fmt.tprintf("config: [%s] templates: expected %s, got %q", section, prov.type.template_syntax, t)
 			}
-			append(&tpls, Template{node = node, vmid = vmid})
+			append(&tpls, tpl)
 		}
 		p.templates = tpls[:]
 		if len(p.templates) == 0 {
-			return {}, fmt.tprintf("config: [%s] templates is required (node:vmid, ...)", section)
+			return {}, fmt.tprintf("config: [%s] templates is required (%s, ...)", section, prov.type.template_syntax)
 		}
 		if p.max, e = get_int(m, section, "max", 1); e != "" {return {}, e}
 		if p.boot_timeout, e = get_int(m, section, "boot_timeout", 300); e != "" {return {}, e}
@@ -168,6 +158,9 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		if p.warm, e = get_int(m, section, "warm", 0); e != "" {return {}, e}
 		if p.warm > p.max {
 			return {}, fmt.tprintf("config: [%s] warm (%d) may not exceed max (%d)", section, p.warm, p.max)
+		}
+		if p.warm > 0 && !supports_warm(prov) {
+			return {}, fmt.tprintf("config: [%s] warm: provider %s (%s) does not support warm machines", section, prov.name, prov.type.name)
 		}
 		if !cfg.warm {
 			p.warm = 0
@@ -196,6 +189,17 @@ scope_prefix :: proc(s: string) -> (prefix: string, ok: bool) {
 		return strings.concatenate({"repos/", s[5:]}), true
 	}
 	return "", false
+}
+
+// valid_tag_value: a template id or node goes into tag strings, which are ;-separated.
+valid_tag_value :: proc(s: string) -> bool {
+	for ch in s {
+		switch ch {
+		case ';', ' ', '\t', '\n', '\r', ',':
+			return false
+		}
+	}
+	return true
 }
 
 valid_name :: proc(s: string) -> bool {

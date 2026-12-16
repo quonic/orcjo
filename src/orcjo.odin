@@ -1,14 +1,14 @@
 package orcjo
 
-// OrcJo: ephemeral Forgejo Actions runners on Proxmox VE.
+// OrcJo: ephemeral Forgejo Actions runners on Proxmox VE and other providers (provider.odin).
 //
 // Every poll interval it:
-//   1. lists its job VMs (PVE tags carry pool, job handle and runner id) and reaps the finished,
-//      stuck or expired ones (destroy VM, delete runner);
+//   1. lists its job VMs on every provider (their tags carry pool, job handle and runner id) and
+//      reaps the finished, stuck or expired ones (destroy VM, delete runner);
 //   2. lists waiting jobs per Forgejo scope, matches each to a pool by its runs-on labels, and
-//      starts a launch thread: ephemeral runner -> linked clone -> boot -> mailbox delivery
-//      (token + job.json through the QEMU guest agent). The guest runs `forgejo-runner one-job
-//      --handle` and powers off, which the next reap sees.
+//      starts a launch thread: ephemeral runner -> clone -> boot -> mailbox delivery (token +
+//      job.json through the guest agent). The guest runs `forgejo-runner one-job --handle` and
+//      powers off, which the next reap sees.
 //   3. keeps each pool's warm VMs (cloned, booted, waiting at the mailbox with no runner) healthy,
 //      hands them to jobs before cloning anew, and clones more in the background up to `warm`;
 //   4. now and then, deletes OrcJo runners that no VM or launch refers to.
@@ -22,29 +22,63 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
+// A machine key names a machine across providers: "<provider name>/<machine id>". The daemon's
+// maps that outlive a tick are keyed by it, with heap-owned keys (key_put, key_drop).
+
 Launch :: struct {
 	pool:      string,
 	runner_id: i64,
-	vmid:      int, // set from the start when the launch takes a warm VM
+	machine:   string, // machine key (heap); set from the start when the launch takes a warm VM
 }
 
 Daemon :: struct {
 	cfg:       Config,
-	pve:       Pve,
 	fj:        Forgejo,
 	mu:        sync.Mutex, // guards launching
 	launching: map[string]Launch, // job handle -> in-flight launch (keys heap-owned)
 	backoff:   map[string]time.Time, // job handle -> no new launch before this time (guarded by mu; keys heap-owned)
-	idle_since: map[int]time.Time, // job VM -> when its runner was first seen idle with its job gone (main thread only)
+	idle_since: map[string]time.Time, // job VM key -> when its runner was first seen idle with its job gone (main thread only)
 	repo_names: map[i64]string, // repository ID -> "owner/name" (main thread only; values heap-owned)
-	clone_mu:  sync.Mutex, // serializes nextid + clone (nextid is not a reservation)
+	clone_mu:  sync.Mutex, // serializes new_id + create (new_id is not a reservation)
 	tick:      int,
 	once:      bool, // --once: make no warm VMs
 	filling:       map[string]int, // pool -> warm VMs being cloned (guarded by mu; keys are pool names)
-	filling_vmids: map[int]bool, // VMIDs of warm VMs being cloned (guarded by mu)
+	filling_vms:   map[string]bool, // keys of warm VMs being cloned (guarded by mu)
 	warm_backoff:  map[string]time.Time, // pool -> no new warm VM before this time (guarded by mu)
-	warm_ready:    map[int]bool, // warm VMs whose guest agent has answered (main thread only)
-	handed_out:    map[int]time.Time, // warm VM -> when a job took it (main thread only); see tend_warm
+	warm_ready:    map[string]bool, // warm VMs whose guest agent has answered (main thread only)
+	handed_out:    map[string]time.Time, // warm VM -> when a job took it (main thread only); see tend_warm
+}
+
+machine_key :: proc(d: ^Daemon, provider: int, id: string, allocator := context.temp_allocator) -> string {
+	return strings.concatenate({d.cfg.providers[provider].name, "/", id}, allocator)
+}
+
+owned_key :: proc(d: ^Daemon, o: Owned_Vm) -> string {
+	return machine_key(d, o.provider, o.id)
+}
+
+// key_put sets m[key], cloning key to the heap if it is new.
+key_put :: proc(m: ^map[string]$V, key: string, v: V) {
+	if p, found := &m[key]; found {
+		p^ = v
+	} else {
+		m[strings.clone(key)] = v
+	}
+}
+
+// key_drop deletes m[key] and frees its heap key.
+key_drop :: proc(m: ^map[string]$V, key: string) {
+	if key in m {
+		k, _ := delete_key(m, key)
+		delete(k)
+	}
+}
+
+// Tick_Provider: what one provider showed this tick.
+Tick_Provider :: struct {
+	machines: []Machine, // every machine it listed, templates included
+	ok:       bool, // listing worked; if not, its pools neither reap nor launch this tick
+	nodes:    Node_Cache,
 }
 
 Scope_Jobs :: struct {
@@ -115,24 +149,13 @@ main :: proc() {
 		os.exit(1)
 	}
 
-	d := new(Daemon)
-	d.cfg = cfg
-	d.pve = pve_make(cfg.pve_urls, cfg.pve_token_id, cfg.pve_secret, cfg.pve_resolve)
-	d.fj = forgejo_make(cfg.forgejo_url, cfg.forgejo_token)
-	d.launching = make(map[string]Launch)
-	d.backoff = make(map[string]time.Time)
-	d.idle_since = make(map[int]time.Time)
-	d.repo_names = make(map[i64]string)
-	d.filling = make(map[string]int)
-	d.filling_vmids = make(map[int]bool)
-	d.warm_backoff = make(map[string]time.Time)
-	d.warm_ready = make(map[int]bool)
-	d.handed_out = make(map[int]time.Time)
-	d.once = once
+	d := daemon_make(cfg, once)
 
-	log.infof("proxmox endpoints: %v", cfg.pve_urls)
+	for pr in cfg.providers {
+		log.infof("provider %s: type=%s", pr.name, pr.type.name)
+	}
 	for p in cfg.pools {
-		log.infof("pool %s: os=%v scope=%s labels=%v templates=%v max=%d warm=%d", p.name, p.os, p.scope, p.labels, p.templates, p.max, p.warm)
+		log.infof("pool %s: provider=%s os=%v scope=%s labels=%v templates=%v max=%d warm=%d", p.name, cfg.providers[p.provider].name, p.os, p.scope, p.labels, p.templates, p.max, p.warm)
 	}
 	if !cfg.warm {
 		log.infof("warm VMs are off ([orcjo] warm = off)")
@@ -153,6 +176,23 @@ main :: proc() {
 			time.sleep(interval - elapsed)
 		}
 	}
+}
+
+daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
+	d := new(Daemon)
+	d.cfg = cfg
+	d.fj = forgejo_make(cfg.forgejo_url, cfg.forgejo_token)
+	d.launching = make(map[string]Launch)
+	d.backoff = make(map[string]time.Time)
+	d.idle_since = make(map[string]time.Time)
+	d.repo_names = make(map[i64]string)
+	d.filling = make(map[string]int)
+	d.filling_vms = make(map[string]bool)
+	d.warm_backoff = make(map[string]time.Time)
+	d.warm_ready = make(map[string]bool)
+	d.handed_out = make(map[string]time.Time)
+	d.once = once
+	return d
 }
 
 wait_for_launches :: proc(d: ^Daemon) {
@@ -176,7 +216,9 @@ run_tick :: proc(d: ^Daemon) {
 	sync.mutex_lock(&d.mu)
 	inflight := make(map[string]Launch, len(d.launching), context.temp_allocator)
 	for h, l in d.launching {
-		inflight[strings.clone(h, context.temp_allocator)] = l
+		c := l
+		c.machine = strings.clone(l.machine, context.temp_allocator)
+		inflight[strings.clone(h, context.temp_allocator)] = c
 	}
 	now := time.now()
 	expired := make([dynamic]string, 0, 4, context.temp_allocator)
@@ -197,23 +239,33 @@ run_tick :: proc(d: ^Daemon) {
 	for k, v in d.filling {
 		filling[k] = v
 	}
-	filling_vmids := make(map[int]bool, len(d.filling_vmids), context.temp_allocator)
-	for k in d.filling_vmids {
-		filling_vmids[k] = true
+	filling_vms := make(map[string]bool, len(d.filling_vms), context.temp_allocator)
+	for k in d.filling_vms {
+		filling_vms[strings.clone(k, context.temp_allocator)] = true
 	}
 	sync.mutex_unlock(&d.mu)
 
-	vms, err := pve_vms(d.pve)
-	if err != "" {
-		log.errorf("listing VMs: %s", err)
-		return
-	}
+	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
+	any_ok, all_ok := false, true
 	owned := make([dynamic]Owned_Vm, 0, 8, context.temp_allocator) // job VMs
 	warm_vms := make([dynamic]Owned_Vm, 0, 8, context.temp_allocator)
-	for vm in vms {
-		if o, ok := parse_owned(vm); ok {
-			append(&warm_vms if o.warm else &owned, o)
+	for &pr, pi in d.cfg.providers {
+		machines, err := pr.type.list(&pr)
+		if err != "" {
+			log.errorf("provider %s: listing machines: %s", pr.name, err)
+			all_ok = false
+			continue
 		}
+		tp[pi] = Tick_Provider{machines = machines, ok = true}
+		any_ok = true
+		for m in machines {
+			if o, ok := parse_owned(m, pi); ok {
+				append(&warm_vms if o.warm else &owned, o)
+			}
+		}
+	}
+	if !any_ok {
+		return
 	}
 
 	// Waiting jobs, per scope: needed both to spot VMs whose job was never taken and to schedule.
@@ -238,60 +290,65 @@ run_tick :: proc(d: ^Daemon) {
 			in_use[o.pool] += 1
 		}
 	}
-	claimed := make(map[int]bool, len(inflight), context.temp_allocator) // warm VMs that launches took
+	claimed := make(map[string]bool, len(inflight), context.temp_allocator) // warm VMs that launches took
 	for _, l in inflight {
 		in_use[l.pool] += 1
-		if l.vmid != 0 {
-			claimed[l.vmid] = true
+		if l.machine != "" {
+			claimed[l.machine] = true
 		}
 	}
 	for pool, n in filling {
 		in_use[pool] += n
 	}
 	held := make(map[string]int, len(d.cfg.pools), context.temp_allocator)
-	warm := tend_warm(d, warm_vms[:], claimed, filling_vmids, &in_use, &held)
+	warm := tend_warm(d, warm_vms[:], claimed, filling_vms, &in_use, &held)
 
-	// Forget what was noted about VMs that are gone.
-	live_vms := make(map[int]bool, len(vms), context.temp_allocator)
-	for vm in vms {
-		live_vms[vm.vmid] = true
-	}
-	gone := make([dynamic]int, 0, 4, context.temp_allocator)
-	for vmid in d.idle_since {
-		if vmid not_in live_vms {
-			append(&gone, vmid)
+	// Forget what was noted about VMs that are gone (only if every provider could be listed).
+	if all_ok {
+		live := make(map[string]bool, 16, context.temp_allocator)
+		for t, pi in tp {
+			for m in t.machines {
+				live[machine_key(d, pi, m.id)] = true
+			}
 		}
-	}
-	for vmid in gone {
-		delete_key(&d.idle_since, vmid)
-	}
-	clear(&gone)
-	for vmid in d.warm_ready {
-		if vmid not_in live_vms {
-			append(&gone, vmid)
+		forget_gone(&d.idle_since, live)
+		forget_gone(&d.warm_ready, live)
+		gone := make([dynamic]string, 0, 4, context.temp_allocator)
+		for k, t in d.handed_out {
+			if k not_in live || time.since(t) >= HANDED_OUT_HOLD {
+				append(&gone, k)
+			}
 		}
-	}
-	for vmid in gone {
-		delete_key(&d.warm_ready, vmid)
-	}
-	clear(&gone)
-	for vmid, t in d.handed_out {
-		if vmid not_in live_vms || time.since(t) >= HANDED_OUT_HOLD {
-			append(&gone, vmid)
+		for k in gone {
+			key_drop(&d.handed_out, k)
 		}
-	}
-	for vmid in gone {
-		delete_key(&d.handed_out, vmid)
 	}
 
-	nodes: Node_Cache
-	schedule(d, all_jobs, inflight, handles, backoff, &in_use, &warm, vms, &nodes)
+	schedule(d, all_jobs, inflight, handles, backoff, &in_use, &warm, tp)
 	if !d.once {
-		refill_warm(d, warm, filling, held, &in_use, vms, &nodes)
+		refill_warm(d, warm, filling, held, &in_use, tp)
 	}
 
 	if d.tick % SWEEP_EVERY == 1 {
 		sweep_runners(d)
+	}
+}
+
+// on_node: " on <node>" for log messages, or "" for providers without nodes.
+on_node :: proc(node: string) -> string {
+	return fmt.tprintf(" on %s", node) if node != "" else ""
+}
+
+// forget_gone drops the entries of machines that are not live.
+forget_gone :: proc(m: ^map[string]$V, live: map[string]bool) {
+	gone := make([dynamic]string, 0, 4, context.temp_allocator)
+	for k in m {
+		if k not_in live {
+			append(&gone, k)
+		}
+	}
+	for k in gone {
+		key_drop(m, k)
 	}
 }
 
@@ -324,6 +381,7 @@ waiting_jobs :: proc(d: ^Daemon) -> []Scope_Jobs {
 reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> bool {
 	p, known := pool_by_name(d.cfg.pools, o.pool)
 	scope := p.scope if known else "admin"
+	key := owned_key(d, o)
 	reason := ""
 	switch {
 	case o.status == "stopped":
@@ -337,7 +395,7 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 		if (f.jobs_known && !f.job_waiting) || (!f.jobs_known && f.uptime > i64(p.assign_timeout)) {
 			r, found, err := fj_get_runner(d.fj, scope, o.runner_id)
 			if err != "" {
-				log.warnf("vm %d: checking runner %d: %s", o.vmid, o.runner_id, err)
+				log.warnf("vm %s: checking runner %d: %s", key, o.runner_id, err)
 				return false
 			}
 			f.runner_checked = true
@@ -345,15 +403,15 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 			f.runner_status = r.status
 			if found && r.status == "idle" && f.jobs_known && !f.job_waiting {
 				now := time.now()
-				since, seen := d.idle_since[o.vmid]
+				since, seen := d.idle_since[key]
 				if !seen {
-					d.idle_since[o.vmid] = now
+					key_put(&d.idle_since, key, now)
 					since = now
 				}
 				f.idle_for = time.diff(since, now)
 				f.job_status = job_status(d, o)
 			} else {
-				delete_key(&d.idle_since, o.vmid)
+				key_drop(&d.idle_since, key)
 			}
 		}
 		reason = stuck_reason(p^, f)
@@ -361,9 +419,9 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 	if reason == "" {
 		return false
 	}
-	log.infof("vm %d (pool %s, job %s): %s; destroying", o.vmid, o.pool, o.handle, reason)
-	destroy_vm(d, o.node, o.vmid, o.status == "running")
-	delete_key(&d.idle_since, o.vmid)
+	log.infof("vm %s (pool %s, job %s): %s; destroying", key, o.pool, o.handle, reason)
+	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
+	key_drop(&d.idle_since, key)
 	if o.runner_id != 0 {
 		if err := fj_delete_runner(d.fj, scope, o.runner_id); err != "" {
 			log.warnf("deleting runner %d: %s", o.runner_id, err)
@@ -382,7 +440,7 @@ job_status :: proc(d: ^Daemon, o: Owned_Vm) -> string {
 	if !cached {
 		name, err := fj_repo_name(d.fj, o.repo_id)
 		if err != "" {
-			log.debugf("vm %d: repository %d: %s", o.vmid, o.repo_id, err)
+			log.debugf("vm %s: repository %d: %s", o.id, o.repo_id, err)
 			return ""
 		}
 		repo = strings.clone(name)
@@ -390,20 +448,21 @@ job_status :: proc(d: ^Daemon, o: Owned_Vm) -> string {
 	}
 	status, err := fj_job_status(d.fj, repo, o.job_id)
 	if err != "" {
-		log.debugf("vm %d: job %d: %s", o.vmid, o.job_id, err)
+		log.debugf("vm %s: job %d: %s", o.id, o.job_id, err)
 		return ""
 	}
 	return status
 }
 
-destroy_vm :: proc(d: ^Daemon, node: string, vmid: int, running: bool) {
+destroy_vm :: proc(d: ^Daemon, provider: int, node, id: string, running: bool) {
+	pr := &d.cfg.providers[provider]
 	if running {
-		if err := pve_stop(d.pve, node, vmid); err != "" {
-			log.warnf("vm %d: stop: %s", vmid, err)
+		if err := pr.type.stop(pr, node, id); err != "" {
+			log.warnf("vm %s/%s: stop: %s", pr.name, id, err)
 		}
 	}
-	if err := pve_destroy(d.pve, node, vmid); err != "" {
-		log.errorf("vm %d: destroy: %s", vmid, err)
+	if err := pr.type.destroy(pr, node, id); err != "" {
+		log.errorf("vm %s/%s: destroy: %s", pr.name, id, err)
 	}
 }
 
@@ -414,27 +473,29 @@ destroy_vm :: proc(d: ^Daemon, node: string, vmid: int, running: bool) {
 //
 // held counts, per pool, warm VMs that are neither offered nor destroyed this tick, but still
 // count as the pool's warm VMs (refill_warm makes no replacement for them).
-tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vmids: map[int]bool, in_use, held: ^map[string]int) -> map[string][dynamic]Owned_Vm {
+tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[string]bool, in_use, held: ^map[string]int) -> map[string][dynamic]Owned_Vm {
 	out := make(map[string][dynamic]Owned_Vm, len(d.cfg.pools), context.temp_allocator)
 	for vm in warm_vms {
 		o := vm
-		if o.vmid in claimed || o.vmid in filling_vmids {
+		key := owned_key(d, o)
+		pr := &d.cfg.providers[o.provider]
+		if key in claimed || key in filling_vms {
 			continue
 		}
 		// A warm VM a job took a moment ago may still be listed with its warm tags (the launch
 		// ended, or the list lags behind its re-tag): count it, but never offer it again. If the
 		// launch left it warm, it is offered once the hold is over.
-		if t, found := d.handed_out[o.vmid]; found && time.since(t) < HANDED_OUT_HOLD {
+		if t, found := d.handed_out[key]; found && time.since(t) < HANDED_OUT_HOLD {
 			in_use[o.pool] += 1
 			held[o.pool] += 1
 			continue
 		}
-		// The cluster VM list refreshes status about every 10 s, so a warm VM started a moment
-		// ago may still be listed as stopped: ask the VM itself before believing it.
-		if o.status == "stopped" {
-			st, err := pve_vm_status(d.pve, o.node, o.vmid)
+		// A provider's list may lag (PVE's cluster list refreshes status about every 10 s), so a
+		// warm VM started a moment ago may still be listed as stopped: ask the VM itself.
+		if o.status != "running" {
+			st, err := pr.type.status(pr, o.node, o.id)
 			if err != "" {
-				log.warnf("warm vm %d: status: %s", o.vmid, err)
+				log.warnf("warm vm %s: status: %s", key, err)
 				in_use[o.pool] += 1
 				held[o.pool] += 1
 				continue
@@ -443,10 +504,18 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vmids: map[
 			o.uptime = st.uptime
 		}
 		p, known := pool_by_name(d.cfg.pools, o.pool)
-		reason := "pool no longer configured" if !known else warm_stale_reason(p^, o)
-		if reason == "" && !d.warm_ready[o.vmid] && o.uptime > i64(p.boot_timeout) {
-			if pve_agent_ping(d.pve, o.node, o.vmid) {
-				d.warm_ready[o.vmid] = true
+		reason := ""
+		switch {
+		case !known:
+			reason = "pool no longer configured"
+		case p.provider != o.provider:
+			reason = fmt.tprintf("pool %s now uses provider %s", p.name, d.cfg.providers[p.provider].name)
+		case:
+			reason = warm_stale_reason(p^, o)
+		}
+		if reason == "" && !d.warm_ready[key] && o.uptime > i64(p.boot_timeout) {
+			if pr.type.agent_ping(pr, o.node, o.id) {
+				key_put(&d.warm_ready, key, true)
 			} else {
 				reason = fmt.tprintf("guest agent did not answer within boot_timeout (%ds)", p.boot_timeout)
 			}
@@ -472,38 +541,51 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vmids: map[
 }
 
 destroy_warm :: proc(d: ^Daemon, o: Owned_Vm, reason: string) {
-	log.infof("warm vm %d (pool %s): %s; destroying", o.vmid, o.pool, reason)
-	destroy_vm(d, o.node, o.vmid, o.status == "running")
-	delete_key(&d.warm_ready, o.vmid)
+	key := owned_key(d, o)
+	log.infof("warm vm %s (pool %s): %s; destroying", key, o.pool, reason)
+	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
+	key_drop(&d.warm_ready, key)
 }
 
-// Node_Cache loads the node list once per tick, when a clone first needs it. Picks reserve
-// memory in it, so a burst in one tick spreads across nodes.
+// Node_Cache loads a provider's node list once per tick, when a clone first needs it. Picks
+// reserve memory in it, so a burst in one tick spreads across nodes.
 Node_Cache :: struct {
-	nodes:  []Pve_Node,
+	nodes:  []Node,
 	loaded: bool,
 	ok:     bool,
 }
 
-nodes_get :: proc(d: ^Daemon, c: ^Node_Cache) -> (nodes: []Pve_Node, ok: bool) {
-	if !c.loaded {
-		c.loaded = true
+// place picks the template for a new machine in pool and counts it against its node, or
+// returns ok=false (and logs why) when there is none to be had this tick.
+place :: proc(d: ^Daemon, pool: Pool, tp: []Tick_Provider) -> (tpl: Template, ok: bool) {
+	t := &tp[pool.provider]
+	pr := &d.cfg.providers[pool.provider]
+	if !t.nodes.loaded {
+		t.nodes.loaded = true
 		err: string
-		if c.nodes, err = pve_nodes(d.pve); err != "" {
-			log.errorf("listing nodes: %s", err)
+		if t.nodes.nodes, err = provider_nodes(pr, pool.templates); err != "" {
+			log.errorf("provider %s: listing nodes: %s", pr.name, err)
 		} else {
-			c.ok = true
+			t.nodes.ok = true
 		}
 	}
-	return c.nodes, c.ok
+	if !t.nodes.ok {
+		return {}, false
+	}
+	if tpl, ok = pick_template(pool, t.nodes.nodes); !ok {
+		log.warnf("pool %s: no online node with a template", pool.name)
+		return
+	}
+	reserve_template_mem(t.nodes.nodes, tpl, t.machines)
+	return tpl, true
 }
 
 // refill_warm starts cloning warm VMs for pools that have fewer than `warm`, in the slots that
 // waiting jobs left free (it runs after schedule).
-refill_warm :: proc(d: ^Daemon, warm: map[string][dynamic]Owned_Vm, filling, held: map[string]int, in_use: ^map[string]int, vms: []Pve_Vm, nc: ^Node_Cache) {
+refill_warm :: proc(d: ^Daemon, warm: map[string][dynamic]Owned_Vm, filling, held: map[string]int, in_use: ^map[string]int, tp: []Tick_Provider) {
 	now := time.now()
 	for p, pi in d.cfg.pools {
-		if p.warm == 0 {
+		if p.warm == 0 || !tp[p.provider].ok {
 			continue
 		}
 		sync.mutex_lock(&d.mu)
@@ -517,16 +599,10 @@ refill_warm :: proc(d: ^Daemon, warm: map[string][dynamic]Owned_Vm, filling, hel
 			have += len(list)
 		}
 		for _ in 0 ..< warm_refills(p, have, in_use[p.name]) {
-			nodes, nok := nodes_get(d, nc)
-			if !nok {
-				return
-			}
-			tpl, tok := pick_template(p, nodes)
+			tpl, tok := place(d, p, tp)
 			if !tok {
-				log.warnf("pool %s: no online node with a template for a warm VM", p.name)
 				break
 			}
-			reserve_template_mem(nodes, tpl, vms)
 			in_use[p.name] += 1
 			start_refill(d, pi, tpl)
 		}
@@ -546,7 +622,7 @@ start_refill :: proc(d: ^Daemon, pool: int, tpl: Template) {
 	sync.mutex_unlock(&d.mu)
 	args := new(Refill_Args)
 	args^ = Refill_Args{d = d, pool = pool, tpl = tpl}
-	log.infof("pool %s: cloning a warm VM on %s", name, tpl.node)
+	log.infof("pool %s: cloning a warm VM%s", name, on_node(tpl.node))
 	thread.create_and_start_with_poly_data(args, refill, self_cleanup = true)
 }
 
@@ -559,20 +635,21 @@ refill :: proc(a: ^Refill_Args) {
 	pool := d.cfg.pools[a.pool]
 	t0 := time.now()
 
-	reserved := 0 // the VMID registered in filling_vmids
-	vmid := 0 // the VM made, once it exists
+	pr := &d.cfg.providers[pool.provider]
+	reserved := "" // the machine key registered in filling_vms
+	id := "" // the machine made, once it exists
 	ok := false
 	defer {
-		if !ok && vmid != 0 {
-			destroy_vm(d, a.tpl.node, vmid, true)
+		if !ok && id != "" {
+			destroy_vm(d, pool.provider, a.tpl.node, id, true)
 		}
 		sync.mutex_lock(&d.mu)
 		if !ok {
 			d.warm_backoff[pool.name] = time.time_add(time.now(), RETRY_BACKOFF)
 		}
 		d.filling[pool.name] -= 1
-		if reserved != 0 {
-			delete_key(&d.filling_vmids, reserved)
+		if reserved != "" {
+			key_drop(&d.filling_vms, reserved)
 		}
 		sync.mutex_unlock(&d.mu)
 		free(a)
@@ -583,38 +660,37 @@ refill :: proc(a: ^Refill_Args) {
 	{
 		sync.mutex_lock(&d.clone_mu)
 		defer sync.mutex_unlock(&d.clone_mu)
-		id: int
-		if id, err = pve_nextid(d.pve); err != "" {
-			log.errorf("pool %s: warm VM: nextid: %s", pool.name, err)
+		new_id: string
+		if new_id, err = pr.type.new_id(pr, pool.name); err != "" {
+			log.errorf("pool %s: warm VM: new id: %s", pool.name, err)
 			return
 		}
+		reserved = machine_key(d, pool.provider, new_id)
 		sync.mutex_lock(&d.mu)
-		d.filling_vmids[id] = true
+		key_put(&d.filling_vms, reserved, true)
 		sync.mutex_unlock(&d.mu)
-		reserved = id
-		desc := fmt.tprintf("OrcJo warm VM\npool: %s", pool.name)
-		if err = pve_clone(d.pve, a.tpl.node, a.tpl.vmid, id, vm_name(pool.name, id), d.cfg.pve_pool, desc); err != "" {
-			log.errorf("pool %s: warm VM: clone %d -> %d on %s: %s", pool.name, a.tpl.vmid, id, a.tpl.node, err)
-			if _, serr := pve_vm_status(d.pve, a.tpl.node, id); serr == "" {
-				vmid = id
-			}
+		req := Create_Request {
+			template    = a.tpl,
+			id          = new_id,
+			pool        = pool.name,
+			tags        = warm_tags(pool.name, a.tpl.id),
+			description = fmt.tprintf("OrcJo warm VM\npool: %s", pool.name),
+		}
+		if err = pr.type.create(pr, req); err != "" {
+			log.errorf("pool %s: warm VM: clone %s -> %s/%s%s: %s", pool.name, a.tpl.id, pr.name, new_id, on_node(a.tpl.node), err)
 			return
 		}
-		vmid = id
+		id = new_id
 	}
-	if err = pve_set_config(d.pve, a.tpl.node, vmid, {"tags", warm_tags(pool.name, a.tpl.vmid)}); err != "" {
-		log.errorf("pool %s: tagging warm vm %d: %s", pool.name, vmid, err)
-		return
-	}
-	if err = pve_start(d.pve, a.tpl.node, vmid); err != "" {
-		log.errorf("pool %s: starting warm vm %d: %s", pool.name, vmid, err)
+	if err = pr.type.start(pr, a.tpl.node, id); err != "" {
+		log.errorf("pool %s: starting warm vm %s: %s", pool.name, reserved, err)
 		return
 	}
 	ok = true
-	log.infof("pool %s: warm vm %d started on %s (%.1fs)", pool.name, vmid, a.tpl.node, time.duration_seconds(time.since(t0)))
+	log.infof("pool %s: warm vm %s started%s (%.1fs)", pool.name, reserved, on_node(a.tpl.node), time.duration_seconds(time.since(t0)))
 }
 
-schedule :: proc(d: ^Daemon, all_jobs: []Scope_Jobs, inflight: map[string]Launch, handles, backoff: map[string]bool, in_use: ^map[string]int, warm: ^map[string][dynamic]Owned_Vm, vms: []Pve_Vm, nc: ^Node_Cache) {
+schedule :: proc(d: ^Daemon, all_jobs: []Scope_Jobs, inflight: map[string]Launch, handles, backoff: map[string]bool, in_use: ^map[string]int, warm: ^map[string][dynamic]Owned_Vm, tp: []Tick_Provider) {
 	for sj in all_jobs {
 		scope := sj.scope
 		for job in sj.jobs {
@@ -631,39 +707,36 @@ schedule :: proc(d: ^Daemon, all_jobs: []Scope_Jobs, inflight: map[string]Launch
 				continue
 			}
 			pool := d.cfg.pools[pi]
+			if !tp[pool.provider].ok {
+				continue // its provider could not be listed: in_use is unknown
+			}
 			// A warm VM already counts against max; taking it changes nothing there.
 			if list, found := &warm[pool.name]; found && len(list) > 0 {
 				o := list[0]
 				ordered_remove(list, 0)
-				d.handed_out[o.vmid] = time.now()
+				key_put(&d.handed_out, owned_key(d, o), time.now())
 				// The pool's own Template, not one built from o: o's strings live in this tick's
 				// temp allocator, which is freed while the launch thread still runs.
 				// warm_stale_reason has made sure the template is there.
 				tpl: Template
 				for t in pool.templates {
-					if t.node == o.node && t.vmid == o.template {
+					if t.node == o.node && t.id == o.template {
 						tpl = t
 					}
 				}
-				start_launch(d, job, pi, tpl, o.vmid)
+				start_launch(d, job, pi, tpl, o.id)
 				continue
 			}
 			if in_use[pool.name] >= pool.max {
 				log.debugf("job %d: pool %s is full (%d/%d)", job.id, pool.name, in_use[pool.name], pool.max)
 				continue
 			}
-			nodes, nok := nodes_get(d, nc)
-			if !nok {
-				return
-			}
-			tpl, tok := pick_template(pool, nodes)
+			tpl, tok := place(d, pool, tp)
 			if !tok {
-				log.warnf("job %d: pool %s has no online node with a template", job.id, pool.name)
 				continue
 			}
-			reserve_template_mem(nodes, tpl, vms)
 			in_use[pool.name] += 1
-			start_launch(d, job, pi, tpl, 0)
+			start_launch(d, job, pi, tpl, "")
 		}
 	}
 }
@@ -672,7 +745,7 @@ Launch_Args :: struct {
 	d:       ^Daemon,
 	pool:    int,
 	tpl:     Template, // for a warm VM: its node and the template it was cloned from
-	warm:    int, // the warm VM this launch takes, or 0 to clone one
+	warm:    string, // the id of the warm VM this launch takes (heap), or "" to clone one
 	job_id:  i64,
 	repo_id: i64,
 	handle:  string, // heap
@@ -680,12 +753,14 @@ Launch_Args :: struct {
 	html:    string, // heap
 }
 
-start_launch :: proc(d: ^Daemon, job: Fj_Job, pool: int, tpl: Template, warm_vmid: int) {
+start_launch :: proc(d: ^Daemon, job: Fj_Job, pool: int, tpl: Template, warm_id: string) {
 	handle := strings.to_lower(job.handle)
+	prov := d.cfg.pools[pool].provider
+	claim := machine_key(d, prov, warm_id, context.allocator) if warm_id != "" else ""
 	sync.mutex_lock(&d.mu)
 	// A warm VM is claimed here, before the thread starts: the main loop chooses it and the
 	// next tick sees it in the launch map, so no second job and no reap can take it.
-	d.launching[handle] = Launch{pool = d.cfg.pools[pool].name, vmid = warm_vmid}
+	d.launching[handle] = Launch{pool = d.cfg.pools[pool].name, machine = claim}
 	sync.mutex_unlock(&d.mu)
 
 	runs_on := make([]string, len(job.runs_on))
@@ -693,11 +768,11 @@ start_launch :: proc(d: ^Daemon, job: Fj_Job, pool: int, tpl: Template, warm_vmi
 		runs_on[i] = strings.clone(l)
 	}
 	args := new(Launch_Args)
-	args^ = Launch_Args{d = d, pool = pool, tpl = tpl, warm = warm_vmid, job_id = job.id, repo_id = job.repo_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
-	if warm_vmid != 0 {
-		log.infof("job %d %v -> pool %s, warm vm %d on %s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, warm_vmid, tpl.node, job.html_url)
+	args^ = Launch_Args{d = d, pool = pool, tpl = tpl, warm = strings.clone(warm_id), job_id = job.id, repo_id = job.repo_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
+	if warm_id != "" {
+		log.infof("job %d %v -> pool %s, warm vm %s%s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, claim, on_node(tpl.node), job.html_url)
 	} else {
-		log.infof("job %d %v -> pool %s on %s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, tpl.node, job.html_url)
+		log.infof("job %d %v -> pool %s%s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, on_node(tpl.node), job.html_url)
 	}
 	thread.create_and_start_with_poly_data(args, launch, self_cleanup = true)
 }
@@ -712,14 +787,15 @@ launch :: proc(a: ^Launch_Args) {
 	t0 := time.now()
 	elapsed :: proc(t0: time.Time) -> f64 {return time.duration_seconds(time.since(t0))}
 
+	pr := &d.cfg.providers[pool.provider]
 	runner: Fj_New_Runner
-	vmid := 0
+	id := "" // the machine this launch owns, once it does
 	ok := false
 	retry_now := false // the failure was this warm VM's, not the job's: retry at once
 	defer {
 		if !ok {
-			if vmid != 0 {
-				destroy_vm(d, a.tpl.node, vmid, true)
+			if id != "" {
+				destroy_vm(d, pool.provider, a.tpl.node, id, true)
 			}
 			if runner.id != 0 {
 				if err := fj_delete_runner(d.fj, pool.scope, runner.id); err != "" {
@@ -731,18 +807,16 @@ launch :: proc(a: ^Launch_Args) {
 		if !ok && !retry_now && a.handle not_in d.backoff {
 			d.backoff[strings.clone(a.handle)] = time.time_add(time.now(), RETRY_BACKOFF)
 		}
-		for k in d.launching {
-			if k == a.handle {
-				key := k
-				delete_key(&d.launching, k)
-				delete(key)
-				break
-			}
+		if a.handle in d.launching {
+			k, l := delete_key(&d.launching, a.handle)
+			delete(k)
+			delete(l.machine)
 		}
 		sync.mutex_unlock(&d.mu)
 		for l in a.runs_on {delete(l)}
 		delete(a.runs_on)
 		delete(a.html)
+		delete(a.warm)
 		free(a)
 		free_all(context.temp_allocator)
 	}
@@ -761,60 +835,54 @@ launch :: proc(a: ^Launch_Args) {
 
 	desc := fmt.tprintf("OrcJo job VM\njob: %s\nhandle: %s\nrunner: %d", a.html, a.handle, runner.id)
 	tags := vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id)
-	if a.warm != 0 {
+	if a.warm != "" {
 		tags = vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id, time.time_to_unix(time.now()))
 		// A warm VM that powered off would only fail at the agent, after boot_timeout.
-		st, serr := pve_vm_status(d.pve, a.tpl.node, a.warm)
+		st, serr := pr.type.status(pr, a.tpl.node, a.warm)
 		if serr != "" || st.status != "running" {
-			log.errorf("job %d: warm vm %d is not running (%s%s); trying again", a.job_id, a.warm, st.status, serr)
+			log.errorf("job %d: warm vm %s/%s is not running (%s%s); trying again", a.job_id, pr.name, a.warm, st.status, serr)
 			retry_now = true
 			return
 		}
-		if err = pve_set_config(d.pve, a.tpl.node, a.warm, {"tags", tags}, {"description", desc}); err != "" {
-			log.errorf("job %d: assigning warm vm %d: %s", a.job_id, a.warm, err)
+		if err = pr.type.set_tags(pr, a.tpl.node, a.warm, tags, desc); err != "" {
+			log.errorf("job %d: assigning warm vm %s/%s: %s", a.job_id, pr.name, a.warm, err)
 			return
 		}
-		vmid = a.warm
+		id = a.warm
 		retry_now = true
 	} else {
 		{
 			sync.mutex_lock(&d.clone_mu)
 			defer sync.mutex_unlock(&d.clone_mu)
-			id: int
-			if id, err = pve_nextid(d.pve); err != "" {
-				log.errorf("job %d: nextid: %s", a.job_id, err)
+			new_id: string
+			if new_id, err = pr.type.new_id(pr, pool.name); err != "" {
+				log.errorf("job %d: new id: %s", a.job_id, err)
 				return
 			}
-			if err = pve_clone(d.pve, a.tpl.node, a.tpl.vmid, id, vm_name(pool.name, id), d.cfg.pve_pool, desc); err != "" {
-				log.errorf("job %d: clone %d -> %d on %s: %s", a.job_id, a.tpl.vmid, id, a.tpl.node, err)
-				// a half-made clone may exist; it has no tags yet, so remove it here
-				if _, serr := pve_vm_status(d.pve, a.tpl.node, id); serr == "" {
-					vmid = id
-				}
+			req := Create_Request{template = a.tpl, id = new_id, pool = pool.name, tags = tags, description = desc}
+			if err = pr.type.create(pr, req); err != "" {
+				log.errorf("job %d: clone %s -> %s/%s%s: %s", a.job_id, a.tpl.id, pr.name, new_id, on_node(a.tpl.node), err)
 				return
 			}
-			vmid = id
-		}
-		if err = pve_set_config(d.pve, a.tpl.node, vmid, {"tags", tags}); err != "" {
-			log.errorf("job %d: tagging vm %d: %s", a.job_id, vmid, err)
-			return
+			id = new_id
 		}
 		sync.mutex_lock(&d.mu)
 		if l, found := &d.launching[a.handle]; found {
-			l.vmid = vmid
+			delete(l.machine)
+			l.machine = machine_key(d, pool.provider, id, context.allocator)
 		}
 		sync.mutex_unlock(&d.mu)
-		if err = pve_start(d.pve, a.tpl.node, vmid); err != "" {
-			log.errorf("job %d: starting vm %d: %s", a.job_id, vmid, err)
+		if err = pr.type.start(pr, a.tpl.node, id); err != "" {
+			log.errorf("job %d: starting vm %s/%s: %s", a.job_id, pr.name, id, err)
 			return
 		}
-		log.infof("job %d: vm %d started on %s (%.1fs)", a.job_id, vmid, a.tpl.node, elapsed(t0))
+		log.infof("job %d: vm %s/%s started%s (%.1fs)", a.job_id, pr.name, id, on_node(a.tpl.node), elapsed(t0))
 	}
 
 	boot_deadline := time.time_add(t0, time.Duration(pool.boot_timeout) * time.Second)
-	for !pve_agent_ping(d.pve, a.tpl.node, vmid) {
+	for !pr.type.agent_ping(pr, a.tpl.node, id) {
 		if time.diff(time.now(), boot_deadline) < 0 {
-			log.errorf("job %d: vm %d: guest agent did not answer within %ds", a.job_id, vmid, pool.boot_timeout)
+			log.errorf("job %d: vm %s/%s: guest agent did not answer within %ds", a.job_id, pr.name, id, pool.boot_timeout)
 			return
 		}
 		time.sleep(2 * time.Second)
@@ -824,22 +892,22 @@ launch :: proc(a: ^Launch_Args) {
 	mb := mailbox_for(pool.os)
 	write_deadline := time.time_add(time.now(), 60 * time.Second)
 	for {
-		if err = pve_agent_file_write(d.pve, a.tpl.node, vmid, mb.token_path, runner.token); err == "" {
+		if err = pr.type.write_file(pr, a.tpl.node, id, mb.token_path, runner.token); err == "" {
 			break
 		}
 		if time.diff(time.now(), write_deadline) < 0 {
-			log.errorf("job %d: vm %d: writing token: %s", a.job_id, vmid, err)
+			log.errorf("job %d: vm %s/%s: writing token: %s", a.job_id, pr.name, id, err)
 			return
 		}
 		time.sleep(2 * time.Second)
 	}
 	msg := job_message_json(d.cfg.forgejo_url, runner.uuid, a.handle, a.runs_on)
-	if err = pve_agent_file_write(d.pve, a.tpl.node, vmid, mb.job_path, msg); err != "" {
-		log.errorf("job %d: vm %d: writing job.json: %s", a.job_id, vmid, err)
+	if err = pr.type.write_file(pr, a.tpl.node, id, mb.job_path, msg); err != "" {
+		log.errorf("job %d: vm %s/%s: writing job.json: %s", a.job_id, pr.name, id, err)
 		return
 	}
 	ok = true
-	log.infof("job %d: delivered to vm %d (%s, runner %d) in %.1fs", a.job_id, vmid, "warm" if a.warm != 0 else "cold clone", runner.id, elapsed(t0))
+	log.infof("job %d: delivered to vm %s/%s (%s, runner %d) in %.1fs", a.job_id, pr.name, id, "warm" if a.warm != "" else "cold clone", runner.id, elapsed(t0))
 }
 
 // sweep_runners deletes OrcJo-made ephemeral runners that no VM or launch refers to.
@@ -862,14 +930,17 @@ sweep_runners :: proc(d: ^Daemon) {
 			live[strings.clone(h, context.temp_allocator)] = true
 		}
 		sync.mutex_unlock(&d.mu)
-		vms, verr := pve_vms(d.pve)
-		if verr != "" {
-			log.warnf("sweep: listing VMs: %s", verr)
-			return
-		}
-		for vm in vms {
-			if o, ok := parse_owned(vm); ok && !o.warm {
-				live[o.handle] = true
+		// Every provider must be listed: a runner whose VM could not be seen is not an orphan.
+		for &pr, pi in d.cfg.providers {
+			machines, verr := pr.type.list(&pr)
+			if verr != "" {
+				log.warnf("sweep: provider %s: listing machines: %s", pr.name, verr)
+				return
+			}
+			for m in machines {
+				if o, ok := parse_owned(m, pi); ok && !o.warm {
+					live[o.handle] = true
+				}
 			}
 		}
 		for r in runners {

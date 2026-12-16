@@ -1,0 +1,329 @@
+package orcjo
+
+// A fake provider and a fake Forgejo, to run whole daemon ticks in unit tests. The fake provider
+// is also the smallest complete example of a provider (see docs/providers.md).
+
+import "base:runtime"
+import "core:encoding/json"
+import "core:fmt"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:time"
+
+fake_provider_type := Provider_Type {
+	name            = "fake",
+	template_syntax = "name",
+	open            = proc(s: Provider_Section) -> (rawptr, string) {return new(Fake_Provider), ""},
+	parse_template  = proc(s: string) -> (Template, bool) {return Template{id = s}, s != ""},
+	list            = fake_list,
+	new_id          = fake_new_id,
+	create          = fake_create,
+	start           = proc(p: ^Provider, node, id: string) -> string {return fake_set_status(p, id, "running")},
+	stop            = proc(p: ^Provider, node, id: string) -> string {return fake_set_status(p, id, "stopped")},
+	destroy         = fake_destroy,
+	status          = fake_status,
+	set_tags        = fake_set_tags,
+	agent_ping      = proc(p: ^Provider, node, id: string) -> bool {st, err := fake_status(p, node, id); return err == "" && st.status == "running"},
+	write_file      = fake_write_file,
+}
+
+Fake_Machine :: struct {
+	id, template, tags, status: string, // heap
+	files:                      map[string]string, // path -> content (heap)
+}
+
+Fake_Provider :: struct {
+	mu:       sync.Mutex,
+	next:     int,
+	machines: [dynamic]Fake_Machine,
+	creates:  int,
+	fail_list: bool,
+}
+
+@(private = "file")
+fake_of :: proc(p: ^Provider) -> ^Fake_Provider {return (^Fake_Provider)(p.data)}
+
+@(private = "file")
+fake_find :: proc(f: ^Fake_Provider, id: string) -> int {
+	for m, i in f.machines {
+		if m.id == id {
+			return i
+		}
+	}
+	return -1
+}
+
+fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	if f.fail_list {
+		return nil, "fake: list failed"
+	}
+	out := make([]Machine, len(f.machines), context.temp_allocator)
+	for m, i in f.machines {
+		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(m.tags, context.temp_allocator), uptime = 1 if m.status == "running" else 0}
+	}
+	return out, ""
+}
+
+fake_new_id :: proc(p: ^Provider, pool: string) -> (string, string) {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	f.next += 1
+	return fmt.tprintf("m%d", f.next), ""
+}
+
+fake_create :: proc(p: ^Provider, req: Create_Request) -> string {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	f.creates += 1
+	append(&f.machines, Fake_Machine{id = strings.clone(req.id), template = strings.clone(req.template.id), tags = strings.clone(req.tags), status = strings.clone("stopped")})
+	return ""
+}
+
+fake_set_status :: proc(p: ^Provider, id, status: string) -> string {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	i := fake_find(f, id)
+	if i < 0 {
+		return "fake: no such machine"
+	}
+	f.machines[i].status = strings.clone(status)
+	return ""
+}
+
+fake_destroy :: proc(p: ^Provider, node, id: string) -> string {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	i := fake_find(f, id)
+	if i < 0 {
+		return "fake: no such machine"
+	}
+	ordered_remove(&f.machines, i)
+	return ""
+}
+
+fake_status :: proc(p: ^Provider, node, id: string) -> (Machine_Status, string) {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	i := fake_find(f, id)
+	if i < 0 {
+		return {}, "fake: no such machine"
+	}
+	return Machine_Status{status = strings.clone(f.machines[i].status, context.temp_allocator)}, ""
+}
+
+fake_set_tags :: proc(p: ^Provider, node, id, tags, description: string) -> string {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	i := fake_find(f, id)
+	if i < 0 {
+		return "fake: no such machine"
+	}
+	f.machines[i].tags = strings.clone(tags)
+	return ""
+}
+
+fake_write_file :: proc(p: ^Provider, node, id, path, content: string) -> string {
+	f := fake_of(p)
+	sync.guard(&f.mu)
+	i := fake_find(f, id)
+	if i < 0 || f.machines[i].status != "running" {
+		return "fake: not running"
+	}
+	if f.machines[i].files == nil {
+		f.machines[i].files = make(map[string]string)
+	}
+	f.machines[i].files[strings.clone(path)] = strings.clone(content)
+	return ""
+}
+
+// ---- fake Forgejo: waiting jobs and runners in the admin scope ----
+// One per test (tests run in parallel), found by the host name of the request URL.
+
+Fj_Fake :: struct {
+	mu:      sync.Mutex,
+	jobs:    [dynamic]Fj_Job,
+	runners: [dynamic]Fj_Runner,
+	next:    i64,
+	deleted: [dynamic]i64,
+}
+
+@(private = "file")
+fj_fakes_mu: sync.Mutex
+@(private = "file")
+fj_fakes: map[string]^Fj_Fake
+
+@(private = "file")
+fj_fake_reply :: proc(status: int, v: any) -> (Http_Response, string) {
+	data, _ := json.marshal(v, allocator = context.temp_allocator)
+	return Http_Response{status = status, body = data, sent = true}, ""
+}
+
+@(private = "file")
+fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
+	_, _, rest := strings.partition(req.url, "://")
+	host, _, _ := strings.partition(rest, "/")
+	sync.mutex_lock(&fj_fakes_mu)
+	fj_fake := fj_fakes[host]
+	sync.mutex_unlock(&fj_fakes_mu)
+	sync.guard(&fj_fake.mu)
+	_, _, path := strings.partition(req.url, "/api/v1/admin/actions/runners")
+	switch {
+	case strings.has_prefix(path, "/jobs"):
+		return fj_fake_reply(200, fj_fake.jobs[:])
+	case path == "" && req.method == "POST":
+		Req :: struct {
+			name, description: string,
+		}
+		r: Req
+		_ = json.unmarshal(req.body, &r, allocator = context.temp_allocator)
+		fj_fake.next += 1
+		append(&fj_fake.runners, Fj_Runner{id = fj_fake.next, name = strings.clone(r.name), description = strings.clone(r.description), status = "offline", ephemeral = true})
+		return fj_fake_reply(201, Fj_New_Runner{id = fj_fake.next, uuid = fmt.tprintf("uuid-%d", fj_fake.next), token = fmt.tprintf("token-%d", fj_fake.next)})
+	case strings.has_prefix(path, "?"):
+		return fj_fake_reply(200, fj_fake.runners[:])
+	case strings.has_prefix(path, "/"):
+		id, _ := strconv.parse_i64(path[1:])
+		for r, i in fj_fake.runners {
+			if r.id == id {
+				if req.method == "DELETE" {
+					ordered_remove(&fj_fake.runners, i)
+					append(&fj_fake.deleted, id)
+					return {status = 204, sent = true}, ""
+				}
+				return fj_fake_reply(200, r)
+			}
+		}
+		return {status = 404, sent = true}, ""
+	}
+	return {status = 404, sent = true}, ""
+}
+
+@(private = "file")
+fake_daemon :: proc(host: string, warm: int) -> (d: ^Daemon, f: ^Fake_Provider, fj: ^Fj_Fake) {
+	f = new(Fake_Provider)
+	providers := make([]Provider, 1)
+	providers[0] = Provider{name = "fk", type = &fake_provider_type, data = f}
+	pools := make([]Pool, 1)
+	labels := make([]string, 1)
+	labels[0] = "linux"
+	templates := make([]Template, 1)
+	templates[0] = Template{id = "tpl"}
+	pools[0] = Pool{name = "lin", provider = 0, labels = labels, os = .Linux, scope = "admin", templates = templates, max = 2, boot_timeout = 30, assign_timeout = 600, max_lifetime = 3600, warm = warm, warm_max_age = 3600}
+	d = daemon_make(Config{forgejo_url = fmt.aprintf("https://%s/", host), providers = providers, pools = pools, warm = true}, false)
+	d.fj.transport = fj_fake_transport
+	fj = new(Fj_Fake)
+	sync.mutex_lock(&fj_fakes_mu)
+	fj_fakes[strings.clone(host)] = fj
+	sync.mutex_unlock(&fj_fakes_mu)
+	return
+}
+
+@(private = "file")
+wait_for_refills :: proc(d: ^Daemon) {
+	for {
+		sync.mutex_lock(&d.mu)
+		n := 0
+		for _, v in d.filling {
+			n += v
+		}
+		sync.mutex_unlock(&d.mu)
+		if n == 0 {
+			return
+		}
+		time.sleep(10 * time.Millisecond)
+	}
+}
+
+@(private = "file")
+tick :: proc(d: ^Daemon) {
+	run_tick(d)
+	free_all(context.temp_allocator)
+	wait_for_launches(d)
+	wait_for_refills(d)
+}
+
+@(test)
+test_daemon_cold_launch_and_reap :: proc(t: ^testing.T) {
+	// Launch threads free what the main thread allocated: use the plain heap, not the tracker.
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("cold", 0)
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting", html_url = "https://git.example.com/r/actions/runs/1"})
+
+	tick(d)
+	testing.expect_value(t, len(f.machines), 1)
+	testing.expect_value(t, len(fj_fake.runners), 1)
+	m := f.machines[0]
+	testing.expect_value(t, m.status, "running")
+	testing.expect_value(t, m.template, "tpl")
+	o, ok := parse_owned(Machine{id = m.id, tags = m.tags})
+	testing.expect(t, ok && !o.warm && o.pool == "lin" && o.handle == "abc-1" && o.runner_id == 1 && o.job_id == 11 && o.repo_id == 5)
+	testing.expect_value(t, m.files["/run/orcjo/token"], "token-1")
+	testing.expect(t, strings.contains(m.files["/run/orcjo/job.json"], `"uuid":"uuid-1"`), m.files["/run/orcjo/job.json"])
+
+	// The job is taken (no longer waiting), the runner works on it: nothing to do.
+	clear(&fj_fake.jobs)
+	fj_fake.runners[0].status = "active"
+	tick(d)
+	testing.expect_value(t, len(f.machines), 1)
+	testing.expect_value(t, f.creates, 1)
+
+	// The guest powers off after its job: the VM is destroyed and the runner deleted.
+	f.machines[0].status = "stopped"
+	tick(d)
+	testing.expect_value(t, len(f.machines), 0)
+	testing.expect_value(t, len(fj_fake.deleted), 1)
+	testing.expect_value(t, len(d.launching), 0)
+}
+
+@(test)
+test_daemon_warm_handout :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("warm", 1)
+
+	tick(d) // no jobs: a warm VM is cloned and started
+	testing.expect_value(t, len(f.machines), 1)
+	o, ok := parse_owned(Machine{id = f.machines[0].id, tags = f.machines[0].tags})
+	testing.expect(t, ok && o.warm && o.template == "tpl")
+	testing.expect_value(t, f.machines[0].status, "running")
+	testing.expect_value(t, len(d.filling_vms), 0)
+
+	tick(d) // enough warm VMs: none added
+	testing.expect_value(t, f.creates, 1)
+
+	append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "w-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d) // the job takes the warm VM, and a new warm VM is cloned in the slot left free
+	testing.expect_value(t, f.creates, 2)
+	testing.expect_value(t, len(f.machines), 2)
+	m := f.machines[0]
+	o, ok = parse_owned(Machine{id = m.id, tags = m.tags})
+	testing.expect(t, ok && !o.warm && o.handle == "w-1" && o.assigned != 0, m.tags)
+	testing.expect_value(t, m.files["/run/orcjo/token"], "token-1")
+
+	testing.expect(t, f.machines[1].tags == warm_tags("lin", "tpl"), f.machines[1].tags)
+
+	clear(&fj_fake.jobs)
+	fj_fake.runners[0].status = "active"
+	tick(d) // pool full (max 2): a job VM and a warm VM
+	testing.expect_value(t, f.creates, 2)
+	testing.expect_value(t, len(f.machines), 2)
+}
+
+@(test)
+test_daemon_provider_down :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("down", 0)
+	append(&fj_fake.jobs, Fj_Job{id = 13, handle = "x-1", runs_on = {"linux"}, status = "waiting"})
+	f.fail_list = true
+	level := context.logger.lowest_level
+	context.logger.lowest_level = .Fatal // the listing error is expected
+	tick(d)
+	context.logger.lowest_level = level
+	testing.expect_value(t, f.creates, 0) // nothing is launched while machines can't be listed
+	f.fail_list = false
+	tick(d)
+	testing.expect_value(t, f.creates, 1)
+}

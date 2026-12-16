@@ -1,6 +1,6 @@
 package orcjo
 
-// Pure helpers: VM ownership tags, label matching, node choice, mailbox payloads.
+// Pure helpers: machine ownership tags, label matching, node choice, mailbox payloads.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -9,17 +9,19 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-// A job VM carries its whole state in its PVE tags, so OrcJo can restart at any time:
+// A job machine carries its whole state in its tag string (PVE tags on Proxmox; each provider
+// stores it its own way), so OrcJo can restart at any time:
 //   orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>[;a-<unix time>]
-// a- is set on a VM that was warm: when its job was assigned, since its uptime includes the wait.
-// A warm VM (cloned and booted, waiting at its mailbox for a job) has no job or runner yet:
-//   orcjo-warm;p-<pool>;t-<template vmid>
-// Assigning a job to a warm VM replaces its tags with job tags.
+// a- is set on a machine that was warm: when its job was assigned, since its uptime includes the
+// wait. A warm machine (cloned and booted, waiting at its mailbox for a job) has no job or runner:
+//   orcjo-warm;p-<pool>;t-<template id>
+// Assigning a job to a warm machine replaces its tags with job tags.
 TAG_JOB :: "orcjo-job"
 TAG_WARM :: "orcjo-warm"
 
 Owned_Vm :: struct {
-	vmid:      int,
+	provider:  int, // index in Config.providers
+	id:        string, // the machine's id in its provider
 	node:      string,
 	status:    string,
 	uptime:    i64,
@@ -30,11 +32,11 @@ Owned_Vm :: struct {
 	repo_id:   i64,
 	assigned:  i64, // unix time the job was assigned to a formerly warm VM; 0 if cloned for its job
 	warm:      bool, // a warm VM: no handle, runner, job or repository yet
-	template:  int, // warm VMs: the template it was cloned from
+	template:  string, // warm VMs: the id of the template it was cloned from
 }
 
-warm_tags :: proc(pool: string, template: int, allocator := context.temp_allocator) -> string {
-	return fmt.aprintf("%s;p-%s;t-%d", TAG_WARM, pool, template, allocator = allocator)
+warm_tags :: proc(pool: string, template: string, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("%s;p-%s;t-%s", TAG_WARM, pool, template, allocator = allocator)
 }
 
 vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, assigned: i64 = 0, allocator := context.temp_allocator) -> string {
@@ -61,14 +63,15 @@ job_age :: proc(o: Owned_Vm, now_unix: i64) -> i64 {
 	return o.uptime
 }
 
-// parse_owned returns ok=false for VMs that are not OrcJo job or warm VMs. A VM tagged both
-// ways (which OrcJo never does) counts as a job VM, the case that destroys nothing by mistake.
-parse_owned :: proc(vm: Pve_Vm) -> (o: Owned_Vm, ok: bool) {
-	if vm.type != "qemu" || vm.template != 0 {
+// parse_owned returns ok=false for machines that are not OrcJo job or warm machines. One tagged
+// both ways (which OrcJo never does) counts as a job machine, the case that destroys nothing by
+// mistake. provider is the index of the provider that listed m.
+parse_owned :: proc(m: Machine, provider: int = 0) -> (o: Owned_Vm, ok: bool) {
+	if m.template {
 		return {}, false
 	}
 	is_job, is_warm := false, false
-	for tag in strings.split(vm.tags, ";", context.temp_allocator) {
+	for tag in strings.split(m.tags, ";", context.temp_allocator) {
 		t := strings.trim_space(tag)
 		switch {
 		case t == TAG_JOB:
@@ -80,9 +83,7 @@ parse_owned :: proc(vm: Pve_Vm) -> (o: Owned_Vm, ok: bool) {
 				o.assigned = v
 			}
 		case strings.has_prefix(t, "t-"):
-			if id, iok := strconv.parse_int(t[2:]); iok {
-				o.template = id
-			}
+			o.template = t[2:]
 		case strings.has_prefix(t, "p-"):
 			o.pool = t[2:]
 		case strings.has_prefix(t, "h-"):
@@ -105,10 +106,11 @@ parse_owned :: proc(vm: Pve_Vm) -> (o: Owned_Vm, ok: bool) {
 		return {}, false
 	}
 	o.warm = !is_job
-	o.vmid = vm.vmid
-	o.node = vm.node
-	o.status = vm.status
-	o.uptime = vm.uptime
+	o.provider = provider
+	o.id = m.id
+	o.node = m.node
+	o.status = m.status
+	o.uptime = m.uptime
 	return o, true
 }
 
@@ -146,12 +148,13 @@ pool_by_name :: proc(pools: []Pool, name: string) -> (^Pool, bool) {
 	return nil, false
 }
 
-// pick_template chooses the online node (among the pool's templates) with the most free memory.
-pick_template :: proc(pool: Pool, nodes: []Pve_Node) -> (t: Template, ok: bool) {
+// pick_template chooses the online node (among the pool's templates) with the most free memory;
+// on a tie, the template listed first.
+pick_template :: proc(pool: Pool, nodes: []Node) -> (t: Template, ok: bool) {
 	best_free: i64 = -1
 	for tpl in pool.templates {
 		for n in nodes {
-			if n.node == tpl.node && n.status == "online" {
+			if n.name == tpl.node && n.online {
 				free := n.maxmem - n.mem
 				if free > best_free {
 					best_free = free
@@ -165,13 +168,14 @@ pick_template :: proc(pool: Pool, nodes: []Pve_Node) -> (t: Template, ok: bool) 
 }
 
 // reserve_template_mem counts a clone of tpl against its node's memory, so the next job picked
-// in the same poll sees that node as fuller (the new VM uses no memory until it boots).
-reserve_template_mem :: proc(nodes: []Pve_Node, tpl: Template, vms: []Pve_Vm) {
-	for vm in vms {
-		if vm.vmid == tpl.vmid && vm.node == tpl.node {
+// in the same poll sees that node as fuller (the new machine uses no memory until it boots).
+// machines is the provider's list, which includes its templates.
+reserve_template_mem :: proc(nodes: []Node, tpl: Template, machines: []Machine) {
+	for m in machines {
+		if m.id == tpl.id && m.node == tpl.node {
 			for &n in nodes {
-				if n.node == tpl.node {
-					n.mem += vm.maxmem
+				if n.name == tpl.node {
+					n.mem += m.mem
 				}
 			}
 			return
@@ -180,8 +184,8 @@ reserve_template_mem :: proc(nodes: []Pve_Node, tpl: Template, vms: []Pve_Vm) {
 }
 
 // vm_name: PVE uses it as the guest hostname, so only [a-z0-9-].
-vm_name :: proc(pool: string, vmid: int, allocator := context.temp_allocator) -> string {
-	return fmt.aprintf("orcjo-%s-%d", pool, vmid, allocator = allocator)
+vm_name :: proc(pool, id: string, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("orcjo-%s-%s", pool, id, allocator = allocator)
 }
 
 // The mailbox: OrcJo writes the token first, then job.json (the trigger), via the guest agent.
@@ -287,12 +291,12 @@ warm_stale_reason :: proc(p: Pool, o: Owned_Vm) -> string {
 	}
 	tpl_ok := false
 	for t in p.templates {
-		if t.vmid == o.template && t.node == o.node {
+		if t.id == o.template && t.node == o.node {
 			tpl_ok = true
 		}
 	}
 	if !tpl_ok {
-		return fmt.tprintf("template %d on %s is no longer one of the pool's templates", o.template, o.node)
+		return fmt.tprintf("template %s on %s is no longer one of the pool's templates", o.template, o.node)
 	}
 	if o.uptime > i64(p.warm_max_age) {
 		return fmt.tprintf("older than warm_max_age (%ds)", p.warm_max_age)
@@ -307,7 +311,10 @@ warm_order :: proc(vms: []Owned_Vm) {
 		if a.uptime != b.uptime {
 			return a.uptime > b.uptime
 		}
-		return a.vmid < b.vmid
+		if len(a.id) != len(b.id) {
+			return len(a.id) < len(b.id) // numeric ids (PVE VMIDs) in numeric order
+		}
+		return a.id < b.id
 	})
 }
 
