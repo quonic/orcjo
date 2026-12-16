@@ -745,3 +745,36 @@ Other sources: [Forgejo Actions security (ephemeral runners)](https://forgejo.or
 [Forgejo v15.0 release](https://forgejo.org/2026-04-release-v15-0/),
 [PVE qm docs](https://pve.proxmox.com/pve-docs/qm.1.html),
 [PVE 9.1 OCI in LXC](https://www.virtualizationhowto.com/2025/11/proxmox-ve-9-1-launches-with-oci-image-support-vtpm-snapshots-and-big-sdn-upgrades/).
+
+## 18. Ubuntu bootstrap survives needrestart; templates 9111–9113 (2026-12-16, #9) ✅
+
+**Cause.** PVE's `ciupgrade` is on unless set, so each clone's first boot runs `apt upgrade` in
+cloud-final, and needrestart then restarts services whose binaries changed, including
+`orcjo-bootstrap.service`. What happens depends on the moment:
+
+- The bootstrap holds a delivered job (it has moved the token and waits in `cloud-init status --wait`):
+  it is killed, `RuntimeDirectory=` wipes `/run/orcjo`, and the new instance waits forever for a
+  mailbox that already came. The job stays waiting until `assign_timeout` (#9).
+- The bootstrap is still waiting: the killed instance's `EXIT` trap runs `poweroff`, so the VM
+  stops before or just after delivery.
+
+**Fix.** The vendor data adds `/etc/needrestart/conf.d/orcjo.conf`:
+`$nrconf{override_rc}{qr(^orcjo-bootstrap\.service$)} = 0;`. `build.sh` checks that it exists.
+Tested in a clone of 9111 by reinstalling `bash` (so the bootstrap's bash is outdated) with
+`NEEDRESTART_MODE=a`. With the rule, needrestart lists the bootstrap under "Service restarts
+being deferred", and the bootstrap (same PID) and a marker file in `/run/orcjo` survive. With the
+rule removed, it restarts the bootstrap, which powers the VM off.
+
+**Templates.** Built from 999 alongside the old ones, which are kept for rollback:
+
+| node | new | old (rollback) | build |
+|------|-----|----------------|-------|
+| pve3 | 9111 | 9101 | 4 min |
+| pve1 | 9112 | 9102 | 2.5 min |
+| pve2 | 9113 | 9103 | 5.5 min (migrate first) |
+
+Production now lists 9111, 9112 and 9113. Three jobs dispatched together went to pve3 and pve2
+(runs 27–29), and one with the config narrowed to pve1 (run 30). All succeeded, delivered 17–22 s
+after pickup. Clones still run `apt upgrade` on first boot, and needrestart may still restart
+other services, for example `qemu-guest-agent` during a delivery. Setting `ciupgrade=0` on the
+templates would stop that and save boot time.
