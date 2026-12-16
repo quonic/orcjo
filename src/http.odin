@@ -13,6 +13,7 @@ import curl "vendor:curl"
 Http_Response :: struct {
 	status: int,
 	body:   []u8,
+	sent:   bool, // some of the request went out (on a transport error: the server may have acted on it)
 }
 
 Http_Request :: struct {
@@ -40,6 +41,7 @@ write_body :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outst
 }
 
 // http_do performs one request. err is empty on transport success, whatever the HTTP status.
+// On a transport error resp carries only sent.
 http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 	h := curl.easy_init()
 	if h == nil {
@@ -89,16 +91,19 @@ http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 		curl.easy_setopt(h, .RESOLVE, resolve)
 	}
 
-	if rc := curl.easy_perform(h); rc != .E_OK {
+	rc := curl.easy_perform(h)
+	request_size: c.long
+	curl.easy_getinfo(h, .REQUEST_SIZE, &request_size)
+	if rc != .E_OK {
 		msg := string(cstring(&errbuf[0]))
 		if msg == "" {
 			msg = string(curl.easy_strerror(rc))
 		}
-		return {}, fmt.tprintf("%s %s: %s", method, req.url, msg)
+		return {sent = request_size > 0}, fmt.tprintf("%s %s: %s", method, req.url, msg)
 	}
 	status: c.long
 	curl.easy_getinfo(h, .RESPONSE_CODE, &status)
-	return Http_Response{status = int(status), body = body[:]}, ""
+	return Http_Response{status = int(status), body = body[:], sent = true}, ""
 }
 
 // form_encode builds an application/x-www-form-urlencoded body from key/value pairs.

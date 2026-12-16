@@ -128,6 +128,21 @@ pick_template :: proc(pool: Pool, nodes: []Pve_Node) -> (t: Template, ok: bool) 
 	return
 }
 
+// reserve_template_mem counts a clone of tpl against its node's memory, so the next job picked
+// in the same poll sees that node as fuller (the new VM uses no memory until it boots).
+reserve_template_mem :: proc(nodes: []Pve_Node, tpl: Template, vms: []Pve_Vm) {
+	for vm in vms {
+		if vm.vmid == tpl.vmid && vm.node == tpl.node {
+			for &n in nodes {
+				if n.node == tpl.node {
+					n.mem += vm.maxmem
+				}
+			}
+			return
+		}
+	}
+}
+
 // vm_name: PVE uses it as the guest hostname, so only [a-z0-9-].
 vm_name :: proc(pool: string, vmid: int, allocator := context.temp_allocator) -> string {
 	return fmt.aprintf("orcjo-%s-%d", pool, vmid, allocator = allocator)

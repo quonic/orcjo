@@ -375,8 +375,9 @@ zone. Root tokens are fine for the manual spikes below.
 **Connectivity / TLS:** the nodes serve **Let's Encrypt** certificates for
 `pveN.spyingwind.com` (no IP SANs). OrcJo must connect by hostname with normal CA
 verification. With an IP URL, verification fails, so map name → IP (curl `--resolve` /
-`CURLOPT_RESOLVE`) when DNS isn't available. The dev workstation currently can't resolve
-the `pveN` names, although `git.spyingwind.com` resolves publicly.
+`CURLOPT_RESOLVE`) when DNS isn't available. The dev workstation couldn't resolve the `pveN`
+names at first, although `git.spyingwind.com` resolves publicly. Since 2026-12-16 the names
+resolve on the workstation and on the service VM (§16).
 
 ### 8.1 Observed state (read-only probe, 2026-12-15)
 
@@ -633,7 +634,8 @@ Known gaps:
   `onboot=1`). `deploy/install.sh` installs the binary, config, secrets (`/etc/orcjo/orcjo.env`,
   mode 0600) and `deploy/orcjo.service` (DynamicUser, sandboxed). The binary built on Fedora
   runs there: it needs glibc 2.34 at most, and Ubuntu 24.04 has 2.39. The VM cannot resolve the
-  `pveN.spyingwind.com` names either, so the config keeps the `resolve` pin.
+  `pveN.spyingwind.com` names either, so the config keeps the `resolve` pin (dropped on 2026-12-16,
+§16).
 - **Cutover.** The Windows pool also serves `windows-vm`. The persistent runner `win-runner`
   (Forgejo runner 5) was deleted, and its libvirt VM was shut down with autostart off (it was
   kept for rollback). The runner went first so that the two never competed for a job.
@@ -678,6 +680,55 @@ job's status (`GET /repos/{owner}/{repo}/actions/jobs/{id}`). If the job is over
 runner took it, and the 60 s idle rule still applies. The idle rule also covers VMs without the
 new tags and tokens without the scope. The same test then took 13 s from delivery to destroy, and
 a normal job (run 16) still succeeded.
+
+## 16. Every runs-on label on Windows; Proxmox endpoint fallback; templates on every node (2026-12-16) ✅
+
+**Windows labels (#2).** `bootstrap.ps1` wrote only `job.json`'s `label` (the first `runs-on`
+label) into the runner config, so a job with `runs-on: [windows-vm, gpu]` got a runner without
+`gpu`. It now writes one `'<label>:host'` entry per item of `labels` (falling back to `label`), as
+the Linux bootstrap does. Labels are single-quoted in the YAML and control characters are refused;
+the handle must match `[A-Za-z0-9-]+` before it reaches `cmd.exe`. Template **9201** on pve3 was
+built with it (`build.sh all pve3 9201`, 14 min) and production switched to it; 9200 is kept for
+rollback. `quonic/orcjo-test`'s `spike-windows.yml` now runs on `[orcjo-win2025, windows-vm]`:
+run 17 (job 4656) was delivered 20 s after it was queued and succeeded.
+
+**Proxmox endpoints (#4).** `[proxmox] url` takes a list. A request goes to the endpoint that
+last answered. On a 5xx, or a transport error that sent nothing (no connection, DNS, TLS), it
+moves on to the next, and the endpoint that answers is remembered for later requests. A GET also
+moves on after a timeout midway; a write does not, since the node may have acted on it. If all
+fail, the first error a node answered with is returned (a real `HTTP 500: ... does not exist`, not
+a later "can't connect"). Tested against the cluster with a dead address and an unresolvable name
+ahead of pve3: the first call took 1.1 s and the next went straight to pve3 (8 ms).
+
+**DNS.** The `pveN.spyingwind.com` names (and the short `pveN`) now resolve on the workstation and
+on the service VM, so production dropped its `resolve` pin and lists pve3, pve1 and pve2. URLs
+must use the full names: the certificates don't cover `pveN`, so `https://pve1:8006/` fails TLS.
+
+**Templates on every node.** Linked clones are node-local, so with templates only on pve3 jobs
+stopped while pve3 was down, even with the API answering elsewhere. Each node now has both:
+
+| node | Ubuntu | Windows |
+|------|--------|---------|
+| pve3 | 9101 | 9201 |
+| pve1 | 9102 | 9202 |
+| pve2 | 9103 | 9203 |
+
+9102 and 9103 were built from template 999 on pve1 (`ubuntu-template/build.sh pve1 999 9102 pve1`,
+then `… 9103 pve2`, which migrates the clone before first boot), about 2.5 min each. pve1's
+vendor snippet was the pre-mailbox one from 9100, and pve2 had none; both now have the repo's.
+The Windows ISOs were copied from pve3 (checksums match), and 9202/9203 were built one after the
+other (the build state in `~/.local/share/orcjo-win` is shared), 15 and 19 min. 9203's first
+provision stopped on a Git installer whose SHA-256 didn't match; the same URL hashed correctly
+here, so the download was damaged, and `build.sh provision pve2 9203` then `finalize` finished
+it. Template 9200 was deleted.
+
+Each template ran a job with the production config narrowed to it (runs 1846, 1847, 1849, 1850;
+the Windows runs on `[orcjo-win2025, windows-vm]`). Rebuilding a template now means rebuilding it
+on all three nodes.
+
+**Bursts.** `pick_template` takes the node with the most free memory, from a node list read once
+per poll. A new clone uses no memory until it boots, so every job launched in one poll went to the
+same node. Each pick now counts the template's `maxmem` against its node.
 
 [fj17]: https://alternativeto.net/news/2026/10/forgejo-17-0-adds-workflow-webhooks-and-job-summaries/
 [keda]: https://keda.sh/docs/2.20/scalers/forgejo/

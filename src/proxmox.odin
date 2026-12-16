@@ -2,17 +2,25 @@ package orcjo
 
 // Proxmox VE API client: the calls OrcJo needs to run job VMs as linked clones and to hand them
 // work through the QEMU guest agent. Everything is allocated with context.temp_allocator.
+//
+// Any cluster node's API serves the whole cluster, so the client takes several endpoints. A
+// request goes to the one that last answered; if that one is unreachable or answers 5xx, the
+// request moves on to the next, and the client remembers the one that answered.
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:log"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 Pve :: struct {
-	base:    string, // https://host:8006/api2/json
-	auth:    string, // "Authorization: PVEAPIToken=user@realm!id=secret"
-	resolve: []string,
+	bases:     []string, // https://host:8006/api2/json, one per endpoint, in config order
+	auth:      string, // "Authorization: PVEAPIToken=user@realm!id=secret"
+	resolve:   []string, // curl RESOLVE pins for any of the hosts
+	current:   ^int, // index in bases of the endpoint that last answered (shared by threads; atomic)
+	transport: proc(req: Http_Request) -> (Http_Response, string), // http_do; tests replace it
 }
 
 Pve_Envelope :: struct($T: typeid) {
@@ -51,13 +59,29 @@ Pve_Vm_Status :: struct {
 	uptime: i64,
 }
 
-pve_make :: proc(url, token_id, token_secret: string, resolve: []string, allocator := context.allocator) -> Pve {
-	u := strings.trim_right(url, "/")
+pve_make :: proc(urls: []string, token_id, token_secret: string, resolve: []string, allocator := context.allocator) -> Pve {
+	bases := make([]string, len(urls), allocator)
+	for u, i in urls {
+		bases[i] = strings.concatenate({strings.trim_right(u, "/"), "/api2/json"}, allocator)
+	}
 	return Pve {
-		base = strings.concatenate({u, "/api2/json"}, allocator),
+		bases = bases,
 		auth = fmt.aprintf("Authorization: PVEAPIToken=%s=%s", token_id, token_secret, allocator = allocator),
 		resolve = resolve,
+		current = new(int, allocator),
+		transport = http_do,
 	}
+}
+
+// pve_fail_over: whether a failed attempt may be repeated on the next endpoint. A 5xx is the
+// node's API failing, and a transport error that sent nothing (no connection, TLS failure) never
+// reached it. Only a GET is repeated after a transport error midway (a timeout, a dropped
+// connection), since the node may have acted on a write.
+pve_fail_over :: proc(method: string, resp: Http_Response, transport_err: string) -> bool {
+	if transport_err != "" {
+		return !resp.sent || method == "GET"
+	}
+	return resp.status >= 500
 }
 
 // pve_request sends one request and returns the raw response body (2xx only).
@@ -65,24 +89,55 @@ pve_request :: proc(p: Pve, method, path: string, form: ..Kv) -> (body: []u8, er
 	headers := make([dynamic]string, 0, 2, context.temp_allocator)
 	append(&headers, p.auth)
 	req_body: []u8
-	url := fmt.tprintf("%s/%s", p.base, path)
+	query := ""
 	if len(form) > 0 {
 		enc := form_encode(form)
 		if method == "GET" || method == "DELETE" {
-			url = fmt.tprintf("%s?%s", url, enc)
+			query = fmt.tprintf("?%s", enc)
 		} else {
 			append(&headers, "Content-Type: application/x-www-form-urlencoded")
 			req_body = transmute([]u8)enc
 		}
 	}
-	resp, herr := http_do({method = method, url = url, headers = headers[:], body = req_body, resolve = p.resolve})
-	if herr != "" {
-		return nil, herr
+	n := len(p.bases)
+	start := sync.atomic_load(p.current) % n
+	answer_err := "" // the first error a node answered with (more telling than a later "can't connect")
+	for k in 0 ..< n {
+		i := (start + k) % n
+		url := fmt.tprintf("%s/%s%s", p.bases[i], path, query)
+		resp, herr := p.transport({method = method, url = url, headers = headers[:], body = req_body, resolve = p.resolve})
+		if herr != "" {
+			err = herr
+		} else if resp.status < 200 || resp.status > 299 {
+			err = fmt.tprintf("PVE %s %s on %s: HTTP %d: %s", method, path, pve_host(p.bases[i]), resp.status, pve_message(resp.body))
+		} else {
+			err = ""
+		}
+		if err == "" || !pve_fail_over(method, resp, herr) || k == n - 1 {
+			if i != start && (herr == "" && resp.status < 500) {
+				// This endpoint answered after the remembered one failed: use it from now on.
+				if sync.atomic_compare_exchange_strong(p.current, start, i) == start {
+					log.warnf("proxmox: %s failed; using %s", pve_host(p.bases[start]), pve_host(p.bases[i]))
+				}
+			}
+			if err != "" {
+				return nil, answer_err if answer_err != "" && herr != "" else err
+			}
+			return resp.body, ""
+		}
+		if herr == "" && answer_err == "" {
+			answer_err = err
+		}
+		log.debugf("proxmox: %s; trying %s", err, pve_host(p.bases[(i + 1) % n]))
 	}
-	if resp.status < 200 || resp.status > 299 {
-		return nil, fmt.tprintf("PVE %s %s: HTTP %d: %s", method, path, resp.status, pve_message(resp.body))
-	}
-	return resp.body, ""
+	unreachable()
+}
+
+// pve_host: the host:port of an endpoint base URL, for log messages.
+pve_host :: proc(base: string) -> string {
+	_, _, rest := strings.partition(base, "://")
+	host, _, _ := strings.partition(rest, "/")
+	return host
 }
 
 // pve_call sends one request and unmarshals the "data" member into out (if out is not nil).

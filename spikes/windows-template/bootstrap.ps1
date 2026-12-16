@@ -3,7 +3,7 @@
 #
 # It waits for OrcJo to deliver, through the QEMU guest agent (agent/file-write):
 #   C:\orcjo\token      the ephemeral runner's token (written first)
-#   C:\orcjo\job.json   {"url": ..., "uuid": ..., "label": ..., "handle": ...} (written last: the trigger)
+#   C:\orcjo\job.json   {"url", "uuid", "label", "labels": [...], "handle"} (written last: the trigger)
 # then runs `forgejo-runner one-job` for exactly that job attempt and powers the VM off. OrcJo
 # sees the VM stop and destroys it. The template itself idles here forever, which is harmless.
 $ErrorActionPreference = 'Stop'
@@ -20,10 +20,21 @@ while (-not $job) {
 		Start-Sleep -Milliseconds 500
 	}
 }
-foreach ($k in 'url', 'uuid', 'label', 'handle') {
-	if (-not $job.$k) { Say "job.json lacks $k"; shutdown.exe /s /t 0 /f; exit 1 }
+function Fail($m) { Say $m; shutdown.exe /s /t 0 /f; exit 1 }
+foreach ($k in 'url', 'uuid', 'handle') {
+	if (-not $job.$k) { Fail "job.json lacks $k" }
 }
-Say "job handle $($job.handle) label $($job.label)"
+if ($job.handle -notmatch '^[A-Za-z0-9-]+$') { Fail "job.json has a bad handle" }
+# Every runs-on label (labels), or the first one (label) from an OrcJo that predates labels.
+$labels = @($job.labels | Where-Object { $_ -is [string] -and $_ -ne '' })
+if ($labels.Count -eq 0 -and $job.label) { $labels = @($job.label) }
+if ($labels.Count -eq 0) { Fail "job.json has no labels" }
+foreach ($l in $labels) {
+	if ($l -match '[\x00-\x1f]') { Fail "job.json has a label with a control character" }
+}
+Say "job handle $($job.handle) labels $($labels -join ', ')"
+# One YAML entry per label, single-quoted (a quote inside is doubled).
+$labelYaml = ($labels | ForEach-Object { "    - '" + ($_ -replace "'", "''") + ":host'" }) -join "`n"
 
 # The runner config: host mode in this session, work under C:\runner (excluded from Defender by
 # runepad's provision.ps1). --handle and --wait can only be given on the command line.
@@ -38,7 +49,7 @@ runner:
   fetch_timeout: 30s
   fetch_interval: 2s
   labels:
-    - "$($job.label):host"
+$labelYaml
 cache:
   enabled: false
 host:

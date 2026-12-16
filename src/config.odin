@@ -37,7 +37,7 @@ Config :: struct {
 	log_level:      string,
 	forgejo_url:    string,
 	forgejo_token:  string,
-	pve_url:        string,
+	pve_urls:       []string, // API endpoints, tried in order when one is down
 	pve_token_id:   string,
 	pve_secret:     string,
 	pve_resolve:    []string,
@@ -99,8 +99,13 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 	if cfg.forgejo_url == "" {return {}, "config: [forgejo] url is required"}
 	if cfg.forgejo_token, e = secret(m, "forgejo", "token", getenv); e != "" {return {}, e}
 
-	cfg.pve_url = strings.clone(get(m, "proxmox", "url"))
-	if cfg.pve_url == "" {return {}, "config: [proxmox] url is required"}
+	cfg.pve_urls = split_list(get(m, "proxmox", "url"))
+	if len(cfg.pve_urls) == 0 {return {}, "config: [proxmox] url is required"}
+	for u in cfg.pve_urls {
+		if !strings.has_prefix(u, "https://") && !strings.has_prefix(u, "http://") {
+			return {}, fmt.tprintf("config: [proxmox] url: not an http(s) URL: %q", u)
+		}
+	}
 	if cfg.pve_token_id, e = secret(m, "proxmox", "token_id", getenv); e != "" {return {}, e}
 	if cfg.pve_secret, e = secret(m, "proxmox", "token_secret", getenv); e != "" {return {}, e}
 	cfg.pve_resolve = split_list(get(m, "proxmox", "resolve"))
