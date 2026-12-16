@@ -226,7 +226,7 @@ run_tick :: proc(d: ^Daemon) {
 		delete_key(&d.idle_since, vmid)
 	}
 
-	schedule(d, all_jobs, inflight, handles, backoff, in_use)
+	schedule(d, all_jobs, inflight, handles, backoff, in_use, vms)
 
 	if d.tick % SWEEP_EVERY == 1 {
 		sweep_runners(d)
@@ -345,7 +345,7 @@ destroy_vm :: proc(d: ^Daemon, node: string, vmid: int, running: bool) {
 	}
 }
 
-schedule :: proc(d: ^Daemon, all_jobs: []Scope_Jobs, inflight: map[string]Launch, handles, backoff: map[string]bool, in_use: map[string]int) {
+schedule :: proc(d: ^Daemon, all_jobs: []Scope_Jobs, inflight: map[string]Launch, handles, backoff: map[string]bool, in_use: map[string]int, vms: []Pve_Vm) {
 	in_use := in_use
 	nodes: []Pve_Node
 	nodes_loaded := false
@@ -382,6 +382,7 @@ schedule :: proc(d: ^Daemon, all_jobs: []Scope_Jobs, inflight: map[string]Launch
 				log.warnf("job %d: pool %s has no online node with a template", job.id, pool.name)
 				continue
 			}
+			reserve_template_mem(nodes, tpl, vms)
 			in_use[pool.name] += 1
 			start_launch(d, job, pi, tpl)
 		}

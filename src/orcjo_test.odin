@@ -69,6 +69,15 @@ test_pick_template :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect_value(t, tpl.node, "pve3")
 	testing.expect_value(t, tpl.vmid, 9002)
+
+	// A burst in one poll: each pick counts the template's memory against its node.
+	vms := []Pve_Vm{{vmid = 9002, node = "pve3", maxmem = 24}, {vmid = 9000, node = "pve1", maxmem = 24}}
+	reserve_template_mem(nodes, tpl, vms)
+	testing.expect_value(t, nodes[2].mem, 34) // pve3: 64-34=30 free, pve1: 34 free
+	tpl, ok = pick_template(pool, nodes)
+	testing.expect(t, ok && tpl.node == "pve1")
+
+	nodes[0].mem = 30
 	nodes[2].status = "offline"
 	tpl, ok = pick_template(pool, nodes)
 	testing.expect(t, ok && tpl.node == "pve1")
