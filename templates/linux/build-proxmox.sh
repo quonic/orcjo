@@ -6,18 +6,20 @@
 #   NET=bridge=vmbr0      the VMs' network, for example bridge=vmbr0,tag=2 for VLAN 2
 #   STORAGE=local-zfs     where the template's disk goes (linked clones need ZFS, LVM-thin, ...)
 #   POOL=orcjo            the PVE resource pool named in OrcJo's [provider.NAME]
+#   VGA=serial0           virtio-gl gives the VMs a GPU, the node's own through virgl
+#   SUFFIX=               goes after the template's name, for example -gpu
 # The node's storage "local" must allow snippets.
 # Build one template per node and distro, next to the old ones, then change the pool's `templates`.
 # PVE will not delete an old template while it has linked clones, such as OrcJo's warm VMs. OrcJo
 # replaces those itself once the template is no longer in the pool's `templates`.
 set -euo pipefail
 HOST=${1:?root@node} ID=${2:?vmid} DISTRO=${3:?distro}
-NET=${NET:-bridge=vmbr0} STORAGE=${STORAGE:-local-zfs} POOL=${POOL:-orcjo}
+NET=${NET:-bridge=vmbr0} STORAGE=${STORAGE:-local-zfs} POOL=${POOL:-orcjo} VGA=${VGA:-serial0} SUFFIX=${SUFFIX:-}
 [[ $ID =~ ^[0-9]+$ ]] || { echo "bad vmid: $ID" >&2; exit 1; }
-for v in "$DISTRO" "$NET" "$STORAGE" "$POOL"; do
+for v in "$DISTRO" "$NET" "$STORAGE" "$POOL" "$VGA" "x$SUFFIX"; do
 	[[ $v =~ ^[A-Za-z0-9_.,=:-]+$ ]] || { echo "bad value: $v" >&2; exit 1; }
 done
 cd "$(dirname "$0")"
 tar -c distro.sh remote-proxmox.sh cloud-config.yml |
 	ssh "$HOST" "set -e; d=\$(mktemp -d /var/tmp/orcjo-build-XXXXXX); trap 'rm -rf \$d' EXIT; tar -x --no-same-owner -C \$d
-		bash \$d/remote-proxmox.sh $ID $DISTRO $NET $STORAGE $POOL"
+		bash \$d/remote-proxmox.sh $ID $DISTRO $NET $STORAGE $POOL $VGA $SUFFIX"

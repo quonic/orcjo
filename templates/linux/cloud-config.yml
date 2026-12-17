@@ -53,10 +53,20 @@ write_files:
       install -d -o runner -g runner -m 0700 /home/runner/.orcjo /home/runner/work
       install -o runner -g runner -m 0600 "$MB/token" /home/runner/.orcjo/token
       rm -f "$MB/token"
+      # `container:` and `services:` run in the runner user's rootless podman, through its
+      # Docker-compatible socket, which user@.service brings up (runcmd enables both).
+      rundir=/run/user/$(id -u runner)
+      systemctl start "user@${rundir##*/}.service"
+      # A VM with a GPU shares it with them. Workflows can't: the runner ignores their --device.
+      options=
+      [[ -e /dev/dri/renderD128 ]] && options='--device /dev/dri'
+      printf 'container:\n  options: "%s"\n' "$options" >/home/runner/.orcjo/config.yml
       cloud-init status --wait >/dev/null 2>&1 || true
       echo "job $handle labels ${labels[*]}: starting forgejo-runner one-job"
       cd /home/runner/work || exit 1
-      runuser -u runner -- /usr/local/bin/forgejo-runner one-job --url "$url" --uuid "$uuid" \
+      export DOCKER_HOST=unix://$rundir/podman/podman.sock
+      runuser -u runner -- /usr/local/bin/forgejo-runner --config /home/runner/.orcjo/config.yml \
+      	one-job --url "$url" --uuid "$uuid" \
       	--token-url file:/home/runner/.orcjo/token "${args[@]}" --handle "$handle" --wait
       echo "forgejo-runner exited with $?"
       rm -f /home/runner/.orcjo/token
@@ -128,6 +138,7 @@ runcmd:
   # A job has no login session. Without a user manager, rootless podman can't limit a container's
   # memory or processes, and warns at every call.
   - [loginctl, enable-linger, runner]
+  - [systemctl, --global, enable, podman.socket]
   # Enabled, not started: it runs on the clones' boots, never in the template.
   - [systemctl, enable, orcjo-bootstrap.service]
   - [touch, /etc/orcjo/template-ready]

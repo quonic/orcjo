@@ -37,8 +37,9 @@ templates = pve1:9121
 The same scripts build the templates for every distro, from the distro's own cloud or container
 image. Each template has forgejo-runner, the mailbox bootstrap, git, curl, jq and Node.js, which
 JavaScript actions such as `actions/checkout` need. Jobs run as the user `runner`, who has no root
-rights. VM templates also have rootless Podman, so a job can run its steps in an image that has the
-packages it needs. The job containers of a Podman provider don't have it.
+rights. VM templates also have rootless Podman, so a job can bring the packages it needs in an
+image: with `container:` and `services:`, or with `podman` in its steps. The job containers of a
+Podman provider don't have it.
 
 | Distro | Argument | Notes |
 |---|---|---|
@@ -52,6 +53,16 @@ packages it needs. The job containers of a Podman provider don't have it.
 NET=bridge=vmbr0,tag=2 templates/linux/build-proxmox.sh root@pve1 9132 fedora-45   # per node
 templates/linux/build-libvirt.sh root@box fedora-45     # the domain orcjo-fedora-45
 images/build.sh root@box fedora-45                      # localhost/orcjo-runner:fedora-45
+```
+
+**GPU.** On a Proxmox node with a GPU, `VGA=virtio-gl` makes a template whose VMs share it through
+virgl (OpenGL 4.3 with Mesa). The node must have `libgl1`, `libegl1` and `/dev/dri/renderD128`;
+without them the VMs don't start. Give these templates a pool and a label of their own. Jobs that
+use `container:` get `/dev/dri` too. Workflows can't ask for it themselves, since the runner
+ignores `--device` in `options`.
+
+```sh
+VGA=virtio-gl SUFFIX=-gpu templates/linux/build-proxmox.sh root@pve1 9161 fedora-45
 ```
 
 A build takes a few minutes and upgrades every package. Clones don't upgrade anything, so
@@ -99,7 +110,8 @@ from forks once they are approved to run. Job containers can reach the host's ne
 and services on the host that listen on all addresses (but not those on its loopback).
 
 **Limits.** There are no warm containers, because a container's labels can't change after it is
-made. Jobs run straight in the container, so workflows can't use `container:` or `services:`.
+made. Jobs run straight in the container, so workflows can't use `container:` or `services:`;
+those need a pool of VMs.
 
 ## Setting up a libvirt or Podman host
 

@@ -2,8 +2,8 @@
 # The part of build-proxmox.sh that runs on the node, as root.
 set -euo pipefail
 export LC_ALL=C
-ID=$1 DISTRO=$2 NET=$3 STORAGE=$4 POOL=$5 HERE=$(cd "$(dirname "$0")" && pwd)
-NAME=orcjo-${DISTRO//./} SNIPPET=orcjo-build-$1.yml
+ID=$1 DISTRO=$2 NET=$3 STORAGE=$4 POOL=$5 VGA=$6 SUFFIX=${7:-} HERE=$(cd "$(dirname "$0")" && pwd)
+NAME=orcjo-${DISTRO//./}$SUFFIX SNIPPET=orcjo-build-$1.yml
 . "$HERE/distro.sh"
 t0=$SECONDS; el() { printf '[%4ds] %s\n' $((SECONDS - t0)) "$*"; }
 CREATED='' DONE=''
@@ -24,7 +24,7 @@ fetch_image "$DISTRO" "$HERE/image.qcow2"; el "cloud image downloaded"
 install -D -m 0644 "$HERE/cloud-config.yml" "/var/lib/vz/snippets/$SNIPPET"
 qm create "$ID" --name "$NAME" --pool "$POOL" --tags "orcjo;template" --ostype l26 \
 	--description "OrcJo $DISTRO template (templates/linux/build-proxmox.sh, $(date +%F))" \
-	--memory 4096 --cores 2 --cpu host --agent enabled=1 --serial0 socket --vga serial0 \
+	--memory 4096 --cores 2 --cpu host --agent enabled=1 --serial0 socket --vga "$VGA" \
 	--net0 "virtio,$NET" --ipconfig0 ip=dhcp --cicustom "vendor=local:snippets/$SNIPPET"
 CREATED=1
 qm set "$ID" --scsihw virtio-scsi-pci --scsi0 "$STORAGE:0,import-from=$HERE/image.qcow2,discard=on" \
