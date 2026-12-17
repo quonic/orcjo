@@ -151,11 +151,12 @@ cmd_provision() {
 settle() {
 	log "waiting for Windows to settle (15 min or more)"
 	local deadline=$((SECONDS + 3600))
-	until vm_ssh '
+	# In a subshell: vm_ssh ends the script if the VM's address can't be read, and once is no reason.
+	until (vm_ssh '
 		function Busy { (Get-Process TiWorker, MsMpEng, mscorsvw -ErrorAction SilentlyContinue | Measure-Object CPU -Sum).Sum }
 		$up = (Get-Counter "\System\System Up Time").CounterSamples[0].CookedValue
 		$a = Busy; Start-Sleep 60; $used = (Busy) - $a
-		if ($up -ge 900 -and $used -ge 0 -and $used -lt 5) { exit 0 } else { exit 1 }' 2>/dev/null; do
+		if ($up -ge 900 -and $used -ge 0 -and $used -lt 5) { exit 0 } else { exit 1 }') 2>/dev/null; do
 		((SECONDS < deadline)) || die "Windows didn't settle"
 		sleep 15
 	done
