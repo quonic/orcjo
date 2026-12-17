@@ -10,7 +10,7 @@ package orcjo
 // mode = session                                        session (a user's libvirt) or system
 // storage_pool = orcjo                                  where the job VMs' disks go
 //
-// Templates are names of shut-off domains (VMs) with one disk (spikes/libvirt-template). A job
+// Templates are names of shut-off domains (VMs) with one disk (templates/linux). A job
 // VM is a copy of the template's definition whose disk is a qcow2 overlay on the template's, so it
 // is made in well under a second. ORCJO_ID anywhere in the definition becomes the VM's name.
 // OrcJo's tag string and the VM's start time are elements of the domain's metadata.

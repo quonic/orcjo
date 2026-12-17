@@ -28,9 +28,38 @@ token_secret_env = PROXMOX_TOKEN_SECRET
 
 [pool.ubuntu]
 provider = pve
-labels = orcjo-ubuntu-24.04
-templates = pve1:9111
+labels = orcjo-ubuntu-26.04
+templates = pve1:9121
 ```
+
+## Linux templates
+
+The same scripts build the templates for every distro, from the distro's own cloud or container
+image. Each template has forgejo-runner, the mailbox bootstrap, git, curl and jq. Jobs run as the
+user `runner`, who has no root rights.
+
+| Distro | Argument | Notes |
+|---|---|---|
+| Ubuntu 26.04 LTS | `ubuntu-26.04` | |
+| Ubuntu 26.10 | `ubuntu-26.10` | Interim release, supported for nine months |
+| Ubuntu 24.04 LTS | `ubuntu-24.04` | |
+| Fedora 45 | `fedora-45` | SELinux enforcing, except for the guest agent |
+| Arch | `arch` | Rolling; rebuild it often (see below) |
+
+```sh
+NET=bridge=vmbr0,tag=2 templates/linux/build-proxmox.sh root@pve1 9132 fedora-45   # per node
+templates/linux/build-libvirt.sh root@box fedora-45     # the domain orcjo-fedora-45
+images/build.sh root@box fedora-45                      # localhost/orcjo-runner:fedora-45
+```
+
+A build takes a few minutes and upgrades every package. Clones don't upgrade anything, so
+rebuild the templates now and then for security updates. Arch's mirrors only keep the newest
+packages, and installing one on an old system without upgrading the rest can break it, so
+an Arch template is best rebuilt every week or two.
+
+To add a release, add its cloud image to `templates/linux/distro.sh` and, if the pattern in
+`images/build.sh` does not cover it, its container image there. What one distro needs and the
+others don't is in `templates/linux/cloud-config.yml`, with the reasons.
 
 ## libvirt
 
@@ -39,7 +68,7 @@ where OrcJo runs (`libvirt-clients` on Debian and Ubuntu). A template is a shut-
 disk. A job VM is a copy of the template's definition, and its disk is a qcow2 overlay on the
 template's, so cloning takes well under a second and the template is never written to. Memory and
 CPUs are the template's. `ORCJO_ID` anywhere in the template's definition becomes the VM's name; the
-Ubuntu template passes it to cloud-init as the host name and instance ID.
+Linux templates pass it to cloud-init as the host name and instance ID.
 
 **Network.** VMs of an unprivileged user go through passt. They can reach your LAN and the
 Internet, like the host itself, and nothing can connect to them. passt normally also lets a VM
@@ -78,8 +107,8 @@ The host needs systemd, sshd, and Podman 4 or later, or libvirt with QEMU/KVM an
 ```sh
 ssh-keygen -t ed25519 -N '' -f orcjo_ssh_key                        # OrcJo's key for this host
 deploy/provider-host.sh root@box orcjo_ssh_key.pub podman libvirt   # or only one of them
-images/build.sh root@box                        # podman: localhost/orcjo-runner:ubuntu-24.04
-spikes/libvirt-template/build.sh root@box       # libvirt: the domain orcjo-ubuntu-2404
+images/build.sh root@box ubuntu-26.04           # podman: localhost/orcjo-runner:ubuntu-26.04
+templates/linux/build-libvirt.sh root@box ubuntu-26.04   # libvirt: the domain orcjo-ubuntu-2604
 ```
 
 `provider-host.sh` makes an unprivileged user `orcjo`, which owns the containers and VMs, and
@@ -161,7 +190,7 @@ pools that don't name the repositories they trust.
 The guest image waits for two files: the runner token (`/run/orcjo/token`, or
 `C:\orcjo\token` on Windows) and then `job.json` (`/run/orcjo/job.json`). OrcJo writes them
 with `write_file` once `agent_ping` answers. The guest then runs `forgejo-runner one-job` and
-powers off. Every provider uses the same bootstrap. See `spikes/ubuntu-template/` and
+powers off. Every provider uses the same bootstrap. See `templates/linux/` and
 `spikes/windows-template/`.
 
 ## Adding a provider

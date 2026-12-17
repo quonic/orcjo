@@ -1,0 +1,42 @@
+# OrcJo job container: a distro's base image with forgejo-runner and the mailbox bootstrap.
+# Meant to behave like the distro's VM template (templates/linux), so one label can be served by
+# both. Build it on the Podman host with images/build.sh. It holds no credentials.
+ARG BASE
+FROM ${BASE}
+
+ARG RUNNER_VERSION=13.3.0
+ARG RUNNER_SHA256=29c95bf65db9444abdd08851c46c26fd81fc6849033d2b055cadcedb1014c5de
+
+# The VM templates' packages, and what the cloud images have but the container images don't.
+RUN set -e; . /etc/os-release; \
+    common="git curl ca-certificates jq bzip2 file less rsync unzip wget zstd"; \
+    case "$ID" in \
+    ubuntu) \
+      apt-get update; \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $common \
+        gnupg iproute2 iputils-ping openssh-client procps python3 xz-utils; \
+      rm -rf /var/lib/apt/lists/* ;; \
+    fedora) \
+      dnf -y upgrade; \
+      dnf -y install --setopt=install_weak_deps=False $common \
+        diffutils findutils gnupg2 hostname iproute iputils openssh-clients procps-ng python3 tar util-linux which xz; \
+      dnf clean all ;; \
+    arch) \
+      pacman -Syu --noconfirm --needed $common \
+        gnupg inetutils iproute2 iputils openssh procps-ng python which xz; \
+      rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/* ;; \
+    *) echo "unknown distro: $ID" >&2; exit 1 ;; \
+    esac
+
+RUN curl -fsSL --retry 3 -o /usr/local/bin/forgejo-runner \
+      "https://code.forgejo.org/forgejo/runner/releases/download/v${RUNNER_VERSION}/forgejo-runner-${RUNNER_VERSION}-linux-amd64" \
+ && echo "${RUNNER_SHA256}  /usr/local/bin/forgejo-runner" | sha256sum -c - \
+ && chmod 0755 /usr/local/bin/forgejo-runner
+
+# Ubuntu's image has a user "ubuntu" with UID 1000; jobs run as "runner", as on the VMs.
+RUN userdel --remove ubuntu 2>/dev/null; useradd --create-home --shell /bin/bash runner \
+ && install -d -o runner -g runner -m 0700 /home/runner/work \
+ && install -d -m 0700 /run/orcjo
+
+COPY --chmod=0755 orcjo-bootstrap /usr/local/sbin/orcjo-bootstrap
+ENTRYPOINT ["/usr/local/sbin/orcjo-bootstrap"]
