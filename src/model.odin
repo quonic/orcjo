@@ -310,31 +310,58 @@ job_over :: proc(status: string) -> bool {
 	return false
 }
 
-// stuck_reason says why a running job VM should be destroyed, or "" to keep it.
-stuck_reason :: proc(p: Pool, f: Vm_Facts) -> string {
+// End_Kind: why a job machine was removed. The values are names in the history database and in
+// /metrics (end_kind_names), so keep those.
+End_Kind :: enum {
+	None, // keep it
+	Finished,
+	Cancelled, // its job was over before a runner took it
+	Idle, // its runner had no job
+	Not_Taken,
+	Runner_Gone,
+	Offline,
+	Max_Lifetime,
+	Pool_Gone,
+}
+
+@(rodata)
+end_kind_names := [End_Kind]string {
+	.None         = "",
+	.Finished     = "finished",
+	.Cancelled    = "cancelled",
+	.Idle         = "idle",
+	.Not_Taken    = "not_taken",
+	.Runner_Gone  = "runner_gone",
+	.Offline      = "offline",
+	.Max_Lifetime = "max_lifetime",
+	.Pool_Gone    = "pool_gone",
+}
+
+// stuck_reason says why a running job VM should be destroyed, or .None to keep it.
+stuck_reason :: proc(p: Pool, f: Vm_Facts) -> (kind: End_Kind, reason: string) {
 	past_assign := f.uptime > i64(p.assign_timeout)
 	switch {
 	case f.uptime > i64(p.max_lifetime):
-		return fmt.tprintf("exceeded max_lifetime (%ds)", p.max_lifetime)
+		return .Max_Lifetime, fmt.tprintf("exceeded max_lifetime (%ds)", p.max_lifetime)
 	case f.jobs_known && f.job_waiting:
 		if past_assign {
-			return fmt.tprintf("job not taken within assign_timeout (%ds)", p.assign_timeout)
+			return .Not_Taken, fmt.tprintf("job not taken within assign_timeout (%ds)", p.assign_timeout)
 		}
 	case !f.runner_checked:
 	case !f.runner_found:
 		if past_assign {
-			return "runner gone but VM still running"
+			return .Runner_Gone, "runner gone but VM still running"
 		}
 	case f.runner_status == "offline":
 		if past_assign {
-			return "runner offline"
+			return .Offline, "runner offline"
 		}
 	case f.runner_status == "idle" && f.jobs_known && !f.job_waiting && job_over(f.job_status):
-		return fmt.tprintf("job %s before its runner took it", f.job_status)
+		return .Cancelled, fmt.tprintf("job %s before its runner took it", f.job_status)
 	case f.runner_status == "idle" && f.jobs_known && !f.job_waiting && f.idle_for >= IDLE_GRACE:
-		return fmt.tprintf("job no longer waiting and runner idle for %.0fs (cancelled, or taken by another runner)", time.duration_seconds(f.idle_for))
+		return .Idle, fmt.tprintf("job no longer waiting and runner idle for %.0fs (cancelled, or taken by another runner)", time.duration_seconds(f.idle_for))
 	}
-	return ""
+	return .None, ""
 }
 
 // warm_stale_reason says why a warm VM should be destroyed without looking inside it, or "".

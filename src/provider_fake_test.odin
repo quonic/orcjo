@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
+import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -153,6 +154,7 @@ Fj_Fake :: struct {
 	runners: [dynamic]Fj_Runner,
 	next:    i64,
 	deleted: [dynamic]i64,
+	done:    map[i64]Fj_Job, // jobs by ID, as repos/quonic/trusted/actions/jobs/ID has them
 }
 
 @(private = "file")
@@ -180,6 +182,13 @@ fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 	}
 	if strings.has_suffix(req.url, "/repositories/6") {
 		return {status = 200, sent = true, body = transmute([]u8)string(`{"full_name":"mallory/evil"}`)}, ""
+	}
+	if _, sep, id := strings.partition(req.url, "/repos/quonic/trusted/actions/jobs/"); sep != "" {
+		n, _ := strconv.parse_i64(id)
+		if job, found := fj_fake.done[n]; found {
+			return fj_fake_reply(200, job)
+		}
+		return {status = 404, sent = true}, ""
 	}
 	_, _, path := strings.partition(req.url, "/api/v1/admin/actions/runners")
 	switch {
@@ -491,4 +500,115 @@ test_daemon_snapshot_of_warm_machines :: proc(t: ^testing.T) {
 	tick(d)
 	s = d.shared.cur
 	testing.expect_value(t, s.pools[0].jobs, 1)
+}
+
+// The history and the counters, tick by tick.
+@(test)
+test_daemon_writes_history :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	dir, derr := os.make_directory_temp("", "orcjo-test-*", context.allocator)
+	testing.expect(t, derr == nil)
+	defer os.remove_all(dir)
+	d, f, fj_fake := fake_daemon("history", 0)
+	d.cfg.web.data_dir = dir
+	d.cfg.web.history_days = 90
+	err: string
+	d.history, err = history_open(d.cfg)
+	testing.expect_value(t, err, "")
+	defer history_close(d.history)
+	db := d.history.db
+	row :: proc(t: ^testing.T, db: Db, handle: string, loc := #caller_location) -> (launches, delivered, ended, started: i64, reason, result, name: string) {
+		rows, err := db_query(db, "SELECT launches, delivered, ended, started, end_reason, result, name FROM jobs WHERE handle = ?", handle)
+		testing.expect_value(t, err, "", loc = loc)
+		defer db_done(&rows)
+		found, _ := db_next(&rows)
+		testing.expectf(t, found, "no row for %s", handle, loc = loc)
+		return db_col_int(rows, 0), db_col_int(rows, 1), db_col_int(rows, 2), db_col_int(rows, 3), db_col_text(rows, 4), db_col_text(rows, 5), db_col_text(rows, 6)
+	}
+
+	// The first launch fails. The job is not called over while it waits for the next one.
+	job := Fj_Job{id = 11, repo_id = 5, name = "build <x>", handle = "ABC-1", runs_on = {"linux"}, status = "waiting", html_url = "https://git.example.com/r/1"}
+	append(&fj_fake.jobs, job)
+	f.fail_create = true
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	f.fail_create = false
+	tick(d)
+	launches, delivered, ended, started, reason, result, name := row(t, db, "abc-1")
+	testing.expect(t, launches == 1 && delivered == 0 && ended == 0 && result == "" && name == "build <x>")
+	n: i64
+	n, err = db_int(db, "SELECT count(*) FROM failures WHERE handle = 'abc-1' AND stage = 'clone' AND error LIKE '%create failed%'")
+	testing.expect_value(t, n, 1)
+
+	// The second one delivers the job.
+	key_drop(&d.backoff, "abc-1")
+	tick(d)
+	tick(d)
+	launches, delivered, ended, started, reason, result, name = row(t, db, "abc-1")
+	testing.expect(t, launches == 2 && delivered != 0 && ended == 0)
+
+	// The machine is done, but Forgejo does not call the job over yet: ask again later.
+	clear(&fj_fake.jobs)
+	f.machines[0].status = "stopped"
+	job.status = "running"
+	fj_fake.done[11] = job
+	tick(d)
+	launches, delivered, ended, started, reason, result, name = row(t, db, "abc-1")
+	testing.expect(t, ended != 0 && result == "" && reason == "finished (powered off)", reason)
+	job.status = "success"
+	job.steps = {{"2026-12-16T20:37:57-06:00", "2026-12-16T20:37:56-06:00"}, {"2026-12-16T20:37:56-06:00", "2026-12-16T20:38:58-06:00"}, {"1970-01-01T00:00:00Z", ""}}
+	fj_fake.done[11] = job
+	tick(d)
+	_, _, _, _, _, result, _ = row(t, db, "abc-1")
+	testing.expect_value(t, result, "") // too soon to ask again
+	_, err = db_run(db, "UPDATE jobs SET checked = 1")
+	tick(d)
+	_, _, _, started, _, result, _ = row(t, db, "abc-1")
+	testing.expect_value(t, result, "success")
+	testing.expect_value(t, started, 1797475076)
+	repo := ""
+	{
+		rows, qerr := db_query(db, "SELECT name FROM repos WHERE id = 5")
+		testing.expect_value(t, qerr, "")
+		db_next(&rows)
+		repo = db_col_text(rows, 0)
+		db_done(&rows)
+	}
+	testing.expect_value(t, repo, "quonic/trusted")
+
+	// A machine from before there was a history, and a job whose machine went unseen.
+	f.next += 1
+	append(&f.machines, Fake_Machine{id = "m9", status = strings.clone("stopped"), tags = vm_tags("lin", "old-1", 0, 12, 5, 0, context.allocator)})
+	_, err = db_run(db, "INSERT INTO jobs (handle, job_id, repo_id, pool, provider, warm, seen, launched, delivered) VALUES ('gone-1', 13, 5, 'lin', 'fk', 0, 100, 100, 101)")
+	testing.expect_value(t, err, "")
+	tick(d)
+	_, _, ended, _, reason, _, _ = row(t, db, "old-1")
+	testing.expect(t, ended != 0, reason)
+	_, _, ended, _, reason, _, _ = row(t, db, "gone-1")
+	testing.expect(t, ended != 0 && strings.contains(reason, "already gone"), reason)
+
+	// The counters agree.
+	b := strings.builder_make(context.temp_allocator)
+	write_counters(&b, &d.history.metrics)
+	text := strings.to_string(b)
+	for want in ([]string {
+		"# TYPE orcjo_launches_total counter\norcjo_launches_total{pool=\"lin\"} 2\n",
+		`orcjo_launch_failures_total{pool="lin",stage="clone"} 1`,
+		`orcjo_launch_failures_total{pool="lin",stage="job.json"} 0`,
+		`orcjo_machines_removed_total{pool="lin",reason="finished"} 2`,
+		`orcjo_jobs_total{pool="lin",result="success"} 1`,
+		`orcjo_launch_seconds_bucket{pool="lin",warm="false",le="2.5"} 1`,
+		`orcjo_launch_seconds_bucket{pool="lin",warm="false",le="+Inf"} 1`,
+		`orcjo_launch_seconds_count{pool="lin",warm="true"} 0`,
+		`orcjo_queue_seconds_count{pool="lin"} 2`,
+	}) {
+		testing.expectf(t, strings.contains(text, want), "%q is not in:\n%s", want, text)
+	}
+
+	// Old jobs go, with the repositories that only they had.
+	testing.expect_value(t, history_prune(db, time.time_to_unix(time.now()) + 10), "")
+	n, err = db_int(db, "SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM failures) + (SELECT count(*) FROM repos)")
+	testing.expect_value(t, n, 0)
 }

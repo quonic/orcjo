@@ -44,10 +44,12 @@ Config :: struct {
 
 // Web_Config: the [web] section. Without `listen` there is no web interface.
 Web_Config :: struct {
-	enabled:  bool,
-	listen:   net.Endpoint,
-	url:      string, // what people open in the browser; https there makes the session cookie https-only
-	data_dir: string, // where the database is
+	enabled:       bool,
+	listen:        net.Endpoint,
+	url:           string, // what people open in the browser; https there makes the session cookie https-only
+	data_dir:      string, // where the database is
+	history_days:  int, // how long the history of a job is kept
+	metrics_token: string, // what a monitoring system sends to read /metrics; "" for none
 }
 
 // config_load parses the INI text. Secrets are looked up with getenv (injectable for tests).
@@ -92,6 +94,14 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		cfg.web.data_dir = strings.clone(get(m, "web", "data_dir", getenv("STATE_DIRECTORY")))
 		if cfg.web.data_dir == "" {
 			return {}, "config: [web] data_dir is required (systemd's StateDirectory= also sets it)"
+		}
+		if cfg.web.history_days, e = get_int(m, "web", "history_days", 90); e != "" {return {}, e}
+		if cfg.web.history_days < 1 {
+			return {}, "config: [web] history_days must be at least 1"
+		}
+		if get(m, "web", "metrics_token_env") != "" || get(m, "web", "metrics_token_file") != "" {
+			if cfg.web.metrics_token, e = secret(m, "web", "metrics_token", getenv); e != "" {return {}, e}
+			cfg.web.metrics_token = strings.clone(cfg.web.metrics_token)
 		}
 	} else if "web" in m {
 		return {}, "config: [web] listen is required"

@@ -26,6 +26,7 @@ Snapshot :: struct {
 	took:            time.Duration,
 	forgejo_checked: bool, // false when no provider answered: the tick then ends before it asks Forgejo
 	forgejo_err:     string, // "" if every job list could be read
+	forgejo_ok_at:   time.Time, // when they last could ({} if never)
 	providers:       []Provider_View, // in the order of Config.providers
 	pools:           []Pool_View, // in the order of Config.pools
 	machines:        []Machine_View, // by pool, then state, then key
@@ -90,7 +91,9 @@ Job_View :: struct {
 Tick_View :: struct {
 	start:      time.Time,
 	providers:  []Tick_Provider,
+	all_listed: bool, // every provider listed its machines
 	checked:    bool, // Forgejo was asked for jobs
+	jobs_known: bool, // and every scope's list could be read
 	scope_jobs: []Scope_Jobs,
 	jobs:       []Scoped_Job,
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
@@ -138,9 +141,7 @@ learn_repo_name :: proc(d: ^Daemon, v: ^Tick_View) {
 			if !ok || o.repo_id == 0 || o.repo_id in d.repo_names {
 				continue
 			}
-			if name, err := fj_repo_name(d.fj, o.repo_id); err == "" {
-				d.repo_names[o.repo_id] = strings.clone(name)
-			}
+			repo_name(d, o.repo_id)
 			return
 		}
 	}
@@ -159,6 +160,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 	}
 
 	s.forgejo_checked = v.checked
+	s.forgejo_ok_at = d.forgejo_ok_at
 	for sj in v.scope_jobs {
 		if !sj.ok {
 			s.forgejo_err = strings.clone(sj.err, a)
@@ -307,7 +309,7 @@ making :: proc(d: ^Daemon, pool: string, state: Machine_State) -> Machine_View {
 	return m
 }
 
-@(private = "file")
+// has_machine: whether a listed machine has this job.
 has_machine :: proc(v: ^Tick_View, handle: string) -> bool {
 	for tp, pi in v.providers {
 		for m in tp.machines {

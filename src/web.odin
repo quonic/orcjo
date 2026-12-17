@@ -8,10 +8,12 @@ package orcjo
 // no TLS: put a reverse proxy in front of it (docs/web.md).
 
 import "base:runtime"
+import "core:crypto"
 import "core:fmt"
 import "core:hash"
 import "core:log"
 import "core:net"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -20,8 +22,10 @@ import http "core:http/server"
 
 Web :: struct {
 	cfg:    Web_Config,
-	auth:   Auth,
+	auth:   Auth, // its database also has the history
 	shared: ^Shared_Snapshot,
+	history: ^History, // only for its metrics; nil if there is none
+	zone:   Zone, // the time zone of the last request
 	router: http.Router,
 	server: http.Server,
 }
@@ -42,6 +46,10 @@ web_start :: proc(d: ^Daemon) {
 		return
 	}
 	d.shared = w.shared
+	if d.history, err = history_open(d.cfg); err != "" {
+		log.errorf("history: %s; going on without a job history", err)
+	}
+	w.history = d.history
 	if w.auth.setup_code != "" {
 		log.warnf("web: to make an account, open %s/setup and enter the setup code %s", web_address(w.cfg), w.auth.setup_code)
 	}
@@ -131,6 +139,7 @@ web_routes :: proc(w: ^Web) {
 
 	// Anyone.
 	http.route_get(r, "/static/:name", serve_asset)
+	open_page(r, "/metrics", metrics_page) // asks for a token or a session itself
 	open_page(r, "/login", login_page)
 	open_form(r, "/login", login_submit)
 	open_page(r, "/setup", setup_page)
@@ -138,6 +147,9 @@ web_routes :: proc(w: ^Web) {
 	// Signed-in users.
 	user_page(r, "/", overview_page)
 	user_page(r, "/machines", machines_page)
+	user_page(r, "/jobs", jobs_page)
+	user_page(r, "/jobs/:id", job_page)
+	user_page(r, "/stats", stats_page)
 	user_page(r, "/account", account_page)
 	user_form(r, "/account/password", password_submit)
 	user_form(r, "/logout", logout_submit)
@@ -357,29 +369,115 @@ password_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 
 @(private = "file")
 overview_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
-	live_page(ctx, rq, .Overview, render_overview)
+	live: string
+	{
+		sync.guard(&rq.w.shared.mu)
+		live = render_overview(rq.w.shared, time.now())
+	}
+	live_page(ctx, rq, {menu = .Overview, title = "Overview", path = "/", live = live})
 }
 
 @(private = "file")
 machines_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
-	live_page(ctx, rq, .Machines, render_machines)
+	live: string
+	{
+		sync.guard(&rq.w.shared.mu)
+		live = render_machines(rq.w.shared, time.now())
+	}
+	live_page(ctx, rq, {menu = .Machines, title = "Machines", path = "/machines", live = live})
+}
+
+@(private = "file")
+jobs_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	f := Job_Filter{result = http.query_get(ctx, "result"), pool = http.query_get(ctx, "pool"), repo = http.query_get(ctx, "repo")}
+	if page, ok := strconv.parse_int(http.query_get(ctx, "page"), 10); ok {
+		f.page = clamp(page, 0, 100_000)
+	}
+	page, err := jobs_view(rq.w.auth.db, f, request_zone(ctx, rq.w), unix_now())
+	history_page(ctx, rq, page, err)
+}
+
+@(private = "file")
+job_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	id, ok := strconv.parse_i64(http.route_param(ctx, "id"), 10)
+	page: Page
+	err: string
+	if ok {
+		page, ok, err = job_view(rq.w.auth.db, id, request_zone(ctx, rq.w), unix_now())
+	}
+	if err == "" && !ok {
+		respond_text(ctx, .Not_Found, "There is no such job in the history.\n")
+		return
+	}
+	history_page(ctx, rq, page, err)
+}
+
+@(private = "file")
+stats_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	page, err := stats_view(rq.w.auth.db, http.query_get(ctx, "range"), request_zone(ctx, rq.w), unix_now())
+	history_page(ctx, rq, page, err)
+}
+
+@(private = "file")
+history_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request, page: Page, err: string) {
+	if err != "" {
+		log.errorf("web: reading the history: %s", err)
+		respond_text(ctx, .Internal_Server_Error, "The job history cannot be read. OrcJo's log says why.\n")
+		return
+	}
+	live_page(ctx, rq, page)
 }
 
 // live_page sends a page that keeps itself up to date: htmx asks for the same address again and
 // gets only the part that changes.
 @(private = "file")
-live_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request, menu: Menu, body: proc(s: ^Shared_Snapshot, now: time.Time) -> string) {
-	live: string
-	{
-		sync.guard(&rq.w.shared.mu)
-		live = body(rq.w.shared, time.now())
-	}
-	http.set_header(ctx, "Vary", "HX-Request")
+live_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request, page: Page) {
+	http.set_header(ctx, "Vary", "HX-Request, Cookie")
 	if is_htmx(ctx) {
-		http.respond_html(ctx, live)
+		http.respond_html(ctx, page.live)
 	} else {
-		http.respond_html(ctx, render_live_page(rq.session.user, menu, live))
+		http.respond_html(ctx, render_page(rq.session.user, page))
 	}
+}
+
+// request_zone: the browser's time zone, which app.js puts in a cookie; UTC without one.
+@(private = "file")
+request_zone :: proc(ctx: ^http.Ctx, w: ^Web) -> Zone {
+	zone_use(&w.zone, http.get_cookie(ctx, "tz"))
+	return w.zone
+}
+
+// metrics_page answers a monitoring system that sends the metrics token, and signed-in users.
+@(private = "file")
+metrics_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	w := rq.w
+	if !token_matches(http.get_header(ctx, "Authorization"), w.cfg.metrics_token) {
+		if _, ok := session_find(&w.auth, http.get_cookie(ctx, cookie_name(w.cfg)), unix_now()); !ok {
+			http.set_header(ctx, "WWW-Authenticate", `Bearer realm="OrcJo metrics"`)
+			respond_text(ctx, .Unauthorized, "Send the metrics token, or sign in.\n")
+			return
+		}
+	}
+	b := strings.builder_make(0, 16 * 1024, context.temp_allocator)
+	{
+		sync.guard(&w.shared.mu)
+		write_gauges(&b, w.shared)
+	}
+	if w.history != nil {
+		sync.guard(&w.history.mu)
+		write_counters(&b, &w.history.metrics)
+	}
+	http.set_header(ctx, "Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	http.respond_bytes(ctx, b.buf[:])
+}
+
+// token_matches: whether an Authorization header carries the token. Without a token, none does.
+token_matches :: proc(header, token: string) -> bool {
+	scheme, _, sent := strings.partition(header, " ")
+	if token == "" || !strings.equal_fold(scheme, "Bearer") {
+		return false
+	}
+	return crypto.compare_constant_time(transmute([]u8)strings.trim_space(sent), transmute([]u8)token) == 1
 }
 
 // ---- files built into the program ----

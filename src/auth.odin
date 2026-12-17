@@ -81,7 +81,6 @@ auth_close :: proc(a: ^Auth) {
 	delete(a.fails)
 }
 
-@(private = "file")
 join_path :: proc(dir, name: string, allocator := context.temp_allocator) -> string {
 	return strings.concatenate({strings.trim_right(dir, "/"), "/", name}, allocator)
 }

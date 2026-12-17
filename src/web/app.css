@@ -10,6 +10,7 @@
   --accent-ink: #ffffff;
   --meter: #257de0;
   --track: #cce3fd;
+  --violet: #6a4ce2;
   --good: #0aac23;
   --warning: #fbb315;
   --critical: #dc3c3d;
@@ -28,6 +29,7 @@
     --accent-ink: #0b0b0b;
     --meter: #338ced;
     --track: #0e3d7e;
+    --violet: #9887ef;
     --error-ink: #f08a8b;
   }
 }
@@ -108,6 +110,47 @@ input { font: inherit; padding: 8px 10px; color: var(--ink); background: var(--s
 button.primary { font: inherit; font-weight: 600; padding: 9px 16px; border: 0; border-radius: 6px; background: var(--accent); color: var(--accent-ink); cursor: pointer; justify-self: start; }
 .narrow .notice { margin-bottom: 14px; }
 
+button { cursor: pointer; }
+select, .filters button { font: inherit; height: 38px; padding: 0 10px; color: var(--ink); background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; max-width: 100%; }
+.filters { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 20px; }
+.filters button { font-weight: 600; }
+.ranges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 20px; }
+.ranges a { padding: 6px 12px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--surface); color: var(--ink); text-decoration: none; }
+.ranges a[aria-current] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 650; }
+.back { margin-bottom: 12px; }
+.pages { display: flex; gap: 20px; padding-top: 12px; border-top: 1px solid var(--line); }
+.time { white-space: nowrap; }
+.title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 12px; }
+.title h2 { margin: 0; overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; }
+.facts dt { color: var(--ink-2); }
+.facts dd { overflow-wrap: anywhere; }
+h2 + .foot { margin: -10px 0 12px; }
+
+/* Charts. Their svg is in web_charts.odin. */
+.chart { margin: 0; min-width: 0; }
+.legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 18px; margin-bottom: 10px; font-size: 13px; }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
+.plot { position: relative; display: grid; grid-template-columns: 40px minmax(0, 1fr); padding-right: 14px; }
+.plot svg { display: block; }
+.columns { overflow: visible; }
+.plot text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.plot .grid { stroke: var(--line); }
+.plot .base { stroke: var(--line-2); }
+.cursor { fill: var(--line); opacity: .6; }
+/* Not green for success: next to red, one in twenty people can't tell them apart. */
+.succeeded { --series: var(--meter); }
+.failed { --series: var(--critical); }
+.other { --series: var(--neutral); }
+.at-once { --series: var(--violet); }
+.key { background: var(--series); }
+.columns svg rect { fill: var(--series); }
+.tip { position: absolute; top: 0; z-index: 1; pointer-events: none; padding: 8px 10px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; box-shadow: 0 4px 14px rgb(0 0 0 / .15); font-size: 13px; white-space: nowrap; }
+.tip .key { height: 3px; width: 12px; vertical-align: middle; border-radius: 2px; }
+.tip strong { margin-right: 6px; }
+.chart summary { cursor: pointer; margin-top: 10px; font-size: 13px; color: var(--ink-2); width: max-content; }
+.chart details table { margin-top: 10px; }
+
 /* Sign-in and setup. */
 .front { display: grid; place-items: center; min-height: 100vh; padding: 24px 16px; }
 .front main { width: 100%; max-width: 400px; padding: 28px; display: grid; gap: 16px; }
@@ -115,9 +158,10 @@ button.primary { font: inherit; font-weight: 600; padding: 9px 16px; border: 0; 
 
 @media (max-width: 720px) {
   .shell { grid-template: "side" auto "top" auto "main" 1fr / minmax(0, 1fr); }
-  .side { display: flex; align-items: center; gap: 12px; border-right: 0; border-bottom: 1px solid var(--line); padding: 8px 16px; overflow-x: auto; }
-  .brand { padding: 0; }
-  .side ul { display: flex; }
+  .side { display: flex; align-items: center; gap: 8px; border-right: 0; border-bottom: 1px solid var(--line); padding: 8px 16px; }
+  .brand { padding: 0; font-size: 0; }
+  .side ul { display: flex; flex-wrap: wrap; }
+  .side li a { padding: 8px 7px; }
   .side li a[aria-current] { box-shadow: inset 0 -3px var(--accent); }
   .top { padding: 10px 16px; }
   .shell main { padding: 16px; }

@@ -370,33 +370,34 @@ test_runner_handle :: proc(t: ^testing.T) {
 test_stuck_reason :: proc(t: ^testing.T) {
 	p := Pool{assign_timeout = 600, max_lifetime = 10800}
 	keep :: proc(t: ^testing.T, p: Pool, f: Vm_Facts, loc := #caller_location) {
-		testing.expectf(t, stuck_reason(p, f) == "", "kept, got %q", stuck_reason(p, f), loc = loc)
+		kind, reason := stuck_reason(p, f)
+		testing.expectf(t, kind == .None && reason == "", "want it kept, got %v %q", kind, reason, loc = loc)
 	}
-	reap :: proc(t: ^testing.T, p: Pool, f: Vm_Facts, want: string, loc := #caller_location) {
-		got := stuck_reason(p, f)
-		testing.expectf(t, strings.contains(got, want), "want %q, got %q", want, got, loc = loc)
+	reap :: proc(t: ^testing.T, p: Pool, f: Vm_Facts, want_kind: End_Kind, want: string, loc := #caller_location) {
+		kind, got := stuck_reason(p, f)
+		testing.expectf(t, kind == want_kind && strings.contains(got, want), "want %v %q, got %v %q", want_kind, want, kind, got, loc = loc)
 	}
 	// Booting, job still waiting: keep until assign_timeout, then reap.
 	keep(t, p, {uptime = 30, jobs_known = true, job_waiting = true})
-	reap(t, p, {uptime = 601, jobs_known = true, job_waiting = true}, "not taken")
+	reap(t, p, {uptime = 601, jobs_known = true, job_waiting = true}, .Not_Taken, "not taken")
 	// Job taken and running, quiet or not: the runner is active.
 	keep(t, p, {uptime = 5000, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"})
 	// Job cancelled before pickup: idle runner with the job gone, reaped after the grace, at any uptime.
 	keep(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = 10 * time.Second})
-	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = IDLE_GRACE}, "runner idle")
+	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = IDLE_GRACE}, .Idle, "runner idle")
 	// With the job's status (read:repository): reaped at once when the job is over.
-	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", job_status = "cancelled"}, "job cancelled")
+	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", job_status = "cancelled"}, .Cancelled, "job cancelled")
 	// Taken by another runner (running): only the idle grace applies.
 	keep(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", job_status = "running", idle_for = 10 * time.Second})
 	// Unknown job list: idleness proves nothing.
 	keep(t, p, {uptime = 700, jobs_known = false, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = time.Hour})
 	// Runner not connected yet while booting (offline), job already gone: keep until assign_timeout.
 	keep(t, p, {uptime = 60, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "offline"})
-	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "offline"}, "offline")
+	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "offline"}, .Offline, "offline")
 	// Job done, ephemeral runner removed, VM about to power off.
 	keep(t, p, {uptime = 120, jobs_known = true, runner_checked = true, runner_found = false})
-	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = false}, "runner gone")
-	reap(t, p, {uptime = 10801, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"}, "max_lifetime")
+	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = false}, .Runner_Gone, "runner gone")
+	reap(t, p, {uptime = 10801, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"}, .Max_Lifetime, "max_lifetime")
 }
 
 @(test)

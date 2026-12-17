@@ -57,12 +57,14 @@ Requirements:
 ## Web interface
 
 With a `[web]` section in the config, OrcJo serves pages that show its health, pools, waiting jobs
-and machines. [docs/web.md](docs/web.md) explains how to set it up.
+and machines, a history of jobs with statistics, and `/metrics` for Prometheus.
+[docs/web.md](docs/web.md) explains how to set it up.
 
 ## How OrcJo tracks VMs
 
-OrcJo keeps no database of jobs or VMs (the web interface has one, for its accounts). Each job VM carries a tag string, which a provider stores its own way
-(on Proxmox, as the VM's PVE tags). Job VMs carry
+OrcJo needs no database to find its jobs and VMs (the web interface has one, for its accounts and
+the history it shows). Each job VM carries a tag string, which a provider stores its own way (on
+Proxmox, as the VM's PVE tags). Job VMs carry
 `orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>`, and its runners
 have the description `orcjo:<job handle>`. Warm VMs carry `orcjo-warm;p-<pool>;t-<template id>`.
 OrcJo only destroys VMs with those tags and only deletes ephemeral runners with that description.
