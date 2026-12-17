@@ -35,8 +35,10 @@ templates = pve1:9121
 ## Linux templates
 
 The same scripts build the templates for every distro, from the distro's own cloud or container
-image. Each template has forgejo-runner, the mailbox bootstrap, git, curl and jq. Jobs run as the
-user `runner`, who has no root rights.
+image. Each template has forgejo-runner, the mailbox bootstrap, git, curl, jq and Node.js, which
+JavaScript actions such as `actions/checkout` need. Jobs run as the user `runner`, who has no root
+rights. VM templates also have rootless Podman, so a job can run its steps in an image that has the
+packages it needs. The job containers of a Podman provider don't have it.
 
 | Distro | Argument | Notes |
 |---|---|---|
