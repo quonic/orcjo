@@ -3,21 +3,20 @@
 OrcJo can serve a small web interface for its administrators:
 
 - **Overview**: what needs attention, how full each pool is, waiting jobs, and whether Forgejo and
-  each provider answer.
-- **Machines**: every job machine and warm machine, what it is doing and for how long.
-
+  each provider answer. Pools can be [paused](#pausing-a-pool-and-removing-a-machine) here.
+- **Machines**: every job machine and warm machine, what it is doing and for how long. Each can be
+  [removed](#pausing-a-pool-and-removing-a-machine).
 - **Jobs**: every job OrcJo launched a machine for, how it ended, and how long it waited, launched
   and ran. A job's own page tells what happened when, with the error of each launch that failed.
 - **Statistics**: the last 24 hours, 7, 30 or 90 days: jobs by result, the most jobs at once (is a
   pool's `max` large enough?), typical waiting and launch times per pool, machine time per
   repository, and the latest launches that failed.
-
 - **Configuration**: change pools, providers and the rest of `orcjo.ini`. See
   [below](#changing-the-configuration).
 
-All but Statistics and the forms refresh themselves every five seconds. They show what OrcJo saw in its last poll,
-or its own database, so looking at them costs Forgejo and the providers nothing. Times are in the
-browser's time zone.
+All but Statistics and the forms refresh themselves every five seconds. They show what OrcJo saw in
+its last poll, or its own database, so looking at them costs Forgejo and the providers nothing.
+Times are in the browser's time zone.
 
 ## Setting it up
 
@@ -63,6 +62,24 @@ browser's time zone.
 
 OrcJo's own server has no TLS. If `listen` is not a loopback address, passwords cross the network
 in the clear, and OrcJo warns about it in its log.
+
+## Pausing a pool and removing a machine
+
+**Pause** a pool on the Overview page before you rebuild its templates or work on its host. From the
+next poll on it gets no jobs, and its warm machines are removed. Jobs that are running go on. A
+waiting job goes to another pool with its labels, if there is one; otherwise it waits until you
+resume the pool. A pause lasts until someone ends it, also over restarts of OrcJo. It is kept in the
+web interface's database: if you turn the web interface off, nothing is paused.
+
+**Remove** a machine on the Machines page if it hangs. OrcJo does so in its next poll:
+
+- A job that is running is cut off and does not start again by itself. To only stop a job, cancel it
+  in Forgejo instead: OrcJo then removes the machine by itself.
+- If the machine had not started its job yet, the job gets a new machine.
+- A warm machine is replaced, unless its pool is paused.
+
+Machines that are still being made can't be removed: they get their job, or fail, by themselves
+within `boot_timeout`.
 
 ## Changing the configuration
 
@@ -135,13 +152,14 @@ scrape_configs:
 | `orcjo_launches_total` | `pool` | Launches of a machine for a job |
 | `orcjo_launch_failures_total` | `pool`, `stage` | Those that failed, by step: `runner`, `assign` (a warm machine), `clone`, `start`, `agent`, `token`, `job.json` |
 | `orcjo_warm_failures_total` | `pool`, `stage` | Warm machines that could not be made |
-| `orcjo_machines_removed_total` | `pool`, `reason` | Job machines removed: `finished`, `cancelled`, `idle`, `not_taken`, `runner_gone`, `offline`, `max_lifetime` |
+| `orcjo_machines_removed_total` | `pool`, `reason` | Job machines removed: `finished`, `cancelled`, `idle`, `not_taken`, `runner_gone`, `offline`, `max_lifetime`, `removed` (in the web interface) |
 | `orcjo_jobs_total` | `pool`, `result` | Jobs that ended: `success`, `failure`, `cancelled`, `skipped` |
 | `orcjo_orphan_runners_deleted_total` | | Runners deleted because nothing used them |
 | `orcjo_queue_seconds` | `pool` | Histogram: first seen waiting until the launch |
 | `orcjo_launch_seconds` | `pool`, `warm` | Histogram: launch until the machine has the job |
 | `orcjo_machines` | `pool`, `state` | Machines now: `job`, `starting`, `warm`. Missing while the provider is down |
 | `orcjo_pool_slots` | `pool` | The pool's `max` |
+| `orcjo_pool_paused` | `pool` | 1 if someone paused it in the web interface |
 | `orcjo_jobs_waiting` | `state` | Jobs no runner has taken: `waiting`, `starting`, `retrying` |
 | `orcjo_provider_up` | `provider` | 1 if it answered in the last poll |
 | `orcjo_last_job_list_time_seconds` | | When Forgejo last listed the waiting jobs |
@@ -154,6 +172,7 @@ Good things to be alerted about:
 time() - orcjo_last_job_list_time_seconds > 300      # no jobs are being picked up
 orcjo_provider_up == 0                               # for a few minutes
 increase(orcjo_launch_failures_total[30m]) > 3
+orcjo_pool_paused == 1                               # for a day: did someone forget it?
 ```
 
 ## Lost password
@@ -168,7 +187,7 @@ sudo touch /var/lib/orcjo/setup && sudo systemctl restart orcjo
 ## What is stored
 
 `orcjo.db` is an SQLite database with the accounts, their sessions, the history of jobs and
-the earlier versions of the configuration.
+the earlier versions of the configuration, and which pools are paused.
 Passwords are there as Argon2id hashes, session tokens as SHA-256 hashes. OrcJo does not need it to
 run jobs: without it, it still finds its machines, and you only lose the history and the earlier
 configurations, and set up the web interface again.
@@ -189,6 +208,7 @@ one address within 15 minutes, OrcJo refuses more from it until the 15 minutes a
 | `src/web.odin` | Server, routes and request checks; the only file that uses `core:http/server` |
 | `src/web_pages.odin` | The pages, as HTML |
 | `src/web_history.odin`, `src/web_charts.odin` | The pages about the past, and their charts |
+| `src/actions.odin` | Pausing pools and removing machines |
 | `src/web_config.odin` | The Configuration pages |
 | `src/config_edit.odin` | Changes, checks and saves `orcjo.ini`, and keeps its versions |
 | `src/history.odin` | Writes down what happens to each job |

@@ -282,7 +282,7 @@ wait_for_launches :: proc(d: ^Daemon) {
 run_tick :: proc(d: ^Daemon) {
 	d.tick += 1
 	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
-	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator)}
+	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator), paused = paused_now(d)}
 	defer {
 		history_tick(d, &d.view)
 		publish(d, &d.view)
@@ -336,7 +336,7 @@ run_tick :: proc(d: ^Daemon) {
 		if err != "" {
 			// Once per outage: this comes back every tick.
 			if !d.provider_down[pi] {
-				log.errorf("provider %s: listing machines: %s; its pools pause until it answers", pr.name, err)
+				log.errorf("provider %s: listing machines: %s; its pools take no jobs until it answers", pr.name, err)
 			}
 			d.provider_down[pi] = true
 			tp[pi].err = err
@@ -484,11 +484,14 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 	key := owned_key(d, o)
 	kind: End_Kind
 	reason: string
+	user, wanted := removal_of(d, o)
 	switch {
 	case o.status == "stopped":
 		kind, reason = .Finished, "finished (powered off)"
 	case !known:
 		kind, reason = .Pool_Gone, "pool no longer configured"
+	case wanted:
+		kind, reason = .Removed, fmt.tprintf("removed by %s in the web interface", user)
 	case:
 		f := Vm_Facts{uptime = job_age(o, time.time_to_unix(time.now())), jobs_known = scope_ok[scope], job_waiting = o.handle in waiting}
 		// The runner is looked up when its job has left the waiting list (taken, cancelled or
@@ -603,6 +606,10 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 			held[o.pool] += 1
 			continue
 		}
+		if user, wanted := removal_of(d, o); wanted {
+			destroy_warm(d, o, fmt.tprintf("removed by %s in the web interface", user))
+			continue
+		}
 		// A provider's list may lag (PVE's cluster list refreshes status about every 10 s), so a
 		// warm VM started a moment ago may still be listed as stopped: ask the VM itself.
 		if o.status != "running" {
@@ -645,6 +652,11 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 	for pool, &list in out {
 		warm_order(list[:])
 		p, _ := pool_by_name(d.cfg.pools, pool)
+		if d.view.paused[pool] {
+			for len(list) > 0 {
+				destroy_warm(d, pop(&list), "the pool is paused")
+			}
+		}
 		for len(list) > p.warm {
 			destroy_warm(d, pop(&list), fmt.tprintf("above the pool's warm count (%d)", p.warm))
 		}
@@ -699,7 +711,7 @@ place :: proc(d: ^Daemon, pool: Pool, tp: []Tick_Provider) -> (tpl: Template, ok
 refill_warm :: proc(d: ^Daemon, warm: map[string][dynamic]Owned_Vm, filling, held: map[string]int, in_use: ^map[string]int, tp: []Tick_Provider) {
 	now := time.now()
 	for p, pi in d.cfg.pools {
-		if p.warm == 0 || !tp[p.provider].ok {
+		if p.warm == 0 || !tp[p.provider].ok || d.view.paused[p.name] {
 			continue
 		}
 		sync.mutex_lock(&d.mu)
@@ -822,6 +834,10 @@ schedule :: proc(d: ^Daemon, jobs: []Scoped_Job, inflight: map[string]Launch, ha
 		pools := find_pools(d.cfg.pools, job.scopes[:], job.runs_on, failing)
 		if len(pools) == 0 {
 			log.debugf("job %d %v: no pool serves all its labels", job.id, job.runs_on)
+			continue
+		}
+		if pools = not_paused(d.cfg.pools, pools, d.view.paused); len(pools) == 0 {
+			log.debugf("job %d %v: the pools that can run it are paused", job.id, job.runs_on)
 			continue
 		}
 		if !take_warm(d, job, pools, warm, &repo, tp) && !take_slot(d, job, pools, in_use, &repo, tp) {

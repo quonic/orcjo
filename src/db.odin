@@ -119,6 +119,12 @@ migrations := [?]cstring {
 		user TEXT NOT NULL, -- '' for a change made on the server
 		text TEXT NOT NULL
 	) STRICT;`,
+	// Pools that take no jobs for now (actions.odin).
+	`CREATE TABLE paused_pools (
+		pool TEXT PRIMARY KEY,
+		user TEXT NOT NULL,
+		at   INTEGER NOT NULL
+	) STRICT, WITHOUT ROWID;`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date.

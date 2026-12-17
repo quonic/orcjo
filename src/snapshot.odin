@@ -12,9 +12,11 @@ import "core:sync"
 import "core:time"
 
 Shared_Snapshot :: struct {
-	mu:            sync.Mutex, // guards cur and restart_at: hold it while reading what cur points to
+	mu:            sync.Mutex, // guards the next four: hold it while reading what they point to
 	cur:           ^Snapshot, // nil until the first tick ends
 	restart_at:    time.Time, // when the web interface asked for a restart ({} if it has not)
+	paused:        map[string]Pause, // pool -> (keys heap-owned); see actions.odin
+	removals:      map[string]Removal, // machine key -> (keys heap-owned)
 	started:       time.Time,
 	poll_interval: int, // seconds
 	forgejo_url:   string, // without a / at the end
@@ -71,6 +73,8 @@ Machine_View :: struct {
 	state:    Machine_State,
 	seconds:  i64, // on its job, or up if it has none
 	job_id:   i64, // 0 if unknown
+	handle:   string, // its job's, or "" if it has none
+	waiting:  bool, // its job has not started
 	repo:     string, // "owner/name", or "" if unknown
 }
 
@@ -86,6 +90,7 @@ Job_View :: struct {
 	url:     string,
 	labels:  []string,
 	state:   Job_State,
+	paused:  bool, // every pool that could run it is paused
 }
 
 // Tick_View collects what run_tick saw, for publish. Everything in it is temp-allocated.
@@ -98,6 +103,7 @@ Tick_View :: struct {
 	scope_jobs: []Scope_Jobs,
 	jobs:       []Scoped_Job,
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
+	paused:     map[string]bool, // pools that are paused
 }
 
 shared_make :: proc(cfg: Config) -> ^Shared_Snapshot {
@@ -105,6 +111,8 @@ shared_make :: proc(cfg: Config) -> ^Shared_Snapshot {
 	s.started = time.now()
 	s.poll_interval = cfg.poll_interval
 	s.forgejo_url = strings.trim_right(cfg.forgejo_url, "/")
+	s.paused = make(map[string]Pause)
+	s.removals = make(map[string]Removal)
 	return s
 }
 
@@ -118,6 +126,7 @@ publish :: proc(d: ^Daemon, v: ^Tick_View) {
 	sync.mutex_lock(&d.shared.mu)
 	old := d.shared.cur
 	d.shared.cur = snap
+	removals_settle(d, d.shared, v)
 	sync.mutex_unlock(&d.shared.mu)
 	snapshot_free(old)
 }
@@ -186,6 +195,10 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 			}
 		}
 		shown := make(map[string]bool, len(d.launching), context.temp_allocator) // launches with a machine in the list
+		waiting := make(map[string]bool, len(v.jobs), context.temp_allocator)
+		for j in v.jobs {
+			waiting[j.key] = true
+		}
 		warming := make(map[string]int, len(d.filling), context.temp_allocator) // pool -> refills with a machine in the list
 		for tp, pi in v.providers {
 			pr := d.cfg.providers[pi]
@@ -203,6 +216,8 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 					pool     = strings.clone(o.pool, a),
 					seconds  = job_age(o, time.time_to_unix(now)),
 					job_id   = o.job_id,
+					handle   = strings.clone(o.handle, a),
+					waiting  = !o.warm && o.handle in waiting,
 					repo     = strings.clone(d.repo_names[o.repo_id], a),
 				}
 				switch {
@@ -269,6 +284,10 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 				state = .Starting // delivered; its runner has yet to take the job
 			}
 			s.jobs[i] = Job_View{id = j.id, name = strings.clone(j.name, a), url = strings.clone(j.html_url, a), labels = copy_list(j.runs_on, a), state = state}
+			if len(v.paused) > 0 && state != .Starting {
+				could := find_pools(d.cfg.pools, j.scopes[:], j.runs_on, nil)
+				s.jobs[i].paused = len(could) > 0 && len(not_paused(d.cfg.pools, could, v.paused)) == 0
+			}
 		}
 	}
 

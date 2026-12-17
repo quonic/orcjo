@@ -224,6 +224,10 @@ write_gauges :: proc(b: ^strings.Builder, s: ^Shared_Snapshot) {
 	for p in cur.pools {
 		fmt.sbprintfln(b, `orcjo_pool_slots{{pool="%s"}} %d`, p.name, p.max)
 	}
+	gauge(b, "orcjo_pool_paused", "Whether someone paused the pool in the web interface.")
+	for p in cur.pools {
+		fmt.sbprintfln(b, `orcjo_pool_paused{{pool="%s"}} %d`, p.name, int(p.name in s.paused))
+	}
 	// Not known while the provider is down: better no number than a wrong one.
 	gauge(b, "orcjo_machines", "Machines, by what they are doing. starting includes the launches in flight.")
 	for p in cur.pools {

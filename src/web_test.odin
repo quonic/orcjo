@@ -299,8 +299,7 @@ test_web_server :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	s: Test_Server
 	err: string
-	shared := new(Shared_Snapshot)
-	shared.started = time.now()
+	shared := shared_make({poll_interval = 5})
 	s.w, err = web_make({listen = {address = net.IP4_Loopback}, data_dir = ":memory:", metrics_token = "s3cret"}, shared)
 	testing.expect_value(t, err, "")
 	dir, derr := os.make_directory_temp("", "orcjo-test-*", context.allocator)
@@ -382,10 +381,53 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, request(t, &s, "GET", "/jobs/x", cookie), "HTTP/1.1 404")
 	has(t, request(t, &s, "GET", "/stats?range=24h", cookie), "Most jobs at once")
 
-	// The configuration: a form, its review, and saving it.
 	post :: proc(t: ^testing.T, s: ^Test_Server, cookie, path, body: string, loc := #caller_location) -> string {
 		return request(t, s, "POST", path, strings.concatenate({cookie, FORM}, context.temp_allocator), body, loc)
 	}
+	// Pausing a pool and removing a machine.
+	has(t, request(t, &s, "POST", "/pools/pause", FORM, "pool=ubuntu&paused=1"), "/login")
+	has(t, post(t, &s, cookie, "/pools/pause", "pool=ubuntu&paused=1"), "HTTP/1.1 404") // no poll yet
+	cur := test_snapshot()
+	cur.machines[0].handle = "h<1>"
+	{
+		sync.guard(&shared.mu)
+		shared.cur = &cur
+	}
+	has(t, post(t, &s, cookie, "/pools/pause", "pool=nonsense&paused=1"), "HTTP/1.1 404")
+	has(t, request(t, &s, "POST", "/pools/pause", strings.concatenate({cookie, FORM, "Origin: https://evil.test\r\n"}, context.temp_allocator), "pool=ubuntu&paused=1"), "HTTP/1.1 403")
+	has(t, post(t, &s, cookie, "/pools/pause", "pool=ubuntu&paused=1"), "HTTP/1.1 303")
+	r = request(t, &s, "GET", "/", cookie)
+	has(t, r, "admin paused pool ubuntu 0 s ago")
+	has(t, r, "2 still at work")
+	has(t, r, "Resume pool ubuntu")
+	has(t, request(t, &s, "GET", "/metrics", cookie), `orcjo_pool_paused{pool="ubuntu"} 1`)
+	has(t, post(t, &s, cookie, "/pools/pause", "pool=ubuntu&paused=0"), "HTTP/1.1 303")
+	r = request(t, &s, "GET", "/", cookie)
+	testing.expect(t, !strings.contains(r, "paused pool"))
+	has(t, r, "Pause pool ubuntu")
+
+	r = request(t, &s, "GET", "/machines", cookie)
+	has(t, r, `/machines/remove?machine=pve%2F121&amp;job=h%3C1%3E"`)
+	testing.expect_value(t, strings.count(r, ">Remove</a>"), 2) // the running and the warm one
+	r = request(t, &s, "GET", "/machines/remove?machine=pve%2F121&job=h%3C1%3E", cookie)
+	has(t, r, "The job is cut off")
+	has(t, r, `name="job" value="h&lt;1&gt;"`)
+	has(t, request(t, &s, "GET", "/machines/remove?machine=pve%2F121&job=", cookie), "warm machine of pool ubuntu")
+	has(t, request(t, &s, "GET", "/machines/remove?machine=pve%2F121&job=other", cookie), "HTTP/1.1 303")
+	has(t, post(t, &s, cookie, "/machines/remove", "machine=pve%2F121&job=other"), "HTTP/1.1 303")
+	{
+		sync.guard(&shared.mu)
+		testing.expect_value(t, len(shared.removals), 0)
+	}
+	has(t, post(t, &s, cookie, "/machines/remove", "machine=pve%2F121&job=h%3C1%3E"), "HTTP/1.1 303")
+	has(t, request(t, &s, "GET", "/machines", cookie), "Being removed")
+	{
+		sync.guard(&shared.mu)
+		testing.expect(t, len(shared.removals) == 1 && shared.removals["pve/121"].user == "admin")
+		shared.cur = nil // so the tests below see a daemon that has just started
+	}
+
+	// The configuration: a form, its review, and saving it.
 	on_disk :: proc(s: ^Test_Server) -> string {
 		text, _ := config_read(s.w.file.path)
 		return text
