@@ -304,7 +304,8 @@ IDLE_GRACE :: 60 * time.Second
 Vm_Facts :: struct {
 	uptime:         i64, // seconds on its job (job_age)
 	jobs_known:     bool, // the waiting-job list of its scope could be read
-	job_waiting:    bool, // its job is in that list (no runner has taken it)
+	job_waiting:    bool, // its job is in that list as waiting (no runner has taken it)
+	job_running:    bool, // its job is in that list as running
 	runner_checked: bool, // the runner was looked up; the next three are only set if so
 	runner_found:   bool,
 	runner_status:  string, // "active", "idle" or "offline"
@@ -366,7 +367,9 @@ stuck_reason :: proc(p: Pool, f: Vm_Facts) -> (kind: End_Kind, reason: string) {
 			return .Runner_Gone, "runner gone but VM still running"
 		}
 	case f.runner_status == "offline":
-		if past_assign {
+		// While Forgejo says that the job runs, the runner may only have been out of touch, for
+		// example while Forgejo restarted. If it is dead, Forgejo fails the job after a while.
+		if past_assign && !f.job_running {
 			return .Offline, "runner offline"
 		}
 	case f.runner_status == "idle" && f.jobs_known && !f.job_waiting && job_over(f.job_status):

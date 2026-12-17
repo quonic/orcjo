@@ -320,6 +320,35 @@ test_daemon_cold_launch_and_reap :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.launching), 0)
 }
 
+// Forgejo lists a job until it is over, so also while it runs. A machine past assign_timeout must
+// outlive that, and only go if its job still waits.
+@(test)
+test_daemon_keeps_running_job :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("longjob", 0)
+	d.cfg.pools[0].assign_timeout = 0 // the fake's machines are 1 second old
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, len(f.machines), 1)
+
+	fj_fake.jobs[0].status = "running"
+	for status in ([]string{"active", "offline", "active"}) {
+		fj_fake.runners[0].status = status
+		tick(d)
+		testing.expectf(t, len(f.machines) == 1, "runner %s: the machine of a running job was destroyed", status)
+		if len(f.machines) == 0 {
+			return
+		}
+	}
+	testing.expect_value(t, f.creates, 1)
+
+	fj_fake.jobs[0].status = "waiting"
+	run_tick(d)
+	testing.expect_value(t, len(f.machines), 0)
+	free_all(context.temp_allocator)
+	wait_for_launches(d)
+}
+
 @(test)
 test_daemon_warm_handout :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
