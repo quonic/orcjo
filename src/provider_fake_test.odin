@@ -474,6 +474,32 @@ test_daemon_publishes_snapshots :: proc(t: ^testing.T) {
 	testing.expect(t, s.pools[0].failing)
 }
 
+// A restart asked for in the web interface waits for launches, and starts none.
+@(test)
+test_daemon_restart_waits_for_launches :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj := fake_daemon("restart.test", 1)
+	d.shared = shared_make(d.cfg)
+	append(&fj.jobs, Fj_Job{id = 1, handle = "h1", name = "j", runs_on = []string{"linux"}, repo_id = 5, status = "waiting"})
+	testing.expect(t, !restart_due(d))
+	sync.mutex_lock(&d.mu)
+	d.filling["lin"] = 1
+	sync.mutex_unlock(&d.mu)
+	d.shared.restart_at = time.now()
+	testing.expect(t, !restart_due(d), "the browser needs its answer first")
+	d.shared.restart_at = time.time_add(time.now(), -2 * time.Second)
+	testing.expect(t, !restart_due(d), "a machine is being made")
+	sync.mutex_lock(&d.mu)
+	d.filling["lin"] = 0
+	sync.mutex_unlock(&d.mu)
+	testing.expect(t, restart_due(d))
+	tick(d)
+	testing.expect_value(t, f.creates, 0)
+	d.shared.restart_at = {}
+	tick(d)
+	testing.expect(t, f.creates > 0)
+}
+
 @(test)
 test_daemon_snapshot_of_warm_machines :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()

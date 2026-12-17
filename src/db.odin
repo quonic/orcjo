@@ -112,6 +112,13 @@ migrations := [?]cstring {
 		id   INTEGER PRIMARY KEY, -- Forgejo's
 		name TEXT NOT NULL
 	) STRICT;`,
+	// Versions of orcjo.ini (config_edit.odin).
+	`CREATE TABLE config_versions (
+		id   INTEGER PRIMARY KEY,
+		at   INTEGER NOT NULL,
+		user TEXT NOT NULL, -- '' for a change made on the server
+		text TEXT NOT NULL
+	) STRICT;`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date.

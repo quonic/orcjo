@@ -344,6 +344,22 @@ session_end :: proc(a: ^Auth, s: Session) -> (problem: string) {
 	return ""
 }
 
+// confirm_password asks a signed-in user for their password again, before something far-reaching.
+confirm_password :: proc(a: ^Auth, s: Session, client, password: string, now: i64) -> (problem: string) {
+	if auth_blocked(a, client, now) {
+		return BLOCKED_PROBLEM
+	}
+	_, stored, err := user_password(a, s.user)
+	if err != "" {
+		return internal(err)
+	}
+	if !check_password(stored, password) {
+		auth_failed(a, client, now)
+		return "The password is wrong."
+	}
+	return ""
+}
+
 // change_password also ends the account's other sessions.
 change_password :: proc(a: ^Auth, s: Session, client, old, password, repeated: string, now: i64) -> (problem: string) {
 	if auth_blocked(a, client, now) {

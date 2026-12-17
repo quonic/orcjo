@@ -34,6 +34,7 @@ Launch :: struct {
 
 Daemon :: struct {
 	cfg:       Config,
+	file:      Config_File, // where cfg came from
 	fj:        Forgejo,
 	mu:        sync.Mutex, // guards launching
 	launching: map[string]Launch, // job handle -> in-flight launch (keys heap-owned)
@@ -162,6 +163,11 @@ main :: proc() {
 	}
 
 	d := daemon_make(cfg, once)
+	// systemd sets INVOCATION_ID, and starts OrcJo again when it ends with EXIT_RESTART.
+	d.file = Config_File{path = config_path, text = strings.clone(normal_text(string(src))), editable = config_editable(config_path), supervised = os.get_env("INVOCATION_ID", context.temp_allocator) != ""}
+	for w in config_warnings(d.file.text) {
+		log.warnf("config: %s", w)
+	}
 
 	for pr in cfg.providers {
 		log.infof("provider %s: type=%s", pr.name, pr.type.name)
@@ -185,12 +191,59 @@ main :: proc() {
 			wait_for_launches(d)
 			return
 		}
-		elapsed := time.since(start)
-		interval := time.Duration(cfg.poll_interval) * time.Second
-		if elapsed < interval {
-			time.sleep(interval - elapsed)
+		for {
+			restart_if_due(d)
+			rest := time.Duration(cfg.poll_interval) * time.Second - time.since(start)
+			if rest <= 0 {
+				break
+			}
+			time.sleep(min(rest, time.Second))
 		}
 	}
+}
+
+// restart_wanted: whether the web interface asked for a restart. From then on no launch or refill
+// starts.
+restart_wanted :: proc(d: ^Daemon) -> bool {
+	return restart_asked_at(d) != {}
+}
+
+@(private = "file")
+restart_asked_at :: proc(d: ^Daemon) -> time.Time {
+	if d.shared == nil {
+		return {}
+	}
+	sync.guard(&d.shared.mu)
+	return d.shared.restart_at
+}
+
+// restart_due: whether the restart can happen now: nothing is being made (a launch cut off halfway
+// would leave its job waiting for assign_timeout), and the browser has had its answer.
+restart_due :: proc(d: ^Daemon) -> bool {
+	asked := restart_asked_at(d)
+	if asked == {} || time.since(asked) < time.Second {
+		return false
+	}
+	sync.guard(&d.mu)
+	making := len(d.launching)
+	for _, n in d.filling {
+		making += n
+	}
+	return making == 0
+}
+
+@(private = "file")
+restart_if_due :: proc(d: ^Daemon) {
+	if !restart_due(d) {
+		return
+	}
+	if d.history != nil {
+		if err := write_events(d.history); err != "" {
+			log.errorf("history: %s", err)
+		}
+	}
+	log.info("restarting, as the web interface asked")
+	os.exit(EXIT_RESTART)
 }
 
 daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
@@ -369,9 +422,11 @@ run_tick :: proc(d: ^Daemon) {
 		}
 	}
 
-	schedule(d, jobs, inflight, handles, backoff, failing, &in_use, &warm, tp)
-	if !d.once {
-		refill_warm(d, warm, filling, held, &in_use, tp)
+	if !restart_wanted(d) {
+		schedule(d, jobs, inflight, handles, backoff, failing, &in_use, &warm, tp)
+		if !d.once {
+			refill_warm(d, warm, filling, held, &in_use, tp)
+		}
 	}
 
 	if d.tick % SWEEP_EVERY == 1 {

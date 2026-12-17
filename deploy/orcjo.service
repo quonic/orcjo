@@ -1,7 +1,7 @@
-# OrcJo as a systemd service.
+# OrcJo as a systemd service. deploy/install.sh does this:
 #   install -m 0755 build/orcjo /usr/local/bin/orcjo
-#   install -D -m 0644 orcjo.example.ini /etc/orcjo/orcjo.ini   (then edit)
-#   install -m 0600 /dev/null /etc/orcjo/orcjo.env              (FORGEJO_TOKEN=..., PROXMOX_TOKEN_ID=..., PROXMOX_TOKEN_SECRET=...)
+#   install -D -m 0644 orcjo.example.ini /var/lib/orcjo/orcjo.ini   (then edit)
+#   install -D -m 0600 /dev/null /etc/orcjo/orcjo.env               (FORGEJO_TOKEN=..., PROXMOX_TOKEN_ID=..., PROXMOX_TOKEN_SECRET=...)
 #   install -m 0644 deploy/orcjo.service /etc/systemd/system/ && systemctl enable --now orcjo
 [Unit]
 Description=OrcJo: ephemeral Forgejo Actions runners
@@ -9,12 +9,15 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/orcjo -c /etc/orcjo/orcjo.ini
+ExecStart=/usr/local/bin/orcjo -c /var/lib/orcjo/orcjo.ini
 EnvironmentFile=/etc/orcjo/orcjo.env
 Restart=on-failure
-RestartSec=10s
+# The web interface ends OrcJo with 75 to start it again with a new configuration.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+RestartSec=3s
 DynamicUser=yes
-# The web interface's database (/var/lib/orcjo).
+# /var/lib/orcjo: the configuration, which the web interface changes, and its database.
 StateDirectory=orcjo
 StateDirectoryMode=0700
 ProtectSystem=strict

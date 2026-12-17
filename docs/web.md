@@ -12,7 +12,10 @@ OrcJo can serve a small web interface for its administrators:
   pool's `max` large enough?), typical waiting and launch times per pool, machine time per
   repository, and the latest launches that failed.
 
-All but Statistics refresh themselves every five seconds. They show what OrcJo saw in its last poll,
+- **Configuration**: change pools, providers and the rest of `orcjo.ini`. See
+  [below](#changing-the-configuration).
+
+All but Statistics and the forms refresh themselves every five seconds. They show what OrcJo saw in its last poll,
 or its own database, so looking at them costs Forgejo and the providers nothing. Times are in the
 browser's time zone.
 
@@ -60,6 +63,47 @@ browser's time zone.
 
 OrcJo's own server has no TLS. If `listen` is not a loopback address, passwords cross the network
 in the clear, and OrcJo warns about it in its log.
+
+## Changing the configuration
+
+`orcjo.ini` stays the only place the configuration is in. You can change it in the browser, by form
+or as text, and on the server with any editor. A change in the browser goes like this:
+
+1. A form changes only the lines it has to: your comments, order and spacing stay.
+2. OrcJo checks the new file as it does at a start. With a mistake in it, it can't be saved.
+3. You see the difference, and what follows from it: jobs that would be cut off, machines that would
+   stay behind, a setting that does nothing because it is misspelled.
+4. When you save it, OrcJo starts no new machines, waits for those it is making, and restarts. This
+   takes a few seconds, or a few minutes if a machine was just being made. Running jobs go on: OrcJo
+   finds their machines again.
+
+Changes to anything but pools and `[orcjo]` need your password, because they can decide where OrcJo
+sends its tokens.
+
+The last 100 versions are in the database, and each can be compared with the file and brought back.
+Changes made on the server are among them from the next start on, or the next change in the browser.
+The version before the last change in the browser is also next to the file, as `orcjo.ini.old`. If a
+change locked you out of the web interface, put it back on the server:
+
+```sh
+sudo cp /var/lib/orcjo/orcjo.ini.old /var/lib/orcjo/orcjo.ini && sudo systemctl restart orcjo
+```
+
+Tokens never go through the web interface: the configuration only has the names of environment
+variables and files. Put a new provider's token in `/etc/orcjo/orcjo.env` on the server first and
+run `systemctl restart orcjo`, so that OrcJo has it.
+
+**What it needs.** OrcJo must be able to write to the directory of the file, and something must start
+it again when it ends with exit code 75. The systemd unit takes care of both, with the file in
+`/var/lib/orcjo`. Otherwise the pages only show the configuration, or tell you to restart OrcJo
+yourself. If your file is still `/etc/orcjo/orcjo.ini`, as it was in earlier versions, move it there
+and install the new unit:
+
+```sh
+sudo mv /etc/orcjo/orcjo.ini /var/lib/orcjo/ && sudo chown --reference=/var/lib/orcjo/ /var/lib/orcjo/orcjo.ini
+sudo install -m 0644 deploy/orcjo.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl restart orcjo
+```
 
 ## Monitoring
 
@@ -123,10 +167,11 @@ sudo touch /var/lib/orcjo/setup && sudo systemctl restart orcjo
 
 ## What is stored
 
-`orcjo.db` is an SQLite database with the accounts, their sessions and the history of jobs.
+`orcjo.db` is an SQLite database with the accounts, their sessions, the history of jobs and
+the earlier versions of the configuration.
 Passwords are there as Argon2id hashes, session tokens as SHA-256 hashes. OrcJo does not need it to
-run jobs: without it, it still finds its machines, and you only lose the history and set up the web
-interface again.
+run jobs: without it, it still finds its machines, and you only lose the history and the earlier
+configurations, and set up the web interface again.
 
 The history has each job's name, repository, labels, pool, machine, times and result, and the error
 of each launch that failed. It has no logs: those stay in Forgejo. OrcJo asks Forgejo once for the
@@ -144,6 +189,8 @@ one address within 15 minutes, OrcJo refuses more from it until the 15 minutes a
 | `src/web.odin` | Server, routes and request checks; the only file that uses `core:http/server` |
 | `src/web_pages.odin` | The pages, as HTML |
 | `src/web_history.odin`, `src/web_charts.odin` | The pages about the past, and their charts |
+| `src/web_config.odin` | The Configuration pages |
+| `src/config_edit.odin` | Changes, checks and saves `orcjo.ini`, and keeps its versions |
 | `src/history.odin` | Writes down what happens to each job |
 | `src/metrics.odin` | Counters, and `/metrics` |
 | `src/auth.odin` | Accounts, sessions, setup |

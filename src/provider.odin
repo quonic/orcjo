@@ -78,6 +78,9 @@ Provider_Type :: struct {
 	// shared_kernel: machines are containers on the host's kernel, a weaker wall than a VM. The
 	// config then only accepts Linux pools that name the repositories they trust.
 	shared_kernel:   bool,
+	// fields: the settings open reads, besides type, for the web interface's form and for warnings
+	// about settings that don't exist.
+	fields:          []Config_Field,
 
 	// open reads the provider's config section and returns its state (allocated with
 	// context.allocator, kept for the life of the process). It must not contact the platform.

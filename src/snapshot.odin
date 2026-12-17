@@ -12,8 +12,9 @@ import "core:sync"
 import "core:time"
 
 Shared_Snapshot :: struct {
-	mu:            sync.Mutex, // guards cur: hold it while reading what cur points to
+	mu:            sync.Mutex, // guards cur and restart_at: hold it while reading what cur points to
 	cur:           ^Snapshot, // nil until the first tick ends
+	restart_at:    time.Time, // when the web interface asked for a restart ({} if it has not)
 	started:       time.Time,
 	poll_interval: int, // seconds
 	forgejo_url:   string, // without a / at the end

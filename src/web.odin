@@ -13,11 +13,13 @@ import "core:fmt"
 import "core:hash"
 import "core:log"
 import "core:net"
+import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import "core:unicode/utf8"
 import http "core:http/server"
 
 Web :: struct {
@@ -25,6 +27,7 @@ Web :: struct {
 	auth:   Auth, // its database also has the history
 	shared: ^Shared_Snapshot,
 	history: ^History, // only for its metrics; nil if there is none
+	file:   ^Config_File,
 	zone:   Zone, // the time zone of the last request
 	router: http.Router,
 	server: http.Server,
@@ -50,6 +53,10 @@ web_start :: proc(d: ^Daemon) {
 		log.errorf("history: %s; going on without a job history", err)
 	}
 	w.history = d.history
+	w.file = &d.file
+	if err = config_note_version(w.auth.db, d.file.text, "", unix_now()); err != "" {
+		log.errorf("web: remembering this version of the configuration: %s", err)
+	}
 	if w.auth.setup_code != "" {
 		log.warnf("web: to make an account, open %s/setup and enter the setup code %s", web_address(w.cfg), w.auth.setup_code)
 	}
@@ -77,7 +84,7 @@ web_make :: proc(cfg: Web_Config, shared: ^Shared_Snapshot) -> (w: ^Web, err: st
 		port         = cfg.listen.port,
 		thread_count = 1,
 		handlers     = handlers,
-		body_limits  = {max_size = 16 * 1024},
+		body_limits  = {max_size = 2 * CONFIG_MAX}, // url-encoded, a configuration grows
 	})
 	return w, ""
 }
@@ -150,6 +157,15 @@ web_routes :: proc(w: ^Web) {
 	user_page(r, "/jobs", jobs_page)
 	user_page(r, "/jobs/:id", job_page)
 	user_page(r, "/stats", stats_page)
+	user_page(r, "/config", config_page)
+	user_page(r, "/config/edit", config_edit_page)
+	user_page(r, "/config/add", config_add_page)
+	user_form(r, "/config/edit", config_edit_submit)
+	user_page(r, "/config/file", config_file_page)
+	user_page(r, "/config/version/:id", config_version_page)
+	user_form(r, "/config/review", config_review_submit)
+	user_form(r, "/config/save", config_save_submit)
+	user_form(r, "/config/restart", config_restart_submit)
 	user_page(r, "/account", account_page)
 	user_form(r, "/account/password", password_submit)
 	user_form(r, "/logout", logout_submit)
@@ -426,6 +442,189 @@ history_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request, page: Page, err: string) 
 		return
 	}
 	live_page(ctx, rq, page)
+}
+
+// ---- configuration ----
+
+@(private = "file")
+env :: proc(key: string) -> string {
+	return os.get_env(key, context.temp_allocator)
+}
+
+@(private = "file")
+send_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request, page: Page, problem := "") {
+	respond_page(ctx, render_page(rq.session.user, page), problem)
+}
+
+@(private = "file")
+config_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	versions, err := config_versions(rq.w.auth.db, 20)
+	if err != "" {
+		log.errorf("web: reading the configuration's versions: %s", err)
+	}
+	note: string
+	{
+		sync.guard(&rq.w.shared.mu)
+		note = restart_note(rq.w.shared)
+	}
+	live_page(ctx, rq, config_view(config_state(rq.w.file), note, versions, env, request_zone(ctx, rq.w)))
+}
+
+@(private = "file")
+send_form :: proc(ctx: ^http.Ctx, rq: ^Web_Request, c: Config_State, f: Config_Form) {
+	page, ok := form_view(c, f)
+	if !ok {
+		respond_text(ctx, .Not_Found, "The configuration has no such section.\n")
+		return
+	}
+	send_page(ctx, rq, page, f.problem)
+}
+
+@(private = "file")
+config_edit_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	send_form(ctx, rq, config_state(rq.w.file), {section = http.query_get(ctx, "section")})
+}
+
+@(private = "file")
+config_add_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	section := "provider." if http.query_get(ctx, "kind") == "provider" else "pool."
+	send_form(ctx, rq, config_state(rq.w.file), {section = section, adding = true, type = http.query_get(ctx, "type")})
+}
+
+@(private = "file")
+config_edit_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	c := config_state(rq.w.file)
+	f := Config_Form{section = rq.form["section"], adding = rq.form["adding"] != "", name = rq.form["name"], type = rq.form["type"], sent = rq.form}
+	text: string
+	if text, f.problem = form_apply(c, f); f.problem == "" && rq.form["remove"] == "" {
+		if _, err := config_try(text, env); err != "" {
+			f.problem = fmt.tprintf("OrcJo could not start with this: %s", err)
+		}
+	}
+	if f.problem != "" {
+		send_form(ctx, rq, c, f)
+		return
+	}
+	send_review(ctx, rq, c, {text = text, title = "Review the change"})
+}
+
+@(private = "file")
+config_file_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	c := config_state(rq.w.file)
+	send_page(ctx, rq, file_view(c, c.text, c.read_err))
+}
+
+@(private = "file")
+config_review_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	c := config_state(rq.w.file)
+	text := normal_text(rq.form["text"])
+	problem := config_text_problem(text)
+	if problem == "" {
+		if _, err := config_try(text, env); err != "" {
+			problem = fmt.tprintf("OrcJo could not start with this: %s", err)
+		}
+	}
+	if problem != "" {
+		send_page(ctx, rq, file_view(c, text, problem), problem)
+		return
+	}
+	send_review(ctx, rq, c, {text = text, title = "Review the change"})
+}
+
+config_text_problem :: proc(text: string) -> string {
+	if len(text) > CONFIG_MAX {
+		return "That is too large for a configuration."
+	}
+	if strings.contains(text, "\x00") || !utf8.valid_string(text) {
+		return "That is not text."
+	}
+	return ""
+}
+
+@(private = "file")
+send_review :: proc(ctx: ^http.Ctx, rq: ^Web_Request, c: Config_State, r: Config_Review) {
+	page: Page
+	{
+		sync.guard(&rq.w.shared.mu)
+		page = review_view(c, r, rq.w.shared, env)
+	}
+	send_page(ctx, rq, page, r.problem)
+}
+
+@(private = "file")
+config_version_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	id, _ := strconv.parse_i64(http.route_param(ctx, "id"), 10)
+	v, found, err := config_version(rq.w.auth.db, id)
+	if err != "" {
+		log.errorf("web: reading a version of the configuration: %s", err)
+	}
+	if !found {
+		respond_text(ctx, .Not_Found, "There is no such version.\n")
+		return
+	}
+	send_review(ctx, rq, config_state(rq.w.file), {text = v.text, title = version_title(v, request_zone(ctx, rq.w))})
+}
+
+// config_save_submit trusts nothing from the review page: it checks the text again, and that the
+// file is still the one that was compared with.
+@(private = "file")
+config_save_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	w := rq.w
+	c := config_state(w.file)
+	text := normal_text(rq.form["text"])
+	problem := config_text_problem(text)
+	if problem == "" {
+		if _, err := config_try(text, env); err != "" {
+			problem = fmt.tprintf("OrcJo could not start with this: %s", err)
+		}
+	}
+	switch {
+	case problem != "":
+	case c.read_err != "" || rq.form["base"] != text_id(c.text):
+		problem = "The file was changed in the meantime. See below what your version changes now."
+	case config_needs_password(c.text, text):
+		problem = confirm_password(&w.auth, rq.session, client_address(ctx), rq.form["password"], unix_now())
+	}
+	if problem == "" && text != c.text {
+		if problem = config_save(w.file.path, c.text, text); problem != "" {
+			log.errorf("web: %s", problem)
+		}
+	}
+	if problem != "" {
+		send_review(ctx, rq, c, {text = text, title = "Review the change", problem = problem})
+		return
+	}
+	log.infof("web: %q changed the configuration from %s", rq.session.user, client_address(ctx))
+	// First what was there, in case it was changed on the server since the start.
+	err := config_note_version(w.auth.db, c.text, "", unix_now())
+	if err == "" {
+		err = config_note_version(w.auth.db, text, rq.session.user, unix_now())
+	}
+	if err != "" {
+		log.errorf("web: remembering this version of the configuration: %s", err)
+	}
+	restart(w)
+	redirect(ctx, "/config")
+}
+
+@(private = "file")
+config_restart_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	// With a mistake in the file OrcJo would end and not come back.
+	if c := config_state(rq.w.file); c.read_err == "" {
+		if _, err := config_try(c.text, env); err == "" {
+			log.infof("web: %q asked for a restart from %s", rq.session.user, client_address(ctx))
+			restart(rq.w)
+		}
+	}
+	redirect(ctx, "/config")
+}
+
+@(private = "file")
+restart :: proc(w: ^Web) {
+	if w.file.supervised {
+		sync.guard(&w.shared.mu)
+		restart_request(w.shared)
+	}
 }
 
 // live_page sends a page that keeps itself up to date: htmx asks for the same address again and
