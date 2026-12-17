@@ -82,11 +82,11 @@ test_pool_matching :: proc(t: ^testing.T) {
 @(test)
 test_merge_jobs :: proc(t: ^testing.T) {
 	jobs := merge_jobs({
-		{scope = "admin", ok = true, jobs = {{id = 1, handle = "A-1", status = "waiting"}, {id = 2, handle = "b-2", status = "waiting"}, {id = 3, handle = "c", status = "running"}}},
+		{scope = "admin", ok = true, jobs = {{id = 3, handle = "c", status = "running"}, {id = 2, handle = "b-2", status = "waiting"}, {id = 1, handle = "A-1", status = "waiting"}}}, // newest first, as Forgejo
 		{scope = "repos/q/x", ok = true, jobs = {{id = 1, handle = "a-1", status = "waiting"}}},
 	})
 	testing.expect_value(t, len(jobs), 2) // one entry per job, so it is launched once
-	testing.expect_value(t, jobs[0].key, "a-1")
+	testing.expect_value(t, jobs[0].key, "a-1") // the oldest
 	testing.expect_value(t, len(jobs[0].scopes), 2)
 	testing.expect_value(t, len(jobs[1].scopes), 1)
 }

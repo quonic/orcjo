@@ -138,7 +138,8 @@ Scoped_Job :: struct {
 	scopes:    [dynamic]string,
 }
 
-// merge_jobs makes one entry per waiting job from the per-scope lists, in the order listed.
+// merge_jobs makes one entry per waiting job from the per-scope lists, oldest first. Forgejo lists
+// the newest first, and in that order a steady flow of new jobs keeps the old ones waiting.
 merge_jobs :: proc(lists: []Scope_Jobs) -> []Scoped_Job {
 	out := make([dynamic]Scoped_Job, 0, 16, context.temp_allocator)
 	index := make(map[string]int, 16, context.temp_allocator)
@@ -157,6 +158,7 @@ merge_jobs :: proc(lists: []Scope_Jobs) -> []Scoped_Job {
 			append(&out[i].scopes, sj.scope)
 		}
 	}
+	slice.sort_by(out[:], proc(a, b: Scoped_Job) -> bool {return a.id < b.id})
 	return out[:]
 }
 
