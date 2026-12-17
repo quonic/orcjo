@@ -37,6 +37,7 @@ Menu :: enum {
 	Machines,
 	Jobs,
 	Stats,
+	Config,
 }
 
 @(private = "file")
@@ -46,7 +47,7 @@ Menu_Item :: struct {
 }
 
 @(private = "file", rodata)
-menu_items := [?]Menu_Item{{.Overview, "/", "Overview"}, {.Machines, "/machines", "Machines"}, {.Jobs, "/jobs", "Jobs"}, {.Stats, "/stats", "Statistics"}}
+menu_items := [?]Menu_Item{{.Overview, "/", "Overview"}, {.Machines, "/machines", "Machines"}, {.Jobs, "/jobs", "Jobs"}, {.Stats, "/stats", "Statistics"}, {.Config, "/config", "Configuration"}}
 
 // Page is a page with the menu.
 Page :: struct {
@@ -316,6 +317,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 	}
 	stuck := late(s, now)
 	forgejo_bad := cur.forgejo_checked && cur.forgejo_err != ""
+	if note := restart_note(s); note != "" {
+		html(&b, `<p class="notice" role="status">{}</p>`, note)
+	}
 	if !stuck && down == 0 && failing == 0 && !forgejo_bad {
 		html(&b, `<p class="notice good" role="status">Everything is working.</p>`)
 	}

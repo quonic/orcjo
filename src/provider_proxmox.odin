@@ -286,6 +286,15 @@ truncate :: proc(s: string, n: int) -> string {
 proxmox_provider := Provider_Type {
 	name            = "proxmox",
 	template_syntax = "node:vmid",
+	fields          = {
+		{key = "url", title = "Addresses", required = true, help = "Of the API, such as https://pve1.example.com:8006/. Several with commas between: the next is tried when one does not answer."},
+		{key = "token_id_env", title = "Token ID: environment variable", help = "The name of the variable that holds it (user@realm!tokenname)."},
+		{key = "token_id_file", title = "Token ID: file", help = "Or the path of a file on the server that holds it."},
+		{key = "token_secret_env", title = "Token secret: environment variable", help = "The name of the variable that holds it, never the secret itself."},
+		{key = "token_secret_file", title = "Token secret: file", help = "Or the path of a file on the server that holds it."},
+		{key = "pool", title = "Resource pool", default = "orcjo", help = "The Proxmox resource pool for OrcJo's machines. It must exist."},
+		{key = "resolve", title = "Fixed addresses", help = "For host names that DNS does not know: host:port:address, with commas between."},
+	},
 	open            = pve_open,
 	parse_template  = pve_parse_template,
 	list            = pve_list,

@@ -71,13 +71,11 @@ clock_text :: proc(local_at: i64, seconds := false) -> string {
 	return fmt.tprintf("%02d:%02d:%02d", h, m, s) if seconds else fmt.tprintf("%02d:%02d", h, m)
 }
 
-@(private = "file")
 when_text :: proc(z: Zone, at: i64, seconds := false) -> string {
 	l := local(z, at)
 	return fmt.tprintf("%s, %s", day_text(l), clock_text(l, seconds))
 }
 
-@(private = "file")
 zone_note :: proc(b: ^strings.Builder, z: Zone) {
 	html(b, `<p class="foot">Times are in {}.</p>`, z.name if z.region != nil else "UTC")
 }

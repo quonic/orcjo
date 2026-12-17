@@ -276,6 +276,24 @@ request :: proc(t: ^testing.T, s: ^Test_Server, method, path: string, headers :=
 	return strings.to_string(b)
 }
 
+@(private = "file")
+WEB_TEST_INI :: `[forgejo]
+url = https://git.example.com/
+token_env = ORCJO_TEST_TOKEN
+
+[provider.p]
+type = proxmox
+url = https://a:8006/
+token_id_env = ORCJO_TEST_TOKEN
+token_secret_env = ORCJO_TEST_TOKEN
+
+[pool.a]
+labels = a
+max = 2   ; keep me
+templates = n:1
+boot_timeout = 100
+`
+
 @(test)
 test_web_server :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
@@ -285,6 +303,13 @@ test_web_server :: proc(t: ^testing.T) {
 	shared.started = time.now()
 	s.w, err = web_make({listen = {address = net.IP4_Loopback}, data_dir = ":memory:", metrics_token = "s3cret"}, shared)
 	testing.expect_value(t, err, "")
+	dir, derr := os.make_directory_temp("", "orcjo-test-*", context.allocator)
+	testing.expect(t, derr == nil)
+	defer os.remove_all(dir)
+	os.set_env("ORCJO_TEST_TOKEN", "x") // the web interface checks a configuration with the real environment
+	s.w.file = new(Config_File)
+	s.w.file^ = {path = fmt.aprintf("%s/orcjo.ini", dir), text = strings.clone(WEB_TEST_INI), editable = true, supervised = true}
+	testing.expect(t, os.write_entire_file(s.w.file.path, WEB_TEST_INI) == nil)
 	code := strings.clone(s.w.auth.setup_code)
 	th := thread.create_and_start_with_poly_data(&s, proc(s: ^Test_Server) {
 		lerr := http.listen(&s.w.server)
@@ -302,7 +327,7 @@ test_web_server :: proc(t: ^testing.T) {
 	FORM :: "Content-Type: application/x-www-form-urlencoded\r\n"
 
 	// Signed out: only the front pages and the assets.
-	for path in ([]string{"/", "/machines", "/jobs", "/jobs/1", "/stats", "/account"}) {
+	for path in ([]string{"/", "/machines", "/jobs", "/jobs/1", "/stats", "/config", "/config/file", "/account"}) {
 		r := request(t, &s, "GET", path)
 		has(t, r, "HTTP/1.1 303")
 		has(t, r, "/login")
@@ -310,6 +335,8 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, request(t, &s, "GET", "/", "HX-Request: true\r\n"), "/login")
 	has(t, request(t, &s, "GET", "/", "HX-Request: true\r\n"), "HTTP/1.1 401")
 	has(t, request(t, &s, "POST", "/account/password", FORM, "old=x"), "HTTP/1.1 303")
+	has(t, request(t, &s, "POST", "/config/save", FORM, "text=x"), "/login")
+	has(t, request(t, &s, "POST", "/config/restart", FORM), "/login")
 	has(t, request(t, &s, "POST", "/logout", FORM), "HTTP/1.1 303")
 	has(t, request(t, &s, "GET", "/nothing"), "HTTP/1.1 404")
 	has(t, request(t, &s, "GET", "/static/app.css?v=1"), "immutable")
@@ -355,13 +382,67 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, request(t, &s, "GET", "/jobs/x", cookie), "HTTP/1.1 404")
 	has(t, request(t, &s, "GET", "/stats?range=24h", cookie), "Most jobs at once")
 
+	// The configuration: a form, its review, and saving it.
+	post :: proc(t: ^testing.T, s: ^Test_Server, cookie, path, body: string, loc := #caller_location) -> string {
+		return request(t, s, "POST", path, strings.concatenate({cookie, FORM}, context.temp_allocator), body, loc)
+	}
+	on_disk :: proc(s: ^Test_Server) -> string {
+		text, _ := config_read(s.w.file.path)
+		return text
+	}
+	restart_asked :: proc(s: ^Test_Server) -> bool {
+		sync.guard(&s.w.shared.mu)
+		return s.w.shared.restart_at != {}
+	}
+	has(t, request(t, &s, "GET", "/config", cookie), "/config/edit?section=pool.a")
+	has(t, request(t, &s, "GET", "/config/edit?section=pool.a", cookie), `name="f_max" value="2"`)
+	has(t, request(t, &s, "GET", "/config/edit?section=pool.b", cookie), "HTTP/1.1 404")
+	has(t, request(t, &s, "GET", "/config/add?kind=provider", cookie), "type=libvirt")
+	has(t, request(t, &s, "GET", "/config/file", cookie), "; keep me")
+	r = post(t, &s, cookie, "/config/edit", "section=pool.a&f_max=3")
+	has(t, r, "HTTP/1.1 200")
+	has(t, r, "<del><span>−</span>max = 2   ; keep me</del><ins><span>+</span>max = 3   ; keep me</ins>")
+	has(t, r, `<div class="gap">… </div>`) // the section's header is among the lines shown
+	has(t, post(t, &s, cookie, "/config/edit", "section=pool.a&f_boot_timeout=200"), `<div class="gap">… [pool.a]</div>`)
+	testing.expect(t, !strings.contains(r, "Your password"))
+	has(t, post(t, &s, cookie, "/config/edit", "section=pool.a&f_max=many"), "HTTP/1.1 422")
+	has(t, post(t, &s, cookie, "/config/edit", "section=pool.a%0A%5Bweb%5D&f_max=3"), "HTTP/1.1 404")
+	testing.expect_value(t, on_disk(&s), WEB_TEST_INI)
+
+	save :: proc(base, text: string, password := "") -> string {
+		return fmt.tprintf("base=%s&text=%s&password=%s", text_id(base), url_escape_string(text), url_escape_string(password))
+	}
+	three := ini_set(WEB_TEST_INI, "pool.a", "max", "3")
+	has(t, post(t, &s, cookie, "/config/save", save("another", three)), "changed in the meantime")
+	has(t, post(t, &s, cookie, "/config/save", save(WEB_TEST_INI, ini_set(WEB_TEST_INI, "pool.a", "max", "-1"))), "HTTP/1.1 422")
+	evil := ini_set(WEB_TEST_INI, "forgejo", "url", "https://evil.test/")
+	has(t, post(t, &s, cookie, "/config/review", fmt.tprintf("text=%s", url_escape_string(evil))), "Your password")
+	has(t, post(t, &s, cookie, "/config/save", save(WEB_TEST_INI, evil)), "HTTP/1.1 422")
+	has(t, post(t, &s, cookie, "/config/save", save(WEB_TEST_INI, evil, "wrong")), "HTTP/1.1 422")
+	has(t, request(t, &s, "POST", "/config/save", strings.concatenate({cookie, FORM, "Origin: https://evil.test\r\n"}, context.temp_allocator), save(WEB_TEST_INI, three)), "HTTP/1.1 403")
+	testing.expect_value(t, on_disk(&s), WEB_TEST_INI)
+	testing.expect(t, !restart_asked(&s))
+
+	has(t, post(t, &s, cookie, "/config/save", save(WEB_TEST_INI, three)), "HTTP/1.1 303")
+	testing.expect_value(t, on_disk(&s), three)
+	testing.expect(t, restart_asked(&s))
+	has(t, request(t, &s, "GET", "/config", cookie), "OrcJo is restarting")
+	has(t, request(t, &s, "GET", "/", cookie), "has just started")
+	old, _ := config_read(fmt.tprintf("%s.old", s.w.file.path))
+	testing.expect_value(t, old, WEB_TEST_INI)
+	has(t, request(t, &s, "GET", "/config/version/1", cookie), "max = 2   ; keep me</ins>") // going back
+	has(t, request(t, &s, "GET", "/config/version/9", cookie), "HTTP/1.1 404")
+	moved := ini_set(three, "forgejo", "url", "https://new.example.com/")
+	has(t, post(t, &s, cookie, "/config/save", save(three, moved, "a long enough!")), "HTTP/1.1 303")
+	testing.expect_value(t, on_disk(&s), moved)
+
 	// The metrics.
 	has(t, request(t, &s, "GET", "/metrics"), "HTTP/1.1 401")
 	has(t, request(t, &s, "GET", "/metrics", "Authorization: Bearer wrong\r\n"), "HTTP/1.1 401")
 	has(t, request(t, &s, "GET", "/metrics", "Authorization: Bearer s3cret\r\n"), "orcjo_start_time_seconds")
 	has(t, request(t, &s, "GET", "/metrics", cookie), "version=0.0.4")
 	has(t, request(t, &s, "POST", "/account/password", strings.concatenate({cookie, FORM}, context.temp_allocator), "old=x&password=y&repeated=y"), "current password is wrong")
-	has(t, request(t, &s, "POST", "/login", FORM, strings.repeat("x", 20_000, context.temp_allocator)), "HTTP/1.1 413")
+	has(t, request(t, &s, "POST", "/login", FORM, strings.repeat("x", 2 * CONFIG_MAX + 1, context.temp_allocator)), "HTTP/1.1 413")
 	has(t, request(t, &s, "POST", "/logout", cookie), "/login")
 	has(t, request(t, &s, "GET", "/", cookie), "/login")
 

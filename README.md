@@ -38,7 +38,8 @@ cp orcjo.example.ini orcjo.ini   # then edit
 ```
 
 Secrets come from environment variables or files named in the config, never from the config
-itself. `deploy/orcjo.service` is a systemd unit.
+itself. `deploy/orcjo.service` is a systemd unit, and `deploy/install.sh` installs or updates
+OrcJo on a server over SSH.
 
 Requirements:
 
@@ -57,7 +58,8 @@ Requirements:
 ## Web interface
 
 With a `[web]` section in the config, OrcJo serves pages that show its health, pools, waiting jobs
-and machines, a history of jobs with statistics, and `/metrics` for Prometheus.
+and machines, a history of jobs with statistics, and `/metrics` for Prometheus. You can change the
+configuration there too.
 [docs/web.md](docs/web.md) explains how to set it up.
 
 ## How OrcJo tracks VMs

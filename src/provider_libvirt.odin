@@ -27,6 +27,12 @@ import "core:unicode/utf8"
 libvirt_provider := Provider_Type {
 	name            = "libvirt",
 	template_syntax = "a domain name",
+	fields          = {
+		{key = "url", title = "Address", required = true, help = "Such as ssh://host/run/user/1001/libvirt/libvirt-sock or unix:///path/to/libvirt-sock"},
+		SSH_CONFIG_FIELD,
+		{key = "mode", title = "Mode", default = "session", options = {"session", "system"}, help = "A user's own libvirt, or the whole host's."},
+		{key = "storage_pool", title = "Storage pool", default = "orcjo", help = "Where the job machines' disks go."},
+	},
 	open            = lv_open,
 	parse_template  = lv_parse_template,
 	list            = lv_list,

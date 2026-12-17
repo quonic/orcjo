@@ -216,7 +216,7 @@ history_tick :: proc(d: ^Daemon, v: ^Tick_View) {
 	h.failing = err != ""
 }
 
-@(private = "file")
+// write_events empties the batch into the database.
 write_events :: proc(h: ^History) -> (err: string) {
 	batch := h.batch
 	{

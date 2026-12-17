@@ -127,6 +127,27 @@ select, .filters button { font: inherit; height: 38px; padding: 0 10px; color: v
 .facts dd { overflow-wrap: anywhere; }
 h2 + .foot { margin: -10px 0 12px; }
 
+/* Configuration. */
+.form { max-width: 640px; }
+.form h2 { margin-bottom: 14px; }
+.form small { font-weight: 400; }
+.short { max-width: 420px; }
+.short small { font-weight: 400; }
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.buttons button:not(.primary), .notice button { font: inherit; font-weight: 600; padding: 8px 14px; color: var(--ink); background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; }
+.notice form { margin-top: 10px; justify-items: start; }
+.notice ul { padding-left: 20px; }
+.card > .notice { margin-bottom: 14px; }
+.wrap { overflow-wrap: anywhere; }
+.choices { list-style: none; display: grid; gap: 8px; margin-top: 10px; }
+textarea { width: 100%; font: 13px/1.5 ui-monospace, "Cascadia Mono", Menlo, monospace; padding: 10px; color: var(--ink); background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; resize: vertical; tab-size: 4; }
+.diff { font: 13px/1.55 ui-monospace, "Cascadia Mono", Menlo, monospace; white-space: pre; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 16px; padding: 6px 0; }
+.diff > * { display: block; width: max-content; min-width: 100%; padding: 0 12px; text-decoration: none; }
+.diff span { display: inline-block; width: 18px; user-select: none; }
+.diff del { background: color-mix(in srgb, var(--critical) 16%, var(--surface)); }
+.diff ins { background: color-mix(in srgb, var(--meter) 18%, var(--surface)); }
+.diff .gap { color: var(--ink-2); }
+
 /* Charts. Their svg is in web_charts.odin. */
 .chart { margin: 0; min-width: 0; }
 .legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 18px; margin-bottom: 10px; font-size: 13px; }

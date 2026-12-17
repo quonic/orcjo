@@ -27,6 +27,13 @@ podman_provider := Provider_Type {
 	name            = "podman",
 	template_syntax = "an image reference",
 	shared_kernel   = true,
+	fields          = {
+		{key = "url", title = "Address", required = true, help = "Such as ssh://host/run/user/1001/podman/podman.sock or unix:///path/to/podman.sock"},
+		SSH_CONFIG_FIELD,
+		{key = "memory", title = "Memory for each container", default = "4g"},
+		{key = "cpus", title = "Processors for each container", default = "2"},
+		{key = "pids", title = "Most processes in a container", default = "4096"},
+	},
 	open            = pod_open,
 	parse_template  = pod_parse_template,
 	list            = pod_list,
