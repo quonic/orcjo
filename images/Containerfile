@@ -9,7 +9,7 @@ ARG RUNNER_SHA256=29c95bf65db9444abdd08851c46c26fd81fc6849033d2b055cadcedb1014c5
 
 # The VM templates' packages, and what the cloud images have but the container images don't.
 RUN set -e; . /etc/os-release; \
-    common="git curl ca-certificates jq bzip2 file less rsync unzip wget zstd"; \
+    common="git curl ca-certificates jq bzip2 file less nodejs rsync unzip wget zstd"; \
     case "$ID" in \
     ubuntu) \
       apt-get update; \
