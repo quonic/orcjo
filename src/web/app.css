@@ -127,6 +127,10 @@ select, .filters button { font: inherit; height: 38px; padding: 0 10px; color: v
 .facts dd { overflow-wrap: anywhere; }
 h2 + .foot { margin: -10px 0 12px; }
 
+button.small { font: inherit; font-size: 13px; padding: 2px 10px; color: var(--ink); background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; }
+td form { display: block; }
+.form > p { margin-bottom: 14px; }
+
 /* Configuration. */
 .form { max-width: 640px; }
 .form h2 { margin-bottom: 14px; }

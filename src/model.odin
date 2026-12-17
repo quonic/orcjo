@@ -174,6 +174,17 @@ find_pools :: proc(pools: []Pool, scopes, runs_on: []string, failing: map[string
 	return out[:]
 }
 
+// not_paused leaves out the pools that are paused.
+not_paused :: proc(pools: []Pool, list: []int, paused: map[string]bool) -> []int {
+	out := make([dynamic]int, 0, len(list), context.temp_allocator)
+	for i in list {
+		if !paused[pools[i].name] {
+			append(&out, i)
+		}
+	}
+	return out[:]
+}
+
 // repo_allowed: whether a pool's repos list covers a repository ("owner/name"; Forgejo ignores
 // case in both). An empty list covers every repository in the pool's scope.
 repo_allowed :: proc(repos: []string, full_name: string) -> bool {
@@ -322,6 +333,7 @@ End_Kind :: enum {
 	Offline,
 	Max_Lifetime,
 	Pool_Gone,
+	Removed, // by someone in the web interface
 }
 
 @(rodata)
@@ -335,6 +347,7 @@ end_kind_names := [End_Kind]string {
 	.Offline      = "offline",
 	.Max_Lifetime = "max_lifetime",
 	.Pool_Gone    = "pool_gone",
+	.Removed      = "removed",
 }
 
 // stuck_reason says why a running job VM should be destroyed, or .None to keep it.

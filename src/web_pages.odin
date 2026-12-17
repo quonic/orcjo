@@ -321,7 +321,7 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		html(&b, `<p class="notice" role="status">{}</p>`, note)
 	}
 	if !stuck && down == 0 && failing == 0 && !forgejo_bad {
-		html(&b, `<p class="notice good" role="status">Everything is working.</p>`)
+		html(&b, `<p class="notice good" role="status">Everything is working{}.</p>`, ", except what is paused" if len(s.paused) > 0 else "")
 	}
 	if stuck {
 		html(&b, `<p class="notice critical" role="alert">OrcJo has not finished a poll for {}, so no job starts. Its log may say why.</p>`, short_duration(seconds_since(cur.at, now)))
@@ -335,6 +335,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		}
 	}
 	for p in cur.pools {
+		if by, paused := s.paused[p.name]; paused {
+			html(&b, `<p class="notice" role="status">{} paused pool {} {} ago. It gets no jobs and keeps no warm machines. {}</p>`, by.user, p.name, short_duration(time.time_to_unix(now) - by.at), fmt.tprintf("%d still at work.", p.jobs + p.starting) if p.jobs + p.starting > 0 else "Nothing is running in it." if p.provider_ok else "")
+		}
 		if p.failing {
 			html(&b, `<p class="notice warning" role="status">A launch in pool {} failed in the last few minutes. Other pools go first for now.</p>`, p.name)
 		}
@@ -360,8 +363,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 
 	// Pools.
 	html(&b, `<section class="card"><h2>Pools</h2><div class="scroll"><table>
-<thead><tr><th>Pool</th><th>In use</th><th>Labels</th><th>Provider</th><th>State</th></tr></thead><tbody>`)
+<thead><tr><th>Pool</th><th>In use</th><th>Labels</th><th>Provider</th><th>State</th><th></th></tr></thead><tbody>`)
 	for p in cur.pools {
+		paused := p.name in s.paused
 		used := p.jobs + p.starting + p.warm
 		html(&b, `<tr><td><strong>{}</strong></td><td>`, p.name)
 		if p.provider_ok {
@@ -379,11 +383,16 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		state: Raw
 		switch {
 		case !p.provider_ok: state = badge(.Critical, "Provider down")
+		case paused: state = badge(.Neutral, "Paused")
 		case p.failing: state = badge(.Warning, "Launch failed")
 		case used >= p.max: state = badge(.Neutral, "Full")
 		case: state = badge(.Good, "Ready")
 		}
-		html(&b, `</td><td>{}</td><td>{}</td></tr>`, p.provider, state)
+		html(
+			&b,
+			`</td><td>{}</td><td>{}</td><td><form method="post" action="/pools/pause"><input type="hidden" name="pool" value="{}"><input type="hidden" name="paused" value="{}"><button class="small" aria-label="{} pool {}">{}</button></form></td></tr>`,
+			p.provider, state, p.name, 0 if paused else 1, "Resume" if paused else "Pause", p.name, "Resume" if paused else "Pause",
+		)
 	}
 	html(&b, `</tbody></table></div></section>`)
 
@@ -410,6 +419,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 			case .Waiting: state = badge(.Neutral, "Waiting")
 			case .Starting: state = badge(.Good, "Starting")
 			case .Retrying: state = badge(.Warning, "Launch failed, trying again")
+			}
+			if j.paused {
+				state = badge(.Neutral, "Waiting: its pool is paused")
 			}
 			html(&b, `</td><td>{}</td></tr>`, state)
 		}
@@ -484,7 +496,7 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		html(&b, `<p class="empty">No machines right now. OrcJo makes one when a job is waiting.</p>`)
 	} else {
 		html(&b, `<div class="scroll"><table>
-<thead><tr><th>Machine</th><th>Pool</th><th>State</th><th>Time</th><th>Job</th><th>Where</th></tr></thead><tbody>`)
+<thead><tr><th>Machine</th><th>Pool</th><th>State</th><th>Time</th><th>Job</th><th>Where</th><th></th></tr></thead><tbody>`)
 		for m in cur.machines {
 			html(&b, `<tr><td>`)
 			if m.id != "" {
@@ -500,6 +512,11 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 			case .Warming: state = badge(.Neutral, "Getting warm")
 			case .Stopped: state = badge(.Neutral, "Finished")
 			}
+			key := fmt.tprintf("%s/%s", m.provider, m.id)
+			order, leaving := s.removals[key]
+			if leaving = leaving && order.handle == m.handle; leaving {
+				state = badge(.Neutral, "Being removed")
+			}
 			html(&b, `</td><td>{}</td><td>{}</td><td>{}</td><td>`, m.pool, state, short_duration(m.seconds) if m.id != "" && m.state != .Stopped else "")
 			if m.repo != "" {
 				link(&b, fmt.tprintf("%s/%s/actions", s.forgejo_url, m.repo), m.repo)
@@ -507,11 +524,58 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 			if m.job_id != 0 {
 				html(&b, ` <small>job {}</small>`, m.job_id)
 			}
-			html(&b, `</td><td>{}{}</td></tr>`, m.provider, fmt.tprintf(", %s", m.node) if m.node != "" else "")
+			html(&b, `</td><td>{}{}</td><td>`, m.provider, fmt.tprintf(", %s", m.node) if m.node != "" else "")
+			if removable(m) && !leaving {
+				html(&b, `<a href="/machines/remove?machine={}&amp;job={}" aria-label="Remove machine {}">Remove</a>`, url_escape_string(key), url_escape_string(m.handle), m.id)
+			}
+			html(&b, `</td></tr>`)
 		}
 		html(&b, `</tbody></table></div>`)
 	}
 	html(&b, `</section>`)
 	footer(&b, s, now)
 	return strings.to_string(b)
+}
+
+// removable: not while a launch or a refill is still working on it; that ends by itself.
+@(private = "file")
+removable :: proc(m: Machine_View) -> bool {
+	return m.id != "" && (m.state == .Running || m.state == .Warm)
+}
+
+// removable_machine finds a machine by its key and its job's handle ("" for a warm one). The
+// caller holds s.mu.
+removable_machine :: proc(s: ^Shared_Snapshot, key, handle: string) -> (m: Machine_View, ok: bool) {
+	if s.cur == nil {
+		return
+	}
+	for v in s.cur.machines {
+		if removable(v) && v.handle == handle && fmt.tprintf("%s/%s", v.provider, v.id) == key {
+			return v, true
+		}
+	}
+	return
+}
+
+// removal_view asks whether to remove a machine. The caller holds s.mu.
+removal_view :: proc(s: ^Shared_Snapshot, key, handle: string) -> (page: Page, ok: bool) {
+	m := removable_machine(s, key, handle) or_return
+	b := page_builder()
+	html(&b, `<section class="card form"><h2>Remove machine {}?</h2>`, m.id)
+	_, paused := s.paused[m.pool]
+	switch {
+	case m.state == .Warm:
+		html(&b, `<p>It is a warm machine of pool {}, waiting for a job.{}</p>`, m.pool, "" if paused else " OrcJo makes a new one in its place.")
+	case m.waiting:
+		html(&b, `<p>It is of pool {} and has not started its job yet. The job stays waiting, and OrcJo makes a new machine for it{}.</p>`, m.pool, ", but not in this pool while it is paused" if paused else "")
+	case:
+		html(&b, `<p class="notice warning" role="status">It has been running a job of pool {} for {}. The job is cut off, and it does not start again by itself.</p>`, m.pool, short_duration(m.seconds))
+		html(&b, `<p>If you only want to stop the job, cancel it in Forgejo: OrcJo then removes the machine by itself.</p><p>`)
+		if m.repo != "" {
+			link(&b, fmt.tprintf("%s/%s/actions", s.forgejo_url, m.repo), fmt.tprintf("Actions of %s", m.repo))
+		}
+		html(&b, `</p>`)
+	}
+	html(&b, `<form method="post" action="/machines/remove"><input type="hidden" name="machine" value="{}"><input type="hidden" name="job" value="{}"><div class="buttons"><button class="primary">Remove it</button><a href="/machines">Keep it</a></div></form></section>`, key, handle)
+	return Page{menu = .Machines, title = "Machines", fixed = `<p class="back"><a href="/machines">Machines</a></p>`, live = strings.to_string(b)}, true
 }

@@ -474,6 +474,95 @@ test_daemon_publishes_snapshots :: proc(t: ^testing.T) {
 	testing.expect(t, s.pools[0].failing)
 }
 
+// A pool paused in the web interface gets no jobs and keeps no warm machines.
+@(test)
+test_daemon_paused_pool :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("paused", 1)
+	d.shared = shared_make(d.cfg)
+	db, err := db_open(":memory:")
+	testing.expect_value(t, err, "")
+	defer db_close(&db)
+	tick(d) // a warm machine
+	testing.expect_value(t, len(f.machines), 1)
+
+	testing.expect_value(t, pause_set(db, d.shared, "lin", "jo", true, 5), "")
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, handle = "p-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, len(f.machines), 0)
+	testing.expect_value(t, f.creates, 1)
+	testing.expect(t, d.shared.cur.jobs[0].paused && d.shared.cur.jobs[0].state == .Waiting)
+
+	// With another pool for the label, the job goes there.
+	f2 := add_provider(d, nil)
+	d.cfg.pools[1].warm = 0
+	tick(d)
+	testing.expect_value(t, f.creates, 1)
+	testing.expect_value(t, f2.creates, 1)
+
+	testing.expect_value(t, pause_set(db, d.shared, "lin", "jo", false, 6), "")
+	tick(d)
+	testing.expect_value(t, f.creates, 2) // warm again
+	testing.expect_value(t, len(d.shared.paused), 0)
+
+	// Pauses outlive a restart, but not their pool.
+	pause_set(db, d.shared, "lin", "jo", true, 7)
+	pause_set(db, d.shared, "lin", "al", true, 8) // already paused
+	pause_set(db, d.shared, "more", "jo", true, 7)
+	again := shared_make(d.cfg)
+	{
+		context.logger = log.nil_logger()
+		testing.expect_value(t, pauses_load(db, again, d.cfg.pools[:1]), "")
+	}
+	testing.expect(t, len(again.paused) == 1 && again.paused["lin"] == Pause{user = "jo", at = 7})
+	n, _ := db_int(db, "SELECT count(*) FROM paused_pools")
+	testing.expect_value(t, n, 1)
+}
+
+// Machines removed in the web interface.
+@(test)
+test_daemon_removes_machines_on_request :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("remove", 0)
+	d.shared = shared_make(d.cfg)
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, handle = "r-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	clear(&fj_fake.jobs)
+	fj_fake.runners[0].status = "active"
+	tick(d)
+	m := d.shared.cur.machines[0]
+	testing.expect(t, m.state == .Running && m.handle == "r-1" && !m.waiting)
+
+	// The id belongs to another machine than the one meant: leave it.
+	removal_ask(d.shared, "fk/m1", "r-0", "jo")
+	removal_ask(d.shared, "fk/m9", "r-1", "jo")
+	tick(d)
+	testing.expect(t, len(f.machines) == 1 && len(d.shared.removals) == 0)
+
+	// The provider does not answer: the removal waits for it.
+	removal_ask(d.shared, "fk/m1", "r-1", "jo")
+	removal_ask(d.shared, "fk/m1", "r-1", "jo") // twice is once
+	f.fail_list = true
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	testing.expect(t, len(f.machines) == 1 && len(d.shared.removals) == 1)
+	f.fail_list = false
+	tick(d)
+	testing.expect(t, len(f.machines) == 0 && len(d.shared.removals) == 0 && len(d.shared.cur.machines) == 0)
+	testing.expect(t, len(fj_fake.deleted) == 1, "its runner goes too")
+
+	// A warm machine is replaced.
+	d.cfg.pools[0].warm = 1
+	tick(d)
+	id := strings.clone(f.machines[0].id)
+	removal_ask(d.shared, fmt.tprintf("fk/%s", id), "", "jo")
+	tick(d)
+	testing.expect(t, len(f.machines) == 1 && f.machines[0].id != id)
+	testing.expect_value(t, len(d.shared.removals), 0)
+}
+
 // A restart asked for in the web interface waits for launches, and starts none.
 @(test)
 test_daemon_restart_waits_for_launches :: proc(t: ^testing.T) {

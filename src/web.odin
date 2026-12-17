@@ -57,6 +57,9 @@ web_start :: proc(d: ^Daemon) {
 	if err = config_note_version(w.auth.db, d.file.text, "", unix_now()); err != "" {
 		log.errorf("web: remembering this version of the configuration: %s", err)
 	}
+	if err = pauses_load(w.auth.db, w.shared, d.cfg.pools); err != "" {
+		log.errorf("web: reading which pools are paused: %s", err)
+	}
 	if w.auth.setup_code != "" {
 		log.warnf("web: to make an account, open %s/setup and enter the setup code %s", web_address(w.cfg), w.auth.setup_code)
 	}
@@ -154,6 +157,9 @@ web_routes :: proc(w: ^Web) {
 	// Signed-in users.
 	user_page(r, "/", overview_page)
 	user_page(r, "/machines", machines_page)
+	user_page(r, "/machines/remove", machine_remove_page)
+	user_form(r, "/machines/remove", machine_remove_submit)
+	user_form(r, "/pools/pause", pool_pause_submit)
 	user_page(r, "/jobs", jobs_page)
 	user_page(r, "/jobs/:id", job_page)
 	user_page(r, "/stats", stats_page)
@@ -401,6 +407,60 @@ machines_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 		live = render_machines(rq.w.shared, time.now())
 	}
 	live_page(ctx, rq, {menu = .Machines, title = "Machines", path = "/machines", live = live})
+}
+
+@(private = "file")
+machine_remove_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	key, handle := http.query_get(ctx, "machine"), http.query_get(ctx, "job")
+	page: Page
+	found: bool
+	{
+		sync.guard(&rq.w.shared.mu)
+		page, found = removal_view(rq.w.shared, key, handle)
+	}
+	if !found { // done in the meantime
+		redirect(ctx, "/machines")
+		return
+	}
+	send_page(ctx, rq, page)
+}
+
+@(private = "file")
+machine_remove_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	s := rq.w.shared
+	key, handle := rq.form["machine"], rq.form["job"]
+	found: bool
+	{
+		sync.guard(&s.mu)
+		_, found = removable_machine(s, key, handle)
+	}
+	if found {
+		log.infof("web: %q removes machine %s from %s", rq.session.user, key, client_address(ctx))
+		removal_ask(s, key, handle, rq.session.user)
+	}
+	redirect(ctx, "/machines")
+}
+
+@(private = "file")
+pool_pause_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	s := rq.w.shared
+	pool, paused := rq.form["pool"], rq.form["paused"] == "1"
+	known: bool
+	{
+		sync.guard(&s.mu)
+		known = s.cur != nil && pool_view(s.cur.pools, pool) != nil
+	}
+	if !known {
+		respond_text(ctx, .Not_Found, "There is no such pool.\n")
+		return
+	}
+	if err := pause_set(rq.w.auth.db, s, pool, rq.session.user, paused, unix_now()); err != "" {
+		log.errorf("web: pausing pool %s: %s", pool, err)
+		respond_text(ctx, .Internal_Server_Error, "The database can't be written. OrcJo's log says why.\n")
+		return
+	}
+	log.infof("web: %q %s pool %s from %s", rq.session.user, "paused" if paused else "resumed", pool, client_address(ctx))
+	redirect(ctx, "/")
 }
 
 @(private = "file")
