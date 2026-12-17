@@ -5,7 +5,7 @@
 # Usage (repo root): spikes/windows-template/build.sh <stage> [NODE] [VMID]
 #   create     unattended install from the ISOs on NODE:local, first-logon setup, guest agent
 #   provision  runepad's toolchain (provision.ps1), forgejo-runner.exe, the OrcJo mailbox task
-#   finalize   shut down, detach the install media, convert to a template
+#   finalize   wait for Windows to settle, shut down, detach the install media, convert to a template
 #   all        the three in order
 #   ssh [cmd]  a shell / a command in the VM
 #
@@ -145,7 +145,25 @@ cmd_provision() {
 	log "provisioned; the mailbox task is waiting in the interactive session"
 }
 
+# settle: wait until Windows has done its one-off work after the installation (component servicing,
+# Defender's first scan). What the template hasn't finished, every job's VM would do again. Some of
+# it starts eight minutes after boot, so quiet counts only after fifteen.
+settle() {
+	log "waiting for Windows to settle (15 min or more)"
+	local deadline=$((SECONDS + 3600))
+	until vm_ssh '
+		function Busy { (Get-Process TiWorker, MsMpEng, mscorsvw -ErrorAction SilentlyContinue | Measure-Object CPU -Sum).Sum }
+		$up = (Get-Counter "\System\System Up Time").CounterSamples[0].CookedValue
+		$a = Busy; Start-Sleep 60; $used = (Busy) - $a
+		if ($up -ge 900 -and $used -ge 0 -and $used -lt 5) { exit 0 } else { exit 1 }' 2>/dev/null; do
+		((SECONDS < deadline)) || die "Windows didn't settle"
+		sleep 15
+	done
+	log "settled"
+}
+
 cmd_finalize() {
+	settle
 	# Clear the bootstrap's log from the template, then shut down cleanly.
 	vm_ssh 'Remove-Item -Force -ErrorAction SilentlyContinue C:\orcjo\bootstrap.log' || true
 	local upid
