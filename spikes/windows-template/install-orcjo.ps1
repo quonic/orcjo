@@ -8,6 +8,18 @@ icacls.exe $Mailbox /inheritance:r /grant 'Administrators:(OI)(CI)F' /grant 'SYS
 if ($LASTEXITCODE -ne 0) { throw "icacls on $Mailbox failed ($LASTEXITCODE)" }
 Add-MpPreference -ExclusionPath $Mailbox, C:\runner -ErrorAction SilentlyContinue
 
+# Windows' own background work, off: a job's VM would start on it within minutes of every boot and
+# throw it away with itself. Automatic Maintenance is the heavy part (component servicing, .NET
+# native images, and Defender scanning what they write: several cores for over five minutes, in the
+# middle of the job). A new template is how these VMs get updates.
+function Set-Dword($Key, $Name, $Value) {
+	if (-not (Test-Path $Key)) { New-Item -Path $Key -Force | Out-Null }
+	Set-ItemProperty -Path $Key -Name $Name -Value $Value -Type DWord
+}
+Set-Dword 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' MaintenanceDisabled 1
+Set-Dword 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' NoAutoUpdate 1
+Set-Dword 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore' AutoDownload 2 # Microsoft Store: never
+
 # runepad's provision.ps1 may have registered its persistent daemon task; OrcJo replaces it.
 Unregister-ScheduledTask -TaskName 'forgejo-runner' -Confirm:$false -ErrorAction SilentlyContinue
 
