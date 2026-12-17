@@ -382,6 +382,8 @@ test_stuck_reason :: proc(t: ^testing.T) {
 	reap(t, p, {uptime = 601, jobs_known = true, job_waiting = true}, .Not_Taken, "not taken")
 	// Job taken and running, quiet or not: the runner is active.
 	keep(t, p, {uptime = 5000, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"})
+	// Running, and the runner out of touch: Forgejo decides when the job has failed.
+	keep(t, p, {uptime = 5000, jobs_known = true, job_running = true, runner_checked = true, runner_found = true, runner_status = "offline"})
 	// Job cancelled before pickup: idle runner with the job gone, reaped after the grace, at any uptime.
 	keep(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = 10 * time.Second})
 	reap(t, p, {uptime = 40, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "idle", idle_for = IDLE_GRACE}, .Idle, "runner idle")

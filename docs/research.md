@@ -48,6 +48,8 @@ Important semantics (from Forgejo docs and the [autoscaling write-up][aahlenst])
 - **Label filter is a superset match:** the `labels` query must contain *every* label in a
   job's `runs-on`, otherwise the job is filtered out. Query with the union of all labels a
   pool offers, then match each job to a pool locally (`job.runs_on ⊆ pool.labels`).
+- **A job stays in the list while it runs**, with `status: running` (seen on 17.0.2), so being
+  listed does not mean that no runner has taken it.
 - **Only "active" jobs are listed** (not jobs blocked by a concurrency group), but
   `status: waiting` does not guarantee the job is ready ([forgejo#10259]). Hence the runner
   must use `--wait`.

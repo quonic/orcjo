@@ -368,12 +368,12 @@ run_tick :: proc(d: ^Daemon) {
 	d.view.scope_jobs = all_jobs
 	d.view.jobs = jobs
 	note_waiting(d, &d.view)
-	waiting := make(map[string]bool, 16, context.temp_allocator) // handles still waiting
+	listed := make(map[string]string, 16, context.temp_allocator) // job handle -> its status in Forgejo's list
 	scope_ok := make(map[string]bool, len(all_jobs), context.temp_allocator)
 	for sj in all_jobs {
 		scope_ok[sj.scope] = sj.ok
 		for j in sj.jobs {
-			waiting[strings.to_lower(j.handle, context.temp_allocator)] = true
+			listed[strings.to_lower(j.handle, context.temp_allocator)] = j.status
 		}
 	}
 
@@ -384,7 +384,7 @@ run_tick :: proc(d: ^Daemon) {
 		if o.handle in inflight {
 			continue
 		}
-		if !reap(d, o, waiting, scope_ok) {
+		if !reap(d, o, listed, scope_ok) {
 			in_use[o.pool] += 1
 		}
 	}
@@ -476,9 +476,10 @@ waiting_jobs :: proc(d: ^Daemon) -> []Scope_Jobs {
 }
 
 // reap destroys a job VM that is done, stuck or too old. Returns true if it was destroyed.
-// waiting holds the handles of jobs no runner has taken yet; scope_ok says which scopes' job
-// lists could be read this tick. The decision itself is stuck_reason's (model.odin).
-reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> bool {
+// listed holds the status of every job in Forgejo's lists, by handle: jobs that wait for a runner,
+// and jobs that are running. scope_ok says which scopes' lists could be read this tick. The
+// decision itself is stuck_reason's (model.odin).
+reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[string]bool) -> bool {
 	p, known := pool_by_name(d.cfg.pools, o.pool)
 	scope := p.scope if known else "admin"
 	key := owned_key(d, o)
@@ -493,8 +494,8 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 	case wanted:
 		kind, reason = .Removed, fmt.tprintf("removed by %s in the web interface", user)
 	case:
-		f := Vm_Facts{uptime = job_age(o, time.time_to_unix(time.now())), jobs_known = scope_ok[scope], job_waiting = o.handle in waiting}
-		// The runner is looked up when its job has left the waiting list (taken, cancelled or
+		f := Vm_Facts{uptime = job_age(o, time.time_to_unix(time.now())), jobs_known = scope_ok[scope], job_waiting = listed[o.handle] == "waiting", job_running = listed[o.handle] == "running"}
+		// The runner is looked up when its job is no longer waiting (taken, cancelled or
 		// done) or when the job list is unknown and the VM is past assign_timeout.
 		if (f.jobs_known && !f.job_waiting) || (!f.jobs_known && f.uptime > i64(p.assign_timeout)) {
 			r, found, err := fj_get_runner(d.fj, scope, o.runner_id)
