@@ -35,6 +35,7 @@ CHECK='test -f /etc/orcjo/template-ready && systemctl is-enabled orcjo-bootstrap
 	{ for t in bzip2 curl file git hostname jq node podman python3 rsync ssh tar unzip wget xz zstd; do
 		command -v $t >/dev/null || { echo "missing: $t"; exit 1; }; done; } &&
 	test -f /var/lib/systemd/linger/runner && grep -q ^runner: /etc/subuid &&
+	systemctl --global is-enabled podman.socket &&
 	/usr/local/bin/forgejo-runner --version && git --version && jq --version && . /etc/os-release && echo "$PRETTY_NAME" && df -h / | tail -1'
 RESET='cloud-init clean --logs --machine-id --seed && rm -f /etc/ssh/ssh_host_* &&
 	{ apt-get clean; dnf clean all; rm -rf /var/cache/pacman/pkg/*; } >/dev/null 2>&1; sync; fstrim -a'
