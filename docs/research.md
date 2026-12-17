@@ -979,3 +979,53 @@ one (a user with many open pipes gets those).
 | `orcjo.service` on Ubuntu 24.04, `virsh` 10.0 | Works in the sandbox; cold job delivered in 10.3 s |
 
 Not tested: `mode = system`, and overflow between providers of different types in one daemon.
+
+## 22. Templates for Ubuntu 26.04 and 26.10, Fedora 45 and Arch (2026-12-16)
+
+`templates/linux/` replaces `spikes/ubuntu-template` and `spikes/libvirt-template`. One cloud-config
+and two build scripts (Proxmox, libvirt) make every distro's template from the distro's own cloud
+image, and `images/Containerfile` makes every distro's container image. The Proxmox build no longer
+needs template 999: it downloads the image on the node.
+
+What each distro needed:
+
+- **Ubuntu 26.04 and 26.10 on Proxmox: a two-minute boot.** PVE's cloud-init data names the NIC
+  `eth0`. The dracut initramfs already has it up as `ens18`, so renaming it fails ("busy"), and
+  `systemd-networkd-wait-online` waits two minutes for an `eth0`. The template boots with
+  `net.ifnames=0`, so the NIC is `eth0` all along. Only the template build's first boot still waits.
+- **Fedora: the guest agent.** SELinux keeps `qemu-ga` out of `/run/orcjo` and from running most
+  commands. Its domain alone is made permissive (`typepermissive virt_qemu_ga_t`), and a drop-in
+  starts it without Fedora's list of allowed commands.
+- **Fedora on libvirt: wrong host name.** With its data in the SMBIOS serial number, cloud-init does
+  everything in its first stage, before D-Bus is up, and `hostnamectl` fails there. `dsmode=net` in
+  the serial number moves the work to the second stage. The first test runs were green all the
+  same, with the template's host name and a failed `cloud-init-main.service`.
+- **Arch: 38 seconds waiting for NTP.** Its image enables `systemd-time-wait-sync`, which is masked
+  now. Its image also has no `hostname` command.
+- **Agent restarts during the build.** The agent may be up before the cloud-config has run, and is
+  restarted by it, which loses a command in progress. The build polls for
+  `/etc/orcjo/template-ready`, the cloud-config's last step, instead of for the agent.
+
+The VM templates now have the same tools as the containers (bzip2, file, rsync, unzip, wget, zstd),
+and a build fails if one is missing.
+
+**Tests.** `distros.yml` in the test repository runs one job per label. It checks the distro, the
+user, the host name, the tools, a git clone over HTTPS and, on VMs, that no systemd unit has failed.
+With one pool per node and distro (`max = 1`, shared labels), three runs at once overflowed across
+all nine production templates on Proxmox. All 27 jobs passed, and so did a run with Ubuntu 26.10 on
+every provider.
+
+| Boot to multi-user, clone | Proxmox | libvirt |
+|---|---|---|
+| Ubuntu 26.04 | 9.3 s | 6.3 s |
+| Ubuntu 26.10 | 9.7 s | 7.4 s |
+| Fedora 45 | 8.6 s | 7.3 s |
+| Arch | 14.5 s | 10.6 s |
+
+**Production** has Ubuntu 26.04 (9121 on pve3, 9122 on pve1, 9123 on pve2), Fedora 45 (9131, 9132,
+9133) and Arch (9141, 9142, 9143), also as libvirt domains and container images on `ama`. Ubuntu
+26.10 has templates (9151 on pve3, and on `ama`) but no pool. The 24.04 pools and templates (9111,
+9112, 9113, and those on `ama`) are deleted.
+
+**Renaming or removing a pool** destroys its running job VMs when OrcJo restarts ("pool no longer
+configured"). Do it when no job is running.

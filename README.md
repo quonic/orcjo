@@ -5,8 +5,8 @@ Forgejo runner orchestration for Proxmox, libvirt and Podman
 OrcJo polls Forgejo for waiting Actions jobs. For each job it registers a single-use
 (ephemeral) runner, clones a VM template on Proxmox VE or a libvirt host, and hands the clone
 the runner token and job details through the QEMU guest agent. The VM runs that one job and
-powers off, and OrcJo then destroys it. Linux and (on Proxmox) Windows Server 2025 templates are
-supported.
+powers off, and OrcJo then destroys it. Linux templates (Ubuntu, Fedora and Arch) and, on Proxmox,
+Windows Server 2025 templates are supported.
 
 Jobs of repositories you trust can also run in containers on a Podman host, which start in
 under a second. [docs/providers.md](docs/providers.md) explains how to set up each provider and
@@ -43,11 +43,11 @@ Requirements:
   configure, start, stop and destroy VMs in the resource pool named in that section (default
   `orcjo`), and use the guest agent.
 - For each provider with `type = libvirt`: a host prepared with `deploy/provider-host.sh`, a
-  template built with `spikes/libvirt-template/build.sh`, and `virsh` and `ssh` where OrcJo runs.
+  template built with `templates/linux/build-libvirt.sh`, and `virsh` and `ssh` where OrcJo runs.
 - For each provider with `type = podman`: a host prepared with `deploy/provider-host.sh`, an image
   built with `images/build.sh`, and `ssh` where OrcJo runs.
-- For Proxmox, VM templates with the OrcJo mailbox bootstrap, made by `spikes/ubuntu-template/build.sh` and
-  `spikes/windows-template/build.sh`.
+- For Proxmox, VM templates with the OrcJo mailbox bootstrap, made by
+  `templates/linux/build-proxmox.sh` and `spikes/windows-template/build.sh`.
 
 ## How OrcJo tracks VMs
 

@@ -1,15 +1,23 @@
 #cloud-config
-# OrcJo Ubuntu 24.04 template build (vendor data). Used once while building the template;
-# the template itself carries no credentials. Job VMs cloned from it run orcjo-bootstrap.service,
+# Build of an OrcJo Linux template: Ubuntu, Fedora or Arch (distro.sh). Used once, while building
+# the template, which carries no credentials. Job VMs cloned from it run orcjo-bootstrap.service,
 # which waits for OrcJo to deliver a runner token and job.json through the QEMU guest agent
 # (agent/file-write into /run/orcjo), runs `forgejo-runner one-job` for that job, and powers off.
 package_update: true
+package_upgrade: true
 packages:
   - qemu-guest-agent
   - git
   - curl
   - ca-certificates
   - jq
+  # As in images/Containerfile.
+  - bzip2
+  - file
+  - rsync
+  - unzip
+  - wget
+  - zstd
 write_files:
   - path: /etc/orcjo/runner-version
     content: "13.3.0\n"
@@ -63,15 +71,52 @@ write_files:
 
       [Install]
       WantedBy=multi-user.target
-  # A clone's first boot runs apt upgrade (PVE's ciupgrade defaults to on), and needrestart then
+  # Ubuntu. A clone's first boot runs apt upgrade (PVE's ciupgrade defaults to on), and needrestart then
   # restarts services. Restarting the bootstrap kills it while it holds a delivered job and wipes
   # /run/orcjo (RuntimeDirectory), so the job is lost (#9).
   - path: /etc/needrestart/conf.d/orcjo.conf
     content: |
       # OrcJo: never restart the job mailbox bootstrap (#9).
       $nrconf{override_rc}{qr(^orcjo-bootstrap\.service$)} = 0;
+  # Ubuntu. PVE's cloud-init names the NIC eth0. From 26.04 on, the initramfs has it up as ens18
+  # by then, renaming it fails, and each boot waits two minutes for an eth0. So keep the kernel's
+  # names, which are eth0 and up.
+  - path: /etc/orcjo/ubuntu-grub.cfg
+    content: |
+      GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT net.ifnames=0"
+  # Fedora. Its agent refuses exec and file writes, and SELinux keeps it out of /run/orcjo. Whoever
+  # can reach the agent owns the VM's disk and memory anyway, so lift both for the agent alone.
+  - path: /etc/orcjo/fedora-agent
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/bin/qemu-ga --method=virtio-serial --path=/dev/virtio-ports/org.qemu.guest_agent.0
 runcmd:
-  - [systemctl, enable, --now, qemu-guest-agent]
+  - - sh
+    - -c
+    - |
+      grep -q '^ID=ubuntu$' /etc/os-release || exit 0
+      install -m 0644 /etc/orcjo/ubuntu-grub.cfg /etc/default/grub.d/60-orcjo.cfg
+      update-grub
+  # Arch's image holds up boot until NTP answers, about 40 seconds in a new clone. The clock comes
+  # from the host, and timesyncd still corrects it.
+  - - sh
+    - -c
+    - |
+      grep -q '^ID=arch$' /etc/os-release || exit 0
+      systemctl mask systemd-time-wait-sync.service
+      pacman -S --noconfirm --needed inetutils   # hostname
+  - - sh
+    - -c
+    - |
+      grep -q '^ID=fedora$' /etc/os-release || exit 0
+      install -D -m 0644 /etc/orcjo/fedora-agent /etc/systemd/system/qemu-guest-agent.service.d/orcjo.conf
+      echo '(typepermissive virt_qemu_ga_t)' > /etc/orcjo/orcjo-agent.cil
+      semodule -i /etc/orcjo/orcjo-agent.cil
+      systemctl daemon-reload
+  # Fedora and Arch start it by a udev rule, and "enable" may have nothing to do.
+  - [systemctl, enable, qemu-guest-agent]
+  - [systemctl, restart, qemu-guest-agent]
   - [curl, -fsSL, --retry, "3", -o, /usr/local/bin/forgejo-runner, "https://code.forgejo.org/forgejo/runner/releases/download/v13.3.0/forgejo-runner-13.3.0-linux-amd64"]
   - [sh, -c, "echo '29c95bf65db9444abdd08851c46c26fd81fc6849033d2b055cadcedb1014c5de  /usr/local/bin/forgejo-runner' | sha256sum -c - && chmod 0755 /usr/local/bin/forgejo-runner"]
   - [useradd, --create-home, --shell, /bin/bash, runner]

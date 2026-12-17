@@ -1,6 +1,6 @@
 #!/bin/bash
 # OrcJo mailbox bootstrap, container edition: the container's entrypoint. The protocol is the one
-# in spikes/ubuntu-template/orcjo-ubuntu-vendor.yml. OrcJo writes:
+# in templates/linux/cloud-config.yml. OrcJo writes:
 #   /run/orcjo/token     the ephemeral runner's token (first)
 #   /run/orcjo/job.json  {"url","uuid","label","labels":[...],"handle"} (last: the trigger)
 # When this script ends the container stops, and OrcJo removes stopped job containers.
