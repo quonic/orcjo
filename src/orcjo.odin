@@ -49,6 +49,9 @@ Daemon :: struct {
 	handed_out:    map[string]time.Time, // warm VM -> when a job took it (main thread only); see tend_warm
 	pool_failed:   map[string]time.Time, // pool -> when a launch on it last failed (guarded by mu; keys are pool names)
 	provider_down: []bool, // whether each provider could not be listed last time (main thread only)
+	provider_ok_at: []time.Time, // when each provider was last listed (main thread only)
+	shared:        ^Shared_Snapshot, // what the web interface shows; nil if it is off
+	view:          Tick_View, // what this tick saw, for shared (main thread only)
 }
 
 machine_key :: proc(d: ^Daemon, provider: int, id: string, allocator := context.temp_allocator) -> string {
@@ -80,6 +83,7 @@ key_drop :: proc(m: ^map[string]$V, key: string) {
 Tick_Provider :: struct {
 	machines: []Machine, // every machine it listed, templates included
 	ok:       bool, // listing worked; if not, its pools neither reap nor launch this tick
+	err:      string, // why not
 	nodes:    Node_Cache,
 }
 
@@ -87,6 +91,7 @@ Scope_Jobs :: struct {
 	scope: string,
 	jobs:  []Fj_Job,
 	ok:    bool, // false if listing failed: then nothing is known about this scope's jobs
+	err:   string, // why it failed
 }
 
 g_logger: log.Logger
@@ -163,6 +168,9 @@ main :: proc() {
 	if !cfg.warm {
 		log.infof("warm VMs are off ([orcjo] warm = off)")
 	}
+	if cfg.web.enabled && !once {
+		web_start(d)
+	}
 	log.infof("orcjo started; polling every %ds", cfg.poll_interval)
 
 	for {
@@ -196,6 +204,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.handed_out = make(map[string]time.Time)
 	d.pool_failed = make(map[string]time.Time)
 	d.provider_down = make([]bool, len(cfg.providers))
+	d.provider_ok_at = make([]time.Time, len(cfg.providers))
 	d.once = once
 	return d
 }
@@ -214,6 +223,12 @@ wait_for_launches :: proc(d: ^Daemon) {
 
 run_tick :: proc(d: ^Daemon) {
 	d.tick += 1
+	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
+	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator)}
+	defer {
+		publish(d, &d.view)
+		d.view = {} // its memory goes with the temp allocator
+	}
 	// Snapshot of in-flight launches (their VMs belong to the launch threads), of backoffs and of
 	// warm VMs being cloned. It is taken before listing VMs, so every VM a launch or refill is
 	// working on is known as such, even if the launch or refill ends before the list comes back:
@@ -254,7 +269,6 @@ run_tick :: proc(d: ^Daemon) {
 	}
 	sync.mutex_unlock(&d.mu)
 
-	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
 	any_ok, all_ok := false, true
 	owned := make([dynamic]Owned_Vm, 0, 8, context.temp_allocator) // job VMs
 	warm_vms := make([dynamic]Owned_Vm, 0, 8, context.temp_allocator)
@@ -266,6 +280,7 @@ run_tick :: proc(d: ^Daemon) {
 				log.errorf("provider %s: listing machines: %s; its pools pause until it answers", pr.name, err)
 			}
 			d.provider_down[pi] = true
+			tp[pi].err = err
 			all_ok = false
 			continue
 		}
@@ -273,6 +288,7 @@ run_tick :: proc(d: ^Daemon) {
 			log.infof("provider %s answers again", pr.name)
 			d.provider_down[pi] = false
 		}
+		d.provider_ok_at[pi] = time.now()
 		tp[pi] = Tick_Provider{machines = machines, ok = true}
 		any_ok = true
 		for m in machines {
@@ -287,6 +303,10 @@ run_tick :: proc(d: ^Daemon) {
 
 	// Waiting jobs, per scope: needed both to spot VMs whose job was never taken and to schedule.
 	all_jobs := waiting_jobs(d)
+	jobs := merge_jobs(all_jobs)
+	d.view.checked = true
+	d.view.scope_jobs = all_jobs
+	d.view.jobs = jobs
 	waiting := make(map[string]bool, 16, context.temp_allocator) // handles still waiting
 	scope_ok := make(map[string]bool, len(all_jobs), context.temp_allocator)
 	for sj in all_jobs {
@@ -341,7 +361,7 @@ run_tick :: proc(d: ^Daemon) {
 		}
 	}
 
-	schedule(d, merge_jobs(all_jobs), inflight, handles, backoff, failing, &in_use, &warm, tp)
+	schedule(d, jobs, inflight, handles, backoff, failing, &in_use, &warm, tp)
 	if !d.once {
 		refill_warm(d, warm, filling, held, &in_use, tp)
 	}
@@ -387,7 +407,7 @@ waiting_jobs :: proc(d: ^Daemon) -> []Scope_Jobs {
 		if err != "" {
 			log.errorf("listing jobs (%s): %s", scope, err)
 		}
-		append(&out, Scope_Jobs{scope = scope, jobs = jobs, ok = err == ""})
+		append(&out, Scope_Jobs{scope = scope, jobs = jobs, ok = err == "", err = err})
 	}
 	return out[:]
 }
@@ -438,6 +458,7 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 	}
 	log.infof("vm %s (pool %s, job %s): %s; destroying", key, o.pool, o.handle, reason)
 	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
+	d.view.destroyed[key] = true
 	key_drop(&d.idle_since, key)
 	if o.runner_id != 0 {
 		if err := fj_delete_runner(d.fj, scope, o.runner_id); err != "" {
@@ -561,6 +582,7 @@ destroy_warm :: proc(d: ^Daemon, o: Owned_Vm, reason: string) {
 	key := owned_key(d, o)
 	log.infof("warm vm %s (pool %s): %s; destroying", key, o.pool, reason)
 	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
+	d.view.destroyed[key] = true
 	key_drop(&d.warm_ready, key)
 }
 

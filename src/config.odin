@@ -5,6 +5,7 @@ package orcjo
 
 import "core:encoding/ini"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -38,6 +39,15 @@ Config :: struct {
 	providers:      []Provider, // sorted by name
 	warm:           bool, // [orcjo] warm = on|off; off sets every pool's warm to 0
 	pools:          []Pool, // sorted by name
+	web:            Web_Config,
+}
+
+// Web_Config: the [web] section. Without `listen` there is no web interface.
+Web_Config :: struct {
+	enabled:  bool,
+	listen:   net.Endpoint,
+	url:      string, // what people open in the browser; https there makes the session cookie https-only
+	data_dir: string, // where the database is
 }
 
 // config_load parses the INI text. Secrets are looked up with getenv (injectable for tests).
@@ -67,6 +77,25 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 	cfg.forgejo_url = strings.clone(get(m, "forgejo", "url"))
 	if cfg.forgejo_url == "" {return {}, "config: [forgejo] url is required"}
 	if cfg.forgejo_token, e = secret(m, "forgejo", "token", getenv); e != "" {return {}, e}
+
+	if listen := get(m, "web", "listen"); listen != "" {
+		ok: bool
+		if cfg.web.listen, ok = net.parse_endpoint(listen); !ok || cfg.web.listen.port == 0 {
+			return {}, fmt.tprintf("config: [web] listen: expected ADDRESS:PORT, got %q", listen)
+		}
+		cfg.web.enabled = true
+		cfg.web.url = strings.clone(strings.trim_right(get(m, "web", "url"), "/"))
+		if cfg.web.url != "" && !strings.has_prefix(cfg.web.url, "https://") && !strings.has_prefix(cfg.web.url, "http://") {
+			return {}, "config: [web] url must start with https:// or http://"
+		}
+		// systemd sets STATE_DIRECTORY for a unit with StateDirectory=.
+		cfg.web.data_dir = strings.clone(get(m, "web", "data_dir", getenv("STATE_DIRECTORY")))
+		if cfg.web.data_dir == "" {
+			return {}, "config: [web] data_dir is required (systemd's StateDirectory= also sets it)"
+		}
+	} else if "web" in m {
+		return {}, "config: [web] listen is required"
+	}
 
 	if "proxmox" in m {
 		return {}, "config: [proxmox] is now [provider.NAME] with type = proxmox (see orcjo.example.ini)"

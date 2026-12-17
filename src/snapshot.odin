@@ -1,0 +1,329 @@
+package orcjo
+
+// What the web interface shows of the daemon. At the end of each tick the main loop copies what
+// it saw into a Snapshot and puts it in Daemon.shared; the web thread reads the latest one. So a
+// page never waits for Forgejo or a provider, and never touches the daemon's own maps.
+
+import "base:runtime"
+import "core:mem/virtual"
+import "core:slice"
+import "core:strings"
+import "core:sync"
+import "core:time"
+
+Shared_Snapshot :: struct {
+	mu:            sync.Mutex, // guards cur: hold it while reading what cur points to
+	cur:           ^Snapshot, // nil until the first tick ends
+	started:       time.Time,
+	poll_interval: int, // seconds
+	forgejo_url:   string, // without a / at the end
+}
+
+// Snapshot and everything in it live in its own arena.
+Snapshot :: struct {
+	arena:           virtual.Arena,
+	at:              time.Time, // when the tick ended
+	took:            time.Duration,
+	forgejo_checked: bool, // false when no provider answered: the tick then ends before it asks Forgejo
+	forgejo_err:     string, // "" if every job list could be read
+	providers:       []Provider_View, // in the order of Config.providers
+	pools:           []Pool_View, // in the order of Config.pools
+	machines:        []Machine_View, // by pool, then state, then key
+	jobs:            []Job_View, // jobs no runner has taken yet
+}
+
+Provider_View :: struct {
+	name, type: string,
+	err:        string, // why it could not be listed, or ""
+	ok_at:      time.Time, // when it last answered ({} if it never has)
+	machines:   int, // OrcJo's machines there
+}
+
+Pool_View :: struct {
+	name, provider: string,
+	provider_ok:    bool, // if not, the counts only cover what OrcJo is making right now
+	os:             Os_Kind,
+	labels:         []string,
+	scope:          string,
+	max:            int,
+	warm_want:      int,
+	jobs:           int, // machines running a job
+	starting:       int, // machines being made, for a job or to keep warm
+	warm:           int, // machines ready and waiting
+	failing:        bool, // a launch failed in the last POOL_FAILED_HOLD
+}
+
+Machine_State :: enum {
+	Running, // has its job
+	Starting, // being made for a job, or being handed one
+	Warm, // waiting for a job
+	Warming, // being made to wait for a job
+	Stopped, // done; the next poll removes it
+}
+
+Machine_View :: struct {
+	id:       string, // "" while the machine does not exist yet
+	provider: string,
+	node:     string,
+	pool:     string,
+	state:    Machine_State,
+	seconds:  i64, // on its job, or up if it has none
+	job_id:   i64, // 0 if unknown
+	repo:     string, // "owner/name", or "" if unknown
+}
+
+Job_State :: enum {
+	Waiting, // for a free slot, or for a provider to answer
+	Starting, // a machine is on its way
+	Retrying, // its last launch failed; another follows after RETRY_BACKOFF
+}
+
+Job_View :: struct {
+	id:      i64,
+	name:    string,
+	url:     string,
+	labels:  []string,
+	state:   Job_State,
+}
+
+// Tick_View collects what run_tick saw, for publish. Everything in it is temp-allocated.
+Tick_View :: struct {
+	start:      time.Time,
+	providers:  []Tick_Provider,
+	checked:    bool, // Forgejo was asked for jobs
+	scope_jobs: []Scope_Jobs,
+	jobs:       []Scoped_Job,
+	destroyed:  map[string]bool, // keys of the machines this tick destroyed
+}
+
+shared_make :: proc(cfg: Config) -> ^Shared_Snapshot {
+	s := new(Shared_Snapshot)
+	s.started = time.now()
+	s.poll_interval = cfg.poll_interval
+	s.forgejo_url = strings.trim_right(cfg.forgejo_url, "/")
+	return s
+}
+
+// publish replaces the shared snapshot with one of this tick. Main thread only.
+publish :: proc(d: ^Daemon, v: ^Tick_View) {
+	if d.shared == nil {
+		return
+	}
+	learn_repo_name(d, v)
+	snap := snapshot_make(d, v)
+	sync.mutex_lock(&d.shared.mu)
+	old := d.shared.cur
+	d.shared.cur = snap
+	sync.mutex_unlock(&d.shared.mu)
+	snapshot_free(old)
+}
+
+snapshot_free :: proc(s: ^Snapshot) {
+	if s != nil {
+		virtual.arena_destroy(&s.arena)
+		free(s)
+	}
+}
+
+// learn_repo_name looks up the name of one repository that has a machine and no known name. One
+// per tick at most, so the pages cost Forgejo next to nothing.
+@(private = "file")
+learn_repo_name :: proc(d: ^Daemon, v: ^Tick_View) {
+	if !v.checked {
+		return
+	}
+	for tp, pi in v.providers {
+		for m in tp.machines {
+			o, ok := parse_owned(m, pi)
+			if !ok || o.repo_id == 0 || o.repo_id in d.repo_names {
+				continue
+			}
+			if name, err := fj_repo_name(d.fj, o.repo_id); err == "" {
+				d.repo_names[o.repo_id] = strings.clone(name)
+			}
+			return
+		}
+	}
+}
+
+@(private = "file")
+snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
+	s := new(Snapshot)
+	a := virtual.arena_allocator(&s.arena)
+	copy_list :: proc(list: []string, a: runtime.Allocator) -> []string {
+		out := make([]string, len(list), a)
+		for l, i in list {
+			out[i] = strings.clone(l, a)
+		}
+		return out
+	}
+
+	s.forgejo_checked = v.checked
+	for sj in v.scope_jobs {
+		if !sj.ok {
+			s.forgejo_err = strings.clone(sj.err, a)
+		}
+	}
+
+	s.providers = make([]Provider_View, len(d.cfg.providers), a)
+	for pr, i in d.cfg.providers {
+		s.providers[i] = Provider_View{name = pr.name, type = pr.type.name, err = strings.clone(v.providers[i].err, a), ok_at = d.provider_ok_at[i]}
+	}
+
+	machines := make([dynamic]Machine_View, 0, 16, a)
+	now := time.now()
+	{
+		// After scheduling, so this includes the launches and refills the tick started.
+		sync.guard(&d.mu)
+
+		claimed := make(map[string]bool, len(d.launching), context.temp_allocator) // machines that launches work on
+		for _, l in d.launching {
+			if l.machine != "" {
+				claimed[l.machine] = true
+			}
+		}
+		shown := make(map[string]bool, len(d.launching), context.temp_allocator) // launches with a machine in the list
+		warming := make(map[string]int, len(d.filling), context.temp_allocator) // pool -> refills with a machine in the list
+		for tp, pi in v.providers {
+			pr := d.cfg.providers[pi]
+			for m in tp.machines {
+				key := machine_key(d, pi, m.id)
+				o, ok := parse_owned(m, pi)
+				if !ok || key in v.destroyed {
+					continue
+				}
+				s.providers[pi].machines += 1
+				mv := Machine_View {
+					id       = strings.clone(o.id, a),
+					provider = pr.name,
+					node     = strings.clone(o.node, a),
+					pool     = strings.clone(o.pool, a),
+					seconds  = job_age(o, time.time_to_unix(now)),
+					job_id   = o.job_id,
+					repo     = strings.clone(d.repo_names[o.repo_id], a),
+				}
+				switch {
+				case !o.warm && o.handle in d.launching:
+					mv.state = .Starting
+					shown[o.handle] = true
+				case key in claimed: // a warm machine a job has just taken
+					mv.state = .Starting
+					for h, l in d.launching {
+						if l.machine == key {
+							shown[h] = true
+						}
+					}
+				case key in d.filling_vms:
+					mv.state = .Warming
+					warming[o.pool] += 1
+				case o.status != "running":
+					mv.state = .Stopped
+				case o.warm:
+					mv.state = .Warm
+				case:
+					mv.state = .Running
+				}
+				append(&machines, mv)
+			}
+		}
+		// Launches and refills whose machine is not in the list (yet).
+		for h, l in d.launching {
+			if h not_in shown {
+				append(&machines, making(d, l.pool, .Starting))
+			}
+		}
+		for pool, n in d.filling {
+			for _ in 0 ..< n - warming[pool] {
+				append(&machines, making(d, pool, .Warming))
+			}
+		}
+
+		s.pools = make([]Pool_View, len(d.cfg.pools), a)
+		for p, i in d.cfg.pools {
+			failed, found := d.pool_failed[p.name]
+			s.pools[i] = Pool_View {
+				name        = p.name,
+				provider    = d.cfg.providers[p.provider].name,
+				provider_ok = v.providers[p.provider].ok,
+				os          = p.os,
+				labels      = p.labels,
+				scope       = p.scope,
+				max         = p.max,
+				warm_want   = p.warm,
+				failing     = found && time.diff(failed, now) < POOL_FAILED_HOLD,
+			}
+		}
+
+		s.jobs = make([]Job_View, len(v.jobs), a)
+		for j, i in v.jobs {
+			state := Job_State.Waiting
+			switch {
+			case j.key in d.launching:
+				state = .Starting
+			case j.key in d.backoff:
+				state = .Retrying
+			case has_machine(v, j.key):
+				state = .Starting // delivered; its runner has yet to take the job
+			}
+			s.jobs[i] = Job_View{id = j.id, name = strings.clone(j.name, a), url = strings.clone(j.html_url, a), labels = copy_list(j.runs_on, a), state = state}
+		}
+	}
+
+	for m in machines {
+		p := pool_view(s.pools, m.pool)
+		if p == nil {
+			continue
+		}
+		switch m.state {
+		case .Running: p.jobs += 1
+		case .Starting, .Warming: p.starting += 1
+		case .Warm: p.warm += 1
+		case .Stopped:
+		}
+	}
+	slice.sort_by(machines[:], proc(a, b: Machine_View) -> bool {
+		if a.pool != b.pool {
+			return a.pool < b.pool
+		}
+		if a.state != b.state {
+			return a.state < b.state
+		}
+		return a.id < b.id
+	})
+	s.machines = machines[:]
+	s.at = now
+	s.took = time.diff(v.start, now)
+	return s
+}
+
+// making is the row of a machine that is being made and is not in its provider's list.
+@(private = "file")
+making :: proc(d: ^Daemon, pool: string, state: Machine_State) -> Machine_View {
+	m := Machine_View{pool = pool, state = state}
+	if p, ok := pool_by_name(d.cfg.pools, pool); ok {
+		m.provider = d.cfg.providers[p.provider].name
+		m.pool = p.name
+	}
+	return m
+}
+
+@(private = "file")
+has_machine :: proc(v: ^Tick_View, handle: string) -> bool {
+	for tp, pi in v.providers {
+		for m in tp.machines {
+			if o, ok := parse_owned(m, pi); ok && !o.warm && o.handle == handle {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+pool_view :: proc(pools: []Pool_View, name: string) -> ^Pool_View {
+	for &p in pools {
+		if p.name == name {
+			return &p
+		}
+	}
+	return nil
+}

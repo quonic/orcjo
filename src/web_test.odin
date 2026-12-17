@@ -1,0 +1,350 @@
+package orcjo
+
+import "base:runtime"
+import "core:fmt"
+import "core:net"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import http "core:http/server"
+
+@(test)
+test_html_escapes_arguments :: proc(t: ^testing.T) {
+	b := strings.builder_make(context.temp_allocator)
+	html(&b, `<a href="{}">{}</a>{}{}`, `"><script>`, `<b>&'{}`, 7, Raw("<br>"))
+	testing.expect_value(t, strings.to_string(b), `<a href="&#34;&gt;&lt;script&gt;">&lt;b&gt;&amp;&#39;{}</a>7<br>`)
+}
+
+@(test)
+test_short_duration :: proc(t: ^testing.T) {
+	testing.expect_value(t, short_duration(-3), "0 s")
+	testing.expect_value(t, short_duration(59), "59 s")
+	testing.expect_value(t, short_duration(3599), "59 min")
+	testing.expect_value(t, short_duration(7500), "2 h 5 min")
+	testing.expect_value(t, short_duration(3 * 86400 + 4 * 3600), "3 d 4 h")
+}
+
+@(test)
+test_same_origin :: proc(t: ^testing.T) {
+	testing.expect(t, same_origin("same-origin", "", "orcjo.example.com"))
+	testing.expect(t, !same_origin("cross-site", "https://orcjo.example.com", "orcjo.example.com"))
+	testing.expect(t, !same_origin("same-site", "", "orcjo.example.com"))
+	testing.expect(t, same_origin("", "http://orcjo.example.com:8080", "orcjo.example.com:8080"))
+	testing.expect(t, !same_origin("", "https://evil.example.com", "orcjo.example.com"))
+	testing.expect(t, !same_origin("", "null", "orcjo.example.com"))
+	testing.expect(t, same_origin("", "", "orcjo.example.com")) // not a browser
+}
+
+@(test)
+test_forwarded_client :: proc(t: ^testing.T) {
+	testing.expect_value(t, forwarded_client("127.0.0.1", true, "203.0.113.9, 198.51.100.7"), "198.51.100.7")
+	testing.expect_value(t, forwarded_client("127.0.0.1", true, "nonsense"), "127.0.0.1")
+	testing.expect_value(t, forwarded_client("127.0.0.1", true, ""), "127.0.0.1")
+	testing.expect_value(t, forwarded_client("192.0.2.4", false, "203.0.113.9"), "192.0.2.4") // not our proxy
+}
+
+@(test)
+test_web_config :: proc(t: ^testing.T) {
+	getenv :: proc(key: string) -> string {return "/var/lib/orcjo" if key == "STATE_DIRECTORY" else "x"}
+	no_state :: proc(key: string) -> string {return "" if key == "STATE_DIRECTORY" else "x"}
+	base := "[forgejo]\nurl = x\ntoken_env = T\n[provider.p]\ntype = proxmox\nurl = https://a:8006/\ntoken_id_env = T\ntoken_secret_env = T\n[pool.a]\nlabels = a\ntemplates = n:1\n"
+	load :: proc(base, web: string, getenv: proc(key: string) -> string) -> (Config, string) {
+		return config_load(strings.concatenate({base, web}, context.temp_allocator), getenv, context.temp_allocator)
+	}
+	cfg, err := load(base, "", getenv)
+	testing.expect_value(t, err, "")
+	testing.expect(t, !cfg.web.enabled)
+	cfg, err = load(base, "[web]\nlisten = 127.0.0.1:8080 ; local\nurl = https://orcjo.example.com/\n", getenv)
+	testing.expect_value(t, err, "")
+	testing.expect(t, cfg.web.enabled && cfg.web.listen.port == 8080 && is_loopback(cfg.web.listen.address))
+	testing.expect_value(t, cfg.web.url, "https://orcjo.example.com")
+	testing.expect_value(t, cfg.web.data_dir, "/var/lib/orcjo")
+	for bad in ([][2]string{{"[web]\nlisten = 8080\n", "ADDRESS:PORT"}, {"[web]\nlisten = 127.0.0.1\n", "ADDRESS:PORT"}, {"[web]\nurl = https://x\n", "listen is required"}, {"[web]\nlisten = 127.0.0.1:80\nurl = x.com\n", "url must start"}}) {
+		_, err = load(base, bad[0], getenv)
+		testing.expectf(t, strings.contains(err, bad[1]), "want %q in %q", bad[1], err)
+	}
+	_, err = load(base, "[web]\nlisten = 127.0.0.1:80\n", no_state)
+	testing.expect(t, strings.contains(err, "data_dir is required"), err)
+}
+
+@(private = "file")
+NOW :: i64(1_800_000_000)
+@(private = "file")
+PW :: "correct horse battery"
+
+@(test)
+test_auth_setup_and_sessions :: proc(t: ^testing.T) {
+	a, err := auth_open(":memory:")
+	testing.expect_value(t, err, "")
+	defer auth_close(&a)
+	testing.expect_value(t, len(a.setup_code), 16)
+
+	_, problem := auth_setup(&a, "c", "wrong", "admin", PW, PW, NOW)
+	testing.expect(t, strings.contains(problem, "setup code"), problem)
+	code := strings.clone(a.setup_code, context.temp_allocator)
+	_, problem = auth_setup(&a, "c", code, "admin", "short", "short", NOW)
+	testing.expect(t, strings.contains(problem, "at least 12"), problem)
+	_, problem = auth_setup(&a, "c", code, "admin", PW, "other", NOW)
+	testing.expect(t, strings.contains(problem, "not the same"), problem)
+	_, problem = auth_setup(&a, "c", code, "<admin>", PW, PW, NOW)
+	testing.expect(t, strings.contains(problem, "user name"), problem)
+	token: string
+	token, problem = auth_setup(&a, "c", code, "admin", PW, PW, NOW)
+	testing.expect_value(t, problem, "")
+	_, problem = auth_setup(&a, "c", code, "second", PW, PW, NOW)
+	testing.expect(t, strings.contains(problem, "already done"), problem) // the code works once
+
+	s, ok := session_find(&a, token, NOW)
+	testing.expect(t, ok && s.user == "admin")
+	_, ok = session_find(&a, "", NOW)
+	testing.expect(t, !ok)
+	_, ok = session_find(&a, s.token_hash, NOW)
+	testing.expect(t, !ok, "what the database holds is no token")
+
+	// In use, a session outlives SESSION_IDLE, but not SESSION_MAX.
+	_, ok = session_find(&a, token, NOW + SESSION_IDLE - 1)
+	testing.expect(t, ok)
+	_, ok = session_find(&a, token, NOW + SESSION_IDLE + 10)
+	testing.expect(t, ok)
+	_, ok = session_find(&a, token, NOW + 2 * SESSION_IDLE + 10)
+	testing.expect(t, !ok, "idle too long")
+
+	_, problem = auth_login(&a, "c", "admin", "wrong", NOW)
+	testing.expect(t, strings.contains(problem, "wrong"), problem)
+	_, problem = auth_login(&a, "c", "nobody", PW, NOW)
+	testing.expect(t, strings.contains(problem, "wrong"), problem)
+	_, problem = auth_login(&a, "c", "admin' OR 1=1 --", PW, NOW)
+	testing.expect(t, strings.contains(problem, "wrong"), problem)
+	other: string
+	other, problem = auth_login(&a, "c", "ADMIN", PW, NOW)
+	testing.expect_value(t, problem, "")
+
+	// A new password ends the other sessions and the old password.
+	problem = change_password(&a, s, "c", "wrong", "another long password", "another long password", NOW)
+	testing.expect(t, strings.contains(problem, "current password"), problem)
+	problem = change_password(&a, s, "c", PW, "another long password", "another long password", NOW)
+	testing.expect_value(t, problem, "")
+	_, ok = session_find(&a, other, NOW)
+	testing.expect(t, !ok)
+	_, ok = session_find(&a, token, NOW)
+	testing.expect(t, ok)
+	_, problem = auth_login(&a, "c", "admin", PW, NOW)
+	testing.expect(t, problem != "")
+
+	testing.expect_value(t, session_end(&a, s), "")
+	_, ok = session_find(&a, token, NOW)
+	testing.expect(t, !ok)
+}
+
+@(test)
+test_auth_limits_failures :: proc(t: ^testing.T) {
+	a, err := auth_open(":memory:")
+	testing.expect_value(t, err, "")
+	defer auth_close(&a)
+	_, problem := auth_setup(&a, "c", a.setup_code, "admin", PW, PW, NOW)
+	testing.expect_value(t, problem, "")
+	for _ in 0 ..< FAILS_MAX {
+		_, problem = auth_login(&a, "bad", "admin", "wrong", NOW)
+		testing.expect(t, strings.contains(problem, "wrong"), problem)
+	}
+	_, problem = auth_login(&a, "bad", "admin", PW, NOW)
+	testing.expect_value(t, problem, BLOCKED_PROBLEM)
+	_, problem = auth_login(&a, "good", "admin", PW, NOW)
+	testing.expect_value(t, problem, "") // others are not locked out
+	_, problem = auth_login(&a, "bad", "admin", PW, NOW + FAILS_WINDOW)
+	testing.expect_value(t, problem, "")
+}
+
+@(test)
+test_auth_survives_restart_and_setup_file :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "orcjo-test-*", context.temp_allocator)
+	testing.expect(t, derr == nil)
+	defer os.remove_all(dir)
+	a, err := auth_open(dir)
+	testing.expect_value(t, err, "")
+	token, problem := auth_setup(&a, "c", a.setup_code, "admin", PW, PW, NOW)
+	testing.expect_value(t, problem, "")
+	auth_close(&a)
+	info, serr := os.stat(fmt.tprintf("%s/orcjo.db", dir), context.temp_allocator)
+	testing.expect(t, serr == nil && info.mode == {.Read_User, .Write_User}, "only the owner may read the database")
+
+	a, err = auth_open(dir)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, a.setup_code, "")
+	_, ok := session_find(&a, token, NOW)
+	testing.expect(t, ok, "sessions survive a restart")
+	auth_close(&a)
+
+	// Lost password: the setup file opens setup once, and resets the account.
+	setup := fmt.tprintf("%s/setup", dir)
+	testing.expect(t, os.write_entire_file(setup, "") == nil)
+	a, err = auth_open(dir)
+	testing.expect_value(t, err, "")
+	testing.expect(t, a.setup_code != "")
+	_, problem = auth_setup(&a, "c", a.setup_code, "admin", "a brand new password", "a brand new password", NOW)
+	testing.expect_value(t, problem, "")
+	testing.expect(t, !os.exists(setup))
+	_, ok = session_find(&a, token, NOW)
+	testing.expect(t, !ok)
+	_, problem = auth_login(&a, "c", "admin", "a brand new password", NOW)
+	testing.expect_value(t, problem, "")
+	auth_close(&a)
+}
+
+// ---- pages ----
+
+@(private = "file")
+test_snapshot :: proc() -> Snapshot {
+	providers := make([]Provider_View, 2, context.temp_allocator)
+	providers[0] = {name = "pve", type = "proxmox", ok_at = time.now(), machines = 3}
+	providers[1] = {name = "box", type = "podman", err = `dial <box>: "refused"`}
+	pools := make([]Pool_View, 2, context.temp_allocator)
+	labels := make([]string, 1, context.temp_allocator)
+	labels[0] = "orcjo-<ubuntu>"
+	pools[0] = {name = "ubuntu", provider = "pve", provider_ok = true, labels = labels, max = 4, warm_want = 1, jobs = 1, starting = 1, warm = 1}
+	pools[1] = {name = "podman", provider = "box", labels = labels, max = 2, failing = true}
+	machines := make([]Machine_View, 5, context.temp_allocator)
+	for s, i in Machine_State {
+		machines[i] = {id = "121", provider = "pve", node = "pve1", pool = "ubuntu", state = s, seconds = 75, job_id = 9, repo = "acme/<app>"}
+	}
+	machines[1].id = ""
+	jobs := make([]Job_View, 3, context.temp_allocator)
+	jobs[0] = {id = 1, name = "<script>alert(1)</script>", url = "https://git.example.com/r/1", labels = labels}
+	jobs[1] = {id = 2, name = "odd", url = "javascript:alert(1)", state = .Retrying}
+	jobs[2] = {id = 3, state = .Starting}
+	return Snapshot{at = time.now(), forgejo_checked = true, providers = providers, pools = pools, machines = machines, jobs = jobs}
+}
+
+@(test)
+test_pages_escape_what_comes_from_outside :: proc(t: ^testing.T) {
+	cur := test_snapshot()
+	s := Shared_Snapshot{cur = &cur, started = time.now(), poll_interval = 5, forgejo_url = "https://git.example.com"}
+	page := strings.concatenate({render_overview(&s, time.now()), render_machines(&s, time.now())}, context.temp_allocator)
+	for bad in ([]string{"<script", "<box>", "<ubuntu>", "<app>", `href="javascript:`}) {
+		testing.expectf(t, !strings.contains(page, bad), "%q is in the page", bad)
+	}
+	for good in ([]string{"&lt;script&gt;alert(1)", "Provider box does not answer", "A launch in pool podman failed", "3 of 4", "Job 3", "1 min", "not known, of 2"}) {
+		testing.expectf(t, strings.contains(page, good), "%q is not in the page", good)
+	}
+	testing.expect(t, !strings.contains(page, "Everything is working"))
+}
+
+@(test)
+test_overview_says_when_orcjo_is_stuck :: proc(t: ^testing.T) {
+	now := time.now()
+	s := Shared_Snapshot{started = now, poll_interval = 5}
+	testing.expect(t, strings.contains(render_overview(&s, now), "has just started"))
+	testing.expect(t, strings.contains(render_overview(&s, time.time_add(now, 2 * time.Minute)), "has not finished its first poll"))
+	cur := Snapshot{at = now, forgejo_checked = true}
+	s.cur = &cur
+	testing.expect(t, strings.contains(render_overview(&s, now), "Everything is working"))
+	testing.expect(t, strings.contains(render_overview(&s, time.time_add(now, 2 * time.Minute)), "has not finished a poll for 2 min"))
+	cur.forgejo_err = "HTTP 500"
+	testing.expect(t, strings.contains(render_overview(&s, now), "cannot read the waiting jobs"))
+}
+
+// ---- the server, over TCP ----
+
+@(private = "file")
+Test_Server :: struct {
+	w:     ^Web,
+	ready: sync.Sema,
+}
+
+@(private = "file")
+request :: proc(t: ^testing.T, s: ^Test_Server, method, path: string, headers := "", body := "", loc := #caller_location) -> string {
+	socket, err := net.dial_tcp(s.w.server.endpoint)
+	testing.expect(t, err == nil, loc = loc)
+	defer net.close(socket)
+	text := fmt.tprintf("%s %s HTTP/1.1\r\nHost: orcjo.test\r\nConnection: close\r\nContent-Length: %d\r\n%s\r\n%s", method, path, len(body), headers, body)
+	net.send_tcp(socket, transmute([]u8)text)
+	b := strings.builder_make(context.temp_allocator)
+	buf: [4096]u8
+	for {
+		n, rerr := net.recv_tcp(socket, buf[:])
+		if n <= 0 || rerr != nil {
+			break
+		}
+		strings.write_bytes(&b, buf[:n])
+	}
+	return strings.to_string(b)
+}
+
+@(test)
+test_web_server :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	s: Test_Server
+	err: string
+	shared := new(Shared_Snapshot)
+	shared.started = time.now()
+	s.w, err = web_make({listen = {address = net.IP4_Loopback}, data_dir = ":memory:"}, shared)
+	testing.expect_value(t, err, "")
+	code := strings.clone(s.w.auth.setup_code)
+	th := thread.create_and_start_with_poly_data(&s, proc(s: ^Test_Server) {
+		lerr := http.listen(&s.w.server)
+		assert(lerr == nil)
+		sync.sema_post(&s.ready)
+		serr := http.serve(&s.w.server)
+		assert(serr == nil)
+		http.server_destroy(&s.w.server)
+	})
+	sync.sema_wait(&s.ready)
+
+	has :: proc(t: ^testing.T, reply, want: string, loc := #caller_location) {
+		testing.expectf(t, strings.contains(reply, want), "want %q in:\n%s", want, reply[:min(len(reply), 900)], loc = loc)
+	}
+	FORM :: "Content-Type: application/x-www-form-urlencoded\r\n"
+
+	// Signed out: only the front pages and the assets.
+	for path in ([]string{"/", "/machines", "/account"}) {
+		r := request(t, &s, "GET", path)
+		has(t, r, "HTTP/1.1 303")
+		has(t, r, "/login")
+	}
+	has(t, request(t, &s, "GET", "/", "HX-Request: true\r\n"), "/login")
+	has(t, request(t, &s, "GET", "/", "HX-Request: true\r\n"), "HTTP/1.1 401")
+	has(t, request(t, &s, "POST", "/account/password", FORM, "old=x"), "HTTP/1.1 303")
+	has(t, request(t, &s, "POST", "/logout", FORM), "HTTP/1.1 303")
+	has(t, request(t, &s, "GET", "/nothing"), "HTTP/1.1 404")
+	has(t, request(t, &s, "GET", "/static/app.css?v=1"), "immutable")
+	has(t, request(t, &s, "GET", "/static/..%2fweb.odin"), "HTTP/1.1 404")
+	has(t, request(t, &s, "GET", "/login"), "/setup")
+	has(t, request(t, &s, "GET", "/setup"), "Content-Security-Policy")
+
+	// Setup signs in.
+	has(t, request(t, &s, "POST", "/setup", FORM, "code=nope&name=admin&password=p&repeated=p"), "HTTP/1.1 422")
+	form := fmt.tprintf("code=%s&name=admin&password=a+long+enough%%21&repeated=a+long+enough%%21", code)
+	has(t, request(t, &s, "POST", "/setup", FORM + "Origin: https://evil.test\r\n", form), "HTTP/1.1 403")
+	r := request(t, &s, "POST", "/setup", FORM + "Origin: http://orcjo.test\r\n", form)
+	has(t, r, "HTTP/1.1 303")
+	has(t, r, "HttpOnly")
+	has(t, request(t, &s, "GET", "/setup"), "/login") // closed now
+
+	// Sign out, then in.
+	r = request(t, &s, "POST", "/login", FORM, "name=admin&password=a+long+enough%21")
+	has(t, r, "HTTP/1.1 303")
+	_, _, rest := strings.partition(r, "orcjo=")
+	token, _, _ := strings.partition(rest, ";")
+	testing.expect_value(t, len(token), 64)
+	cookie := fmt.tprintf("Cookie: orcjo=%s\r\n", token)
+	r = request(t, &s, "GET", "/", cookie)
+	has(t, r, "<!doctype html>")
+	has(t, r, `aria-current="page">Overview`)
+	has(t, r, "has just started")
+	r = request(t, &s, "GET", "/machines", strings.concatenate({cookie, "HX-Request: true\r\n"}, context.temp_allocator))
+	has(t, r, "has just started")
+	testing.expect(t, !strings.contains(r, "<!doctype"), "htmx gets only the live part")
+	has(t, request(t, &s, "GET", "/account", cookie), "Change password")
+	has(t, request(t, &s, "POST", "/account/password", strings.concatenate({cookie, FORM}, context.temp_allocator), "old=x&password=y&repeated=y"), "current password is wrong")
+	has(t, request(t, &s, "POST", "/login", FORM, strings.repeat("x", 20_000, context.temp_allocator)), "HTTP/1.1 413")
+	has(t, request(t, &s, "POST", "/logout", cookie), "/login")
+	has(t, request(t, &s, "GET", "/", cookie), "/login")
+
+	http.shutdown(&s.w.server)
+	thread.join(th)
+	thread.destroy(th)
+	auth_close(&s.w.auth)
+}

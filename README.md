@@ -16,7 +16,12 @@ See [docs/research.md](docs/research.md) for the design research and spike resul
 
 ## Build
 
-Needs the [Odin](https://odin-lang.org/) compiler and libcurl.
+Needs the [Odin](https://odin-lang.org/) compiler, libcurl and SQLite (Fedora: `sqlite-devel`,
+Debian and Ubuntu: `libsqlite3-dev`).
+
+The web interface uses `core:http/server`, which is newer than Odin `dev-2026-12`. Until the next
+release, build with Odin's master branch at commit `534c79eed` or later. `deploy/install.sh` uses
+the compiler that the environment variable `ODIN` names.
 
 ```sh
 mkdir -p build
@@ -49,9 +54,14 @@ Requirements:
 - For Proxmox, VM templates with the OrcJo mailbox bootstrap, made by
   `templates/linux/build-proxmox.sh` and `spikes/windows-template/build.sh`.
 
+## Web interface
+
+With a `[web]` section in the config, OrcJo serves pages that show its health, pools, waiting jobs
+and machines. [docs/web.md](docs/web.md) explains how to set it up.
+
 ## How OrcJo tracks VMs
 
-OrcJo keeps no database. Each job VM carries a tag string, which a provider stores its own way
+OrcJo keeps no database of jobs or VMs (the web interface has one, for its accounts). Each job VM carries a tag string, which a provider stores its own way
 (on Proxmox, as the VM's PVE tags). Job VMs carry
 `orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>`, and its runners
 have the description `orcjo:<job handle>`. Warm VMs carry `orcjo-warm;p-<pool>;t-<template id>`.
