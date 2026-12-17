@@ -76,12 +76,13 @@ pve_make :: proc(urls: []string, token_id, token_secret: string, resolve: []stri
 // pve_fail_over: whether a failed attempt may be repeated on the next endpoint. A 5xx is the
 // node's API failing, and a transport error that sent nothing (no connection, TLS failure) never
 // reached it. Only a GET is repeated after a transport error midway (a timeout, a dropped
-// connection), since the node may have acted on a write.
-pve_fail_over :: proc(method: string, resp: Http_Response, transport_err: string) -> bool {
+// connection), since the node may have acted on a write. A ping of a guest agent that isn't up yet is
+// a 500 too, and that is the VM's answer, not the node's.
+pve_fail_over :: proc(method, path: string, resp: Http_Response, transport_err: string) -> bool {
 	if transport_err != "" {
 		return !resp.sent || method == "GET"
 	}
-	return resp.status >= 500
+	return resp.status >= 500 && !(resp.status == 500 && strings.has_suffix(path, "/agent/ping"))
 }
 
 // pve_request sends one request and returns the raw response body (2xx only).
@@ -113,7 +114,7 @@ pve_request :: proc(p: Pve, method, path: string, form: ..Kv) -> (body: []u8, er
 		} else {
 			err = ""
 		}
-		if err == "" || !pve_fail_over(method, resp, herr) || k == n - 1 {
+		if err == "" || !pve_fail_over(method, path, resp, herr) || k == n - 1 {
 			if i != start && (herr == "" && resp.status < 500) {
 				// This endpoint answered after the remembered one failed: use it from now on.
 				if sync.atomic_compare_exchange_strong(p.current, start, i) == start {

@@ -256,23 +256,27 @@ scope = org:acme
 @(test)
 test_pve_fail_over :: proc(t: ^testing.T) {
 	Case :: struct {
-		method: string,
-		resp:   Http_Response,
-		err:    string,
-		want:   bool,
+		method, path: string,
+		resp:         Http_Response,
+		err:          string,
+		want:         bool,
 	}
+	PING :: "nodes/pve1/qemu/100/agent/ping"
 	cases := []Case {
-		{"GET", {status = 200}, "", false},
-		{"POST", {status = 500}, "", true},
-		{"GET", {status = 595}, "", true},
-		{"DELETE", {status = 404}, "", false},
-		{"GET", {status = 401}, "", false},
-		{"POST", {sent = false}, "Failed to connect", true}, // never reached the node
-		{"POST", {sent = true}, "Operation timed out", false}, // the node may have cloned
-		{"GET", {sent = true}, "Operation timed out", true},
+		{"GET", "version", {status = 200}, "", false},
+		{"POST", "version", {status = 500}, "", true},
+		{"GET", "version", {status = 595}, "", true},
+		{"DELETE", "version", {status = 404}, "", false},
+		{"GET", "version", {status = 401}, "", false},
+		{"POST", "version", {sent = false}, "Failed to connect", true}, // never reached the node
+		{"POST", "version", {sent = true}, "Operation timed out", false}, // the node may have cloned
+		{"GET", "version", {sent = true}, "Operation timed out", true},
+		{"POST", PING, {status = 500}, "", false}, // the VM is still booting
+		{"POST", PING, {status = 595}, "", true},
+		{"POST", PING, {sent = false}, "Failed to connect", true},
 	}
 	for c in cases {
-		testing.expectf(t, pve_fail_over(c.method, c.resp, c.err) == c.want, "%v", c)
+		testing.expectf(t, pve_fail_over(c.method, c.path, c.resp, c.err) == c.want, "%v", c)
 	}
 }
 
