@@ -89,9 +89,11 @@ cmd_create() {
 	ssh -o BatchMode=yes "root@$NODE_IP" "chmod 600 /var/lib/vz/template/iso/$UNATTEND_ISO"
 	rm -f "$state/unattend.iso"; log "unattend ISO on $NODE"
 
+	# localtime=0: the answer file sets the time zone to UTC, and for Windows PVE would set the VM's
+	# clock to the node's local time: hours off in every job, until Windows corrects it.
 	local upid
 	upid=$(pve POST "nodes/$NODE/qemu" -d vmid=$ID -d name=$NAME -d pool=orcjo \
-		-d ostype=win11 -d machine=q35 -d bios=ovmf -d cpu=host -d cores=8 -d memory=16384 -d balloon=0 \
+		-d ostype=win11 -d localtime=0 -d machine=q35 -d bios=ovmf -d cpu=host -d cores=8 -d memory=16384 -d balloon=0 \
 		--data-urlencode "efidisk0=local-zfs:1,efitype=4m,pre-enrolled-keys=0" \
 		--data-urlencode "tpmstate0=local-zfs:1,version=v2.0" \
 		-d scsihw=virtio-scsi-single --data-urlencode "scsi0=local-zfs:120,discard=on,iothread=1,ssd=1" \
