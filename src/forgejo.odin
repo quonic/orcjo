@@ -6,6 +6,7 @@ package orcjo
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
+import "core:time"
 
 Forgejo :: struct {
 	base:      string, // https://host/api/v1
@@ -24,6 +25,11 @@ Fj_Job :: struct {
 	runs_on:  []string,
 	status:   string, // waiting | running | ...
 	html_url: string,
+	steps:    []Fj_Step, // only in fj_job
+}
+
+Fj_Step :: struct {
+	started, stopped: string, // RFC 3339
 }
 
 Fj_Runner :: struct {
@@ -124,17 +130,28 @@ fj_repo_name :: proc(f: Forgejo, id: i64) -> (full_name: string, err: string) {
 	return r.full_name, ""
 }
 
-// fj_job_status returns a job's status: waiting, blocked, running, success, failure, cancelled
-// or skipped (needs read:repository).
-fj_job_status :: proc(f: Forgejo, repo: string, job_id: i64) -> (status: string, err: string) {
-	Job :: struct {
-		status: string,
+// fj_job returns one job (needs read:repository). Its status is waiting, blocked, running,
+// success, failure, cancelled or skipped.
+fj_job :: proc(f: Forgejo, repo: string, job_id: i64) -> (job: Fj_Job, err: string) {
+	_, err = fj_call(f, "GET", fmt.tprintf("repos/%s/actions/jobs/%d", repo, job_id), &job)
+	return
+}
+
+// job_times: when a job's first step started and its last one stopped, as unix times by Forgejo's
+// clock, or 0 if unknown. Forgejo keeps no such times for the job itself.
+job_times :: proc(job: Fj_Job) -> (started, stopped: i64) {
+	for s in job.steps {
+		for text in ([2]string{s.started, s.stopped}) {
+			at, n := time.rfc3339_to_time_utc(text)
+			unix := time.time_to_unix(at)
+			if n == 0 || unix <= 0 { // a step that did not run has year 1 or 1970
+				continue
+			}
+			started = unix if started == 0 else min(started, unix)
+			stopped = max(stopped, unix)
+		}
 	}
-	j: Job
-	if _, err = fj_call(f, "GET", fmt.tprintf("repos/%s/actions/jobs/%d", repo, job_id), &j); err != "" {
-		return
-	}
-	return j.status, ""
+	return
 }
 
 fj_delete_runner :: proc(f: Forgejo, scope: string, id: i64) -> (err: string) {

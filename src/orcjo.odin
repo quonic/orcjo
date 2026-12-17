@@ -12,7 +12,8 @@ package orcjo
 //   3. keeps each pool's warm VMs (cloned, booted, waiting at the mailbox with no runner) healthy,
 //      hands them to jobs before cloning anew, and clones more in the background up to `warm`;
 //   4. now and then, deletes OrcJo runners that no VM or launch refers to.
-// It keeps no state of its own besides in-flight launches, so it can be restarted at any time.
+// It keeps no state of its own besides in-flight launches, so it can be restarted at any time. The
+// history it writes for the web interface (history.odin) is only ever read by people.
 
 import "core:fmt"
 import "core:log"
@@ -52,6 +53,9 @@ Daemon :: struct {
 	provider_ok_at: []time.Time, // when each provider was last listed (main thread only)
 	shared:        ^Shared_Snapshot, // what the web interface shows; nil if it is off
 	view:          Tick_View, // what this tick saw, for shared (main thread only)
+	forgejo_ok_at: time.Time, // when Forgejo last listed the waiting jobs of every scope (main thread only)
+	history:       ^History, // what happened to jobs, for the web interface; nil if it is off
+	first_seen:    map[string]time.Time, // waiting job -> when it was first listed, for history (main thread only)
 }
 
 machine_key :: proc(d: ^Daemon, provider: int, id: string, allocator := context.temp_allocator) -> string {
@@ -202,6 +206,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.warm_backoff = make(map[string]time.Time)
 	d.warm_ready = make(map[string]bool)
 	d.handed_out = make(map[string]time.Time)
+	d.first_seen = make(map[string]time.Time)
 	d.pool_failed = make(map[string]time.Time)
 	d.provider_down = make([]bool, len(cfg.providers))
 	d.provider_ok_at = make([]time.Time, len(cfg.providers))
@@ -226,6 +231,7 @@ run_tick :: proc(d: ^Daemon) {
 	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
 	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator)}
 	defer {
+		history_tick(d, &d.view)
 		publish(d, &d.view)
 		d.view = {} // its memory goes with the temp allocator
 	}
@@ -300,6 +306,7 @@ run_tick :: proc(d: ^Daemon) {
 	if !any_ok {
 		return
 	}
+	d.view.all_listed = all_ok
 
 	// Waiting jobs, per scope: needed both to spot VMs whose job was never taken and to schedule.
 	all_jobs := waiting_jobs(d)
@@ -307,6 +314,7 @@ run_tick :: proc(d: ^Daemon) {
 	d.view.checked = true
 	d.view.scope_jobs = all_jobs
 	d.view.jobs = jobs
+	note_waiting(d, &d.view)
 	waiting := make(map[string]bool, 16, context.temp_allocator) // handles still waiting
 	scope_ok := make(map[string]bool, len(all_jobs), context.temp_allocator)
 	for sj in all_jobs {
@@ -419,12 +427,13 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 	p, known := pool_by_name(d.cfg.pools, o.pool)
 	scope := p.scope if known else "admin"
 	key := owned_key(d, o)
-	reason := ""
+	kind: End_Kind
+	reason: string
 	switch {
 	case o.status == "stopped":
-		reason = "finished (powered off)"
+		kind, reason = .Finished, "finished (powered off)"
 	case !known:
-		reason = "pool no longer configured"
+		kind, reason = .Pool_Gone, "pool no longer configured"
 	case:
 		f := Vm_Facts{uptime = job_age(o, time.time_to_unix(time.now())), jobs_known = scope_ok[scope], job_waiting = o.handle in waiting}
 		// The runner is looked up when its job has left the waiting list (taken, cancelled or
@@ -451,12 +460,13 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, waiting, scope_ok: map[string]bool) -> boo
 				key_drop(&d.idle_since, key)
 			}
 		}
-		reason = stuck_reason(p^, f)
+		kind, reason = stuck_reason(p^, f)
 	}
-	if reason == "" {
+	if kind == .None {
 		return false
 	}
 	log.infof("vm %s (pool %s, job %s): %s; destroying", key, o.pool, o.handle, reason)
+	record(d, Ended{vm = o, kind = kind, reason = reason})
 	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
 	d.view.destroyed[key] = true
 	key_drop(&d.idle_since, key)
@@ -474,22 +484,32 @@ job_status :: proc(d: ^Daemon, o: Owned_Vm) -> string {
 	if o.job_id == 0 || o.repo_id == 0 {
 		return ""
 	}
-	repo, cached := d.repo_names[o.repo_id]
-	if !cached {
-		name, err := fj_repo_name(d.fj, o.repo_id)
-		if err != "" {
-			log.debugf("vm %s: repository %d: %s", o.id, o.repo_id, err)
-			return ""
-		}
-		repo = strings.clone(name)
-		d.repo_names[o.repo_id] = repo
+	repo, rerr := repo_name(d, o.repo_id)
+	if rerr != "" {
+		log.debugf("vm %s: repository %d: %s", o.id, o.repo_id, rerr)
+		return ""
 	}
-	status, err := fj_job_status(d.fj, repo, o.job_id)
+	job, err := fj_job(d.fj, repo, o.job_id)
 	if err != "" {
 		log.debugf("vm %s: job %d: %s", o.id, o.job_id, err)
 		return ""
 	}
-	return status
+	return job.status
+}
+
+// repo_name returns a repository's "owner/name", asking Forgejo only the first time. Main thread
+// only. Where the name decides something, ask again: a repository can be renamed (job_allowed).
+repo_name :: proc(d: ^Daemon, id: i64) -> (name: string, err: string) {
+	if known, cached := d.repo_names[id]; cached {
+		return known, ""
+	}
+	if name, err = fj_repo_name(d.fj, id); err != "" {
+		return
+	}
+	name = strings.clone(name)
+	d.repo_names[id] = name
+	record(d, Repo_Named{id = id, name = name})
+	return
 }
 
 destroy_vm :: proc(d: ^Daemon, provider: int, node, id: string, running: bool) {
@@ -678,9 +698,15 @@ refill :: proc(a: ^Refill_Args) {
 	reserved := "" // the machine key registered in filling_vms
 	id := "" // the machine made, once it exists
 	ok := false
+	stage := Launch_Stage.Clone
+	err: string
 	defer {
-		if !ok && id != "" {
-			destroy_vm(d, pool.provider, a.tpl.node, id, true)
+		if !ok {
+			log.errorf("pool %s: warm VM: %s", pool.name, err)
+			record(d, Launch_Failed{pool = pool.name, stage = stage, err = err})
+			if id != "" {
+				destroy_vm(d, pool.provider, a.tpl.node, id, true)
+			}
 		}
 		sync.mutex_lock(&d.mu)
 		if !ok {
@@ -695,13 +721,12 @@ refill :: proc(a: ^Refill_Args) {
 		free_all(context.temp_allocator)
 	}
 
-	err: string
 	{
 		sync.mutex_lock(&d.clone_mu)
 		defer sync.mutex_unlock(&d.clone_mu)
 		new_id: string
 		if new_id, err = pr.type.new_id(pr, pool.name); err != "" {
-			log.errorf("pool %s: warm VM: new id: %s", pool.name, err)
+			err = fmt.tprintf("new id: %s", err)
 			return
 		}
 		reserved = machine_key(d, pool.provider, new_id)
@@ -716,13 +741,14 @@ refill :: proc(a: ^Refill_Args) {
 			description = fmt.tprintf("OrcJo warm VM\npool: %s", pool.name),
 		}
 		if err = pr.type.create(pr, req); err != "" {
-			log.errorf("pool %s: warm VM: clone %s -> %s/%s%s: %s", pool.name, a.tpl.id, pr.name, new_id, on_node(a.tpl.node), err)
+			err = fmt.tprintf("clone %s -> %s/%s%s: %s", a.tpl.id, pr.name, new_id, on_node(a.tpl.node), err)
 			return
 		}
 		id = new_id
 	}
+	stage = .Start
 	if err = pr.type.start(pr, a.tpl.node, id); err != "" {
-		log.errorf("pool %s: starting warm vm %s: %s", pool.name, reserved, err)
+		err = fmt.tprintf("starting vm %s: %s", reserved, err)
 		return
 	}
 	ok = true
@@ -828,7 +854,30 @@ Launch_Args :: struct {
 	html:    string, // heap
 }
 
-start_launch :: proc(d: ^Daemon, job: Fj_Job, pool: int, tpl: Template, warm_id: string) {
+// Launch_Stage: the step of a launch that failed. launch_stage_names are names in the history
+// database and in /metrics, so keep those.
+Launch_Stage :: enum {
+	Runner, // making the runner in Forgejo
+	Assign, // handing the job a warm VM
+	Clone,
+	Start,
+	Agent, // waiting for the guest agent
+	Token, // writing the runner's token
+	Job, // writing job.json
+}
+
+@(rodata)
+launch_stage_names := [Launch_Stage]string {
+	.Runner = "runner",
+	.Assign = "assign",
+	.Clone  = "clone",
+	.Start  = "start",
+	.Agent  = "agent",
+	.Token  = "token",
+	.Job    = "job.json",
+}
+
+start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm_id: string) {
 	handle := strings.to_lower(job.handle)
 	prov := d.cfg.pools[pool].provider
 	claim := machine_key(d, prov, warm_id, context.allocator) if warm_id != "" else ""
@@ -837,6 +886,8 @@ start_launch :: proc(d: ^Daemon, job: Fj_Job, pool: int, tpl: Template, warm_id:
 	// next tick sees it in the launch map, so no second job and no reap can take it.
 	d.launching[handle] = Launch{pool = d.cfg.pools[pool].name, machine = claim}
 	sync.mutex_unlock(&d.mu)
+
+	record(d, Launch_Started{job = job.job, seen = d.first_seen[handle], pool = d.cfg.pools[pool].name, provider = d.cfg.providers[prov].name, warm = warm_id != ""})
 
 	runs_on := make([]string, len(job.runs_on))
 	for l, i in job.runs_on {
@@ -868,14 +919,18 @@ launch :: proc(a: ^Launch_Args) {
 	ok := false
 	retry_now := false // the failure was this warm VM's, not the job's: retry at once
 	machine_failed := false // set while a failure would be the provider's, not Forgejo's
+	stage := Launch_Stage.Runner
+	err: string
 	defer {
 		if !ok {
+			log.errorf("job %d: %s%s", a.job_id, err, "; trying again" if retry_now else "")
+			record(d, Launch_Failed{handle = a.handle, pool = pool.name, stage = stage, err = err})
 			if id != "" {
 				destroy_vm(d, pool.provider, a.tpl.node, id, true)
 			}
 			if runner.id != 0 {
-				if err := fj_delete_runner(d.fj, pool.scope, runner.id); err != "" {
-					log.warnf("job %d: deleting runner %d: %s", a.job_id, runner.id, err)
+				if derr := fj_delete_runner(d.fj, pool.scope, runner.id); derr != "" {
+					log.warnf("job %d: deleting runner %d: %s", a.job_id, runner.id, derr)
 				}
 			}
 		}
@@ -900,10 +955,9 @@ launch :: proc(a: ^Launch_Args) {
 		free_all(context.temp_allocator)
 	}
 
-	err: string
 	name := fmt.tprintf("orcjo-%s-%s", pool.name, a.handle[:min(8, len(a.handle))])
 	if runner, err = fj_create_runner(d.fj, pool.scope, name, strings.concatenate({RUNNER_DESC_PREFIX, a.handle}, context.temp_allocator)); err != "" {
-		log.errorf("job %d: creating runner: %s", a.job_id, err)
+		err = fmt.tprintf("creating runner: %s", err)
 		return
 	}
 	sync.mutex_lock(&d.mu)
@@ -916,32 +970,34 @@ launch :: proc(a: ^Launch_Args) {
 	desc := fmt.tprintf("OrcJo job VM\njob: %s\nhandle: %s\nrunner: %d", a.html, a.handle, runner.id)
 	tags := vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id)
 	if a.warm != "" {
+		stage = .Assign
 		tags = vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id, time.time_to_unix(time.now()))
 		// A warm VM that powered off would only fail at the agent, after boot_timeout.
 		st, serr := pr.type.status(pr, a.tpl.node, a.warm)
 		if serr != "" || st.status != "running" {
-			log.errorf("job %d: warm vm %s/%s is not running (%s%s); trying again", a.job_id, pr.name, a.warm, st.status, serr)
+			err = fmt.tprintf("warm vm %s/%s is not running (%s%s)", pr.name, a.warm, st.status, serr)
 			retry_now = true
 			return
 		}
 		if err = pr.type.set_tags(pr, a.tpl.node, a.warm, tags, desc); err != "" {
-			log.errorf("job %d: assigning warm vm %s/%s: %s", a.job_id, pr.name, a.warm, err)
+			err = fmt.tprintf("assigning warm vm %s/%s: %s", pr.name, a.warm, err)
 			return
 		}
 		id = a.warm
 		retry_now = true
 	} else {
+		stage = .Clone
 		{
 			sync.mutex_lock(&d.clone_mu)
 			defer sync.mutex_unlock(&d.clone_mu)
 			new_id: string
 			if new_id, err = pr.type.new_id(pr, pool.name); err != "" {
-				log.errorf("job %d: new id: %s", a.job_id, err)
+				err = fmt.tprintf("new id: %s", err)
 				return
 			}
 			req := Create_Request{template = a.tpl, id = new_id, pool = pool.name, tags = tags, description = desc}
 			if err = pr.type.create(pr, req); err != "" {
-				log.errorf("job %d: clone %s -> %s/%s%s: %s", a.job_id, a.tpl.id, pr.name, new_id, on_node(a.tpl.node), err)
+				err = fmt.tprintf("clone %s -> %s/%s%s: %s", a.tpl.id, pr.name, new_id, on_node(a.tpl.node), err)
 				return
 			}
 			id = new_id
@@ -952,23 +1008,26 @@ launch :: proc(a: ^Launch_Args) {
 			l.machine = machine_key(d, pool.provider, id, context.allocator)
 		}
 		sync.mutex_unlock(&d.mu)
+		stage = .Start
 		if err = pr.type.start(pr, a.tpl.node, id); err != "" {
-			log.errorf("job %d: starting vm %s/%s: %s", a.job_id, pr.name, id, err)
+			err = fmt.tprintf("starting vm %s/%s: %s", pr.name, id, err)
 			return
 		}
 		log.infof("job %d: vm %s/%s started%s (%.1fs)", a.job_id, pr.name, id, on_node(a.tpl.node), elapsed(t0))
 	}
 
+	stage = .Agent
 	boot_deadline := time.time_add(t0, time.Duration(pool.boot_timeout) * time.Second)
 	for !pr.type.agent_ping(pr, a.tpl.node, id) {
 		if time.diff(time.now(), boot_deadline) < 0 {
-			log.errorf("job %d: vm %s/%s: guest agent did not answer within %ds", a.job_id, pr.name, id, pool.boot_timeout)
+			err = fmt.tprintf("vm %s/%s: guest agent did not answer within %ds", pr.name, id, pool.boot_timeout)
 			return
 		}
 		time.sleep(2 * time.Second)
 	}
 
 	// The mailbox directory may appear a moment after the agent (Linux: a systemd RuntimeDirectory).
+	stage = .Token
 	mb := mailbox_for(pool.os)
 	write_deadline := time.time_add(time.now(), 60 * time.Second)
 	for {
@@ -976,17 +1035,19 @@ launch :: proc(a: ^Launch_Args) {
 			break
 		}
 		if time.diff(time.now(), write_deadline) < 0 {
-			log.errorf("job %d: vm %s/%s: writing token: %s", a.job_id, pr.name, id, err)
+			err = fmt.tprintf("vm %s/%s: writing token: %s", pr.name, id, err)
 			return
 		}
 		time.sleep(2 * time.Second)
 	}
+	stage = .Job
 	msg := job_message_json(d.cfg.forgejo_url, runner.uuid, a.handle, a.runs_on)
 	if err = pr.type.write_file(pr, a.tpl.node, id, mb.job_path, msg); err != "" {
-		log.errorf("job %d: vm %s/%s: writing job.json: %s", a.job_id, pr.name, id, err)
+		err = fmt.tprintf("vm %s/%s: writing job.json: %s", pr.name, id, err)
 		return
 	}
 	ok = true
+	record(d, Delivered{handle = a.handle, pool = pool.name, machine = id, node = a.tpl.node, warm = a.warm != "", took = time.since(t0)})
 	log.infof("job %d: delivered to vm %s/%s (%s, runner %d) in %.1fs", a.job_id, pr.name, id, "warm" if a.warm != "" else "cold clone", runner.id, elapsed(t0))
 }
 
@@ -1031,6 +1092,8 @@ sweep_runners :: proc(d: ^Daemon) {
 			log.infof("sweep: deleting orphan runner %d (%s, status %s)", r.id, r.name, r.status)
 			if derr := fj_delete_runner(d.fj, scope, r.id); derr != "" {
 				log.warnf("sweep: deleting runner %d: %s", r.id, derr)
+			} else {
+				record(d, Orphan_Deleted{})
 			}
 		}
 	}

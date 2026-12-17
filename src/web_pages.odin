@@ -35,6 +35,8 @@ Menu :: enum {
 	None,
 	Overview,
 	Machines,
+	Jobs,
+	Stats,
 }
 
 @(private = "file")
@@ -44,9 +46,17 @@ Menu_Item :: struct {
 }
 
 @(private = "file", rodata)
-menu_items := [?]Menu_Item{{.Overview, "/", "Overview"}, {.Machines, "/machines", "Machines"}}
+menu_items := [?]Menu_Item{{.Overview, "/", "Overview"}, {.Machines, "/machines", "Machines"}, {.Jobs, "/jobs", "Jobs"}, {.Stats, "/stats", "Statistics"}}
 
-@(private = "file")
+// Page is a page with the menu.
+Page :: struct {
+	menu:  Menu,
+	title: string,
+	path:  string, // where the browser asks for live again every few seconds; "" if never
+	fixed: string, // HTML above live, which is not replaced
+	live:  string, // HTML
+}
+
 page_builder :: proc() -> strings.Builder {
 	return strings.builder_make(0, 8 * 1024, context.temp_allocator)
 }
@@ -121,24 +131,23 @@ shell_end :: proc(b: ^strings.Builder) {
 	html(b, "</main>\n</body>\n</html>\n")
 }
 
-render_live_page :: proc(user: string, menu: Menu, live: string) -> string {
+render_page :: proc(user: string, page: Page) -> string {
 	b := page_builder()
-	item: Menu_Item
-	for m in menu_items {
-		if m.menu == menu {
-			item = m
-		}
-	}
-	shell_start(&b, user, menu, item.title)
-	html(
-		&b,
-		`<p id="lost" class="notice critical" role="alert" hidden>OrcJo does not answer. What you see below is old; it updates when OrcJo is back.</p>
-<div id="live" hx-get="{}" hx-trigger="every 5s" hx-swap="innerMorph">
+	shell_start(&b, user, page.menu, page.title)
+	if page.path != "" {
+		html(
+			&b,
+			`<p id="lost" class="notice critical" role="alert" hidden>OrcJo does not answer. What you see below is old; it updates when OrcJo is back.</p>
+{}<div id="live" hx-get="{}" hx-trigger="every 5s" hx-swap="innerMorph">
 {}</div>
 `,
-		item.path,
-		Raw(live),
-	)
+			Raw(page.fixed),
+			page.path,
+			Raw(page.live),
+		)
+	} else {
+		html(&b, "{}<div id=\"live\">\n{}</div>\n", Raw(page.fixed), Raw(page.live))
+	}
 	shell_end(&b)
 	return strings.to_string(b)
 }
@@ -233,7 +242,6 @@ render_setup :: proc(name, problem: string) -> string {
 
 // ---- live parts ----
 
-@(private = "file")
 Level :: enum {
 	Good,
 	Warning,
@@ -242,7 +250,6 @@ Level :: enum {
 }
 
 // badge is a status: never color alone, always with a symbol and words.
-@(private = "file")
 badge :: proc(level: Level, text: string) -> Raw {
 	b := strings.builder_make(context.temp_allocator)
 	class, symbol: string
@@ -341,10 +348,10 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		slots += p.max
 	}
 	html(&b, `<dl class="tiles">`)
-	tile(&b, "Jobs running", jobs, fmt.tprintf("of %d slots", slots))
-	tile(&b, "Jobs waiting", waiting, "for a machine" if cur.forgejo_checked && !forgejo_bad else "not known right now")
-	tile(&b, "Machines starting", starting, "")
-	tile(&b, "Warm machines", warm, "ready for a job")
+	tile(&b, "Jobs running", fmt.tprint(jobs), fmt.tprintf("of %d slots", slots))
+	tile(&b, "Jobs waiting", fmt.tprint(waiting), "for a machine" if cur.forgejo_checked && !forgejo_bad else "not known right now")
+	tile(&b, "Machines starting", fmt.tprint(starting), "")
+	tile(&b, "Warm machines", fmt.tprint(warm), "ready for a job")
 	html(&b, `</dl>`)
 
 	// Pools.
@@ -414,7 +421,7 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 	case forgejo_bad: html(&b, `{}<small class="error">{}</small>`, badge(.Critical, "Failing"), cur.forgejo_err)
 	case: html(&b, `{}`, badge(.Good, "Working"))
 	}
-	html(&b, `</td><td></td><td>{}</td></tr>`, fmt.tprintf("%s ago", short_duration(seconds_since(cur.at, now))) if cur.forgejo_checked && !forgejo_bad else "")
+	html(&b, `</td><td></td><td>{}</td></tr>`, "never" if cur.forgejo_ok_at == {} else fmt.tprintf("%s ago", short_duration(seconds_since(cur.forgejo_ok_at, now))))
 	for p in cur.providers {
 		html(&b, `<tr><td><strong>{}</strong> <small>{}</small></td><td>`, p.name, p.type)
 		if p.err != "" {
@@ -429,13 +436,11 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 	return strings.to_string(b)
 }
 
-@(private = "file")
-tile :: proc(b: ^strings.Builder, name: string, value: int, note: string) {
+tile :: proc(b: ^strings.Builder, name, value, note: string) {
 	html(b, `<div><dt>{}</dt><dd>{}<small>{}</small></dd></div>`, name, value, note)
 }
 
 // link only makes links to web addresses.
-@(private = "file")
 link :: proc(b: ^strings.Builder, url, text: string) {
 	if strings.has_prefix(url, "https://") || strings.has_prefix(url, "http://") {
 		html(b, `<a href="{}" target="_blank" rel="noreferrer">{}</a>`, url, text)

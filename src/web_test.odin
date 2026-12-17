@@ -62,7 +62,10 @@ test_web_config :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.web.enabled && cfg.web.listen.port == 8080 && is_loopback(cfg.web.listen.address))
 	testing.expect_value(t, cfg.web.url, "https://orcjo.example.com")
 	testing.expect_value(t, cfg.web.data_dir, "/var/lib/orcjo")
-	for bad in ([][2]string{{"[web]\nlisten = 8080\n", "ADDRESS:PORT"}, {"[web]\nlisten = 127.0.0.1\n", "ADDRESS:PORT"}, {"[web]\nurl = https://x\n", "listen is required"}, {"[web]\nlisten = 127.0.0.1:80\nurl = x.com\n", "url must start"}}) {
+	testing.expect(t, cfg.web.history_days == 90 && cfg.web.metrics_token == "")
+	cfg, err = load(base, "[web]\nlisten = 127.0.0.1:80\nhistory_days = 7\nmetrics_token_env = M\n", getenv)
+	testing.expect(t, err == "" && cfg.web.history_days == 7 && cfg.web.metrics_token == "x", err)
+	for bad in ([][2]string{{"[web]\nlisten = 8080\n", "ADDRESS:PORT"}, {"[web]\nlisten = 127.0.0.1\n", "ADDRESS:PORT"}, {"[web]\nurl = https://x\n", "listen is required"}, {"[web]\nlisten = 127.0.0.1:80\nurl = x.com\n", "url must start"}, {"[web]\nlisten = 127.0.0.1:80\nhistory_days = 0\n", "at least 1"}}) {
 		_, err = load(base, bad[0], getenv)
 		testing.expectf(t, strings.contains(err, bad[1]), "want %q in %q", bad[1], err)
 	}
@@ -280,7 +283,7 @@ test_web_server :: proc(t: ^testing.T) {
 	err: string
 	shared := new(Shared_Snapshot)
 	shared.started = time.now()
-	s.w, err = web_make({listen = {address = net.IP4_Loopback}, data_dir = ":memory:"}, shared)
+	s.w, err = web_make({listen = {address = net.IP4_Loopback}, data_dir = ":memory:", metrics_token = "s3cret"}, shared)
 	testing.expect_value(t, err, "")
 	code := strings.clone(s.w.auth.setup_code)
 	th := thread.create_and_start_with_poly_data(&s, proc(s: ^Test_Server) {
@@ -299,7 +302,7 @@ test_web_server :: proc(t: ^testing.T) {
 	FORM :: "Content-Type: application/x-www-form-urlencoded\r\n"
 
 	// Signed out: only the front pages and the assets.
-	for path in ([]string{"/", "/machines", "/account"}) {
+	for path in ([]string{"/", "/machines", "/jobs", "/jobs/1", "/stats", "/account"}) {
 		r := request(t, &s, "GET", path)
 		has(t, r, "HTTP/1.1 303")
 		has(t, r, "/login")
@@ -338,6 +341,25 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, r, "has just started")
 	testing.expect(t, !strings.contains(r, "<!doctype"), "htmx gets only the live part")
 	has(t, request(t, &s, "GET", "/account", cookie), "Change password")
+
+	// The history.
+	_, err = db_run(s.w.auth.db, "INSERT INTO jobs (id, handle, job_id, repo_id, name, pool, provider, warm, seen, launched) VALUES (7, 'a', 1, 1, '<b>', 'lin', 'fk', 0, 100, 100)")
+	testing.expect_value(t, err, "")
+	r = request(t, &s, "GET", "/jobs?pool=lin&result=nonsense&page=-3", strings.concatenate({cookie, "Cookie: tz=America/Chicago\r\n"}, context.temp_allocator))
+	has(t, r, `hx-get="/jobs?pool=lin"`)
+	has(t, r, "&lt;b&gt;")
+	has(t, r, "America/Chicago")
+	has(t, request(t, &s, "GET", "/jobs?repo=a%26b%22", cookie), `hx-get="/jobs?repo=a%26b%22"`)
+	has(t, request(t, &s, "GET", "/jobs/7", cookie), "What happened")
+	has(t, request(t, &s, "GET", "/jobs/8", cookie), "HTTP/1.1 404")
+	has(t, request(t, &s, "GET", "/jobs/x", cookie), "HTTP/1.1 404")
+	has(t, request(t, &s, "GET", "/stats?range=24h", cookie), "Most jobs at once")
+
+	// The metrics.
+	has(t, request(t, &s, "GET", "/metrics"), "HTTP/1.1 401")
+	has(t, request(t, &s, "GET", "/metrics", "Authorization: Bearer wrong\r\n"), "HTTP/1.1 401")
+	has(t, request(t, &s, "GET", "/metrics", "Authorization: Bearer s3cret\r\n"), "orcjo_start_time_seconds")
+	has(t, request(t, &s, "GET", "/metrics", cookie), "version=0.0.4")
 	has(t, request(t, &s, "POST", "/account/password", strings.concatenate({cookie, FORM}, context.temp_allocator), "old=x&password=y&repeated=y"), "current password is wrong")
 	has(t, request(t, &s, "POST", "/login", FORM, strings.repeat("x", 20_000, context.temp_allocator)), "HTTP/1.1 413")
 	has(t, request(t, &s, "POST", "/logout", cookie), "/login")

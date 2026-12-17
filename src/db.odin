@@ -1,7 +1,7 @@
 package orcjo
 
-// The web interface's database: SQLite, through the few C functions used here. It holds what
-// nothing else knows (users and their sessions). It never holds the state of jobs or machines,
+// The web interface's database: SQLite, through the few C functions used here. It holds the users,
+// their sessions and the history of jobs. It is never asked for the state of jobs or machines,
 // which lives in the machines' tags: losing the database must not disturb a running job.
 
 import "core:c"
@@ -71,6 +71,47 @@ migrations := [?]cstring {
 		last_seen  INTEGER NOT NULL
 	) STRICT, WITHOUT ROWID;
 	CREATE INDEX sessions_user ON sessions(user_id);`,
+	// The history (history.odin). Times are unix times, 0 for not (yet).
+	`CREATE TABLE jobs (
+		id         INTEGER PRIMARY KEY,
+		handle     TEXT NOT NULL UNIQUE,
+		job_id     INTEGER NOT NULL, -- Forgejo's
+		repo_id    INTEGER NOT NULL,
+		name       TEXT NOT NULL DEFAULT '',
+		url        TEXT NOT NULL DEFAULT '',
+		labels     TEXT NOT NULL DEFAULT '', -- runs-on, with spaces between
+		pool       TEXT NOT NULL,
+		provider   TEXT NOT NULL,
+		machine    TEXT NOT NULL DEFAULT '',
+		node       TEXT NOT NULL DEFAULT '',
+		warm       INTEGER NOT NULL, -- it took a warm machine
+		launches   INTEGER NOT NULL DEFAULT 1,
+		seen       INTEGER NOT NULL, -- first in the waiting list
+		launched   INTEGER NOT NULL, -- the last launch, and what follows from it
+		delivered  INTEGER NOT NULL DEFAULT 0,
+		ended      INTEGER NOT NULL DEFAULT 0, -- the machine is gone
+		end_reason TEXT NOT NULL DEFAULT '',
+		result     TEXT NOT NULL DEFAULT '', -- Forgejo's status, once the job is over
+		started    INTEGER NOT NULL DEFAULT 0, -- by Forgejo's clock, like stopped
+		stopped    INTEGER NOT NULL DEFAULT 0,
+		checked    INTEGER NOT NULL DEFAULT 0 -- when Forgejo was last asked for the result, in vain
+	) STRICT;
+	CREATE INDEX jobs_launched ON jobs(launched);
+	CREATE INDEX jobs_ended ON jobs(ended);
+	CREATE TABLE failures (
+		id     INTEGER PRIMARY KEY,
+		at     INTEGER NOT NULL,
+		handle TEXT NOT NULL, -- '' for a warm machine
+		pool   TEXT NOT NULL,
+		stage  TEXT NOT NULL,
+		error  TEXT NOT NULL
+	) STRICT;
+	CREATE INDEX failures_at ON failures(at);
+	CREATE INDEX failures_handle ON failures(handle);
+	CREATE TABLE repos (
+		id   INTEGER PRIMARY KEY, -- Forgejo's
+		name TEXT NOT NULL
+	) STRICT;`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date.
