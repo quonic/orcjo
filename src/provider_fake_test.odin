@@ -6,6 +6,7 @@ package orcjo
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:log"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -249,6 +250,7 @@ add_provider :: proc(d: ^Daemon, repos: []string) -> ^Fake_Provider {
 	d.cfg.providers = providers
 	d.cfg.pools = pools
 	d.provider_down = make([]bool, 2)
+	d.provider_ok_at = make([]time.Time, 2)
 	return f
 }
 
@@ -399,4 +401,94 @@ test_daemon_overflow_provider_trouble :: proc(t: ^testing.T) {
 	tick(d)
 	testing.expect_value(t, f2.creates, 2)
 	testing.expect_value(t, f.creates, 0)
+}
+
+// What the web interface shows, tick by tick.
+@(test)
+test_daemon_publishes_snapshots :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("snap", 0)
+	d.shared = shared_make(d.cfg)
+	job := Fj_Job{id = 11, repo_id = 5, name = "build", handle = "ABC-1", runs_on = {"linux"}, status = "waiting", html_url = "https://git.example.com/r/1"}
+	append(&fj_fake.jobs, job)
+
+	// The launch this tick starts is in this tick's snapshot (its machine is not listed yet).
+	run_tick(d)
+	s := d.shared.cur
+	testing.expect(t, s.forgejo_checked && s.forgejo_err == "")
+	testing.expect_value(t, len(s.jobs), 1)
+	testing.expect_value(t, s.jobs[0].name, "build")
+	testing.expect_value(t, s.pools[0].jobs, 0)
+	wait_for_launches(d)
+
+	// Delivered, but the runner has not taken the job: it has a machine, so it is not waiting.
+	tick(d)
+	s = d.shared.cur
+	testing.expect_value(t, s.pools[0].jobs, 1)
+	testing.expect_value(t, s.jobs[0].state, Job_State.Starting)
+	testing.expect_value(t, len(s.machines), 1)
+	testing.expect_value(t, s.machines[0].id, "m1")
+	testing.expect_value(t, s.machines[0].state, Machine_State.Running)
+	testing.expect_value(t, s.machines[0].job_id, 11)
+	testing.expect_value(t, s.machines[0].repo, "quonic/trusted")
+	testing.expect_value(t, s.providers[0].machines, 1)
+
+	// The provider stops answering: say so, keep when it last did.
+	ok_at := s.providers[0].ok_at
+	f.fail_list = true
+	{
+		context.logger = log.nil_logger() // the test runner counts a logged error as a failure
+		tick(d)
+	}
+	s = d.shared.cur
+	testing.expect_value(t, s.providers[0].err, "fake: list failed")
+	testing.expect_value(t, s.providers[0].ok_at, ok_at)
+	testing.expect(t, !s.forgejo_checked && !s.pools[0].provider_ok)
+	f.fail_list = false
+
+	// The job is done and the machine off: the tick destroys it and no longer shows it.
+	clear(&fj_fake.jobs)
+	f.machines[0].status = "stopped"
+	tick(d)
+	s = d.shared.cur
+	testing.expect_value(t, len(s.machines), 0)
+	testing.expect_value(t, len(s.jobs), 0)
+
+	// A failed launch: the job retries, and the pool is marked.
+	f.fail_create = true
+	job.id, job.handle = 12, "ABC-2"
+	append(&fj_fake.jobs, job)
+	tick(d)
+	tick(d)
+	s = d.shared.cur
+	testing.expect_value(t, s.jobs[0].state, Job_State.Retrying)
+	testing.expect(t, s.pools[0].failing)
+}
+
+@(test)
+test_daemon_snapshot_of_warm_machines :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, _, fj_fake := fake_daemon("snapwarm", 1)
+	d.shared = shared_make(d.cfg)
+	tick(d)
+	tick(d)
+	s := d.shared.cur
+	testing.expect_value(t, s.pools[0].warm, 1)
+	testing.expect_value(t, s.pools[0].warm_want, 1)
+	testing.expect_value(t, s.machines[0].state, Machine_State.Warm)
+
+	// A job takes it: one machine, one slot, never counted twice.
+	append(&fj_fake.jobs, Fj_Job{id = 13, repo_id = 5, handle = "W-1", runs_on = {"linux"}, status = "waiting"})
+	run_tick(d)
+	s = d.shared.cur
+	n := 0
+	for m in s.machines {
+		n += int(m.id == "m1")
+	}
+	testing.expect_value(t, n, 1)
+	wait_for_launches(d)
+	wait_for_refills(d)
+	tick(d)
+	s = d.shared.cur
+	testing.expect_value(t, s.pools[0].jobs, 1)
 }
