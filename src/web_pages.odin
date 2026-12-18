@@ -573,13 +573,14 @@ render_templates :: proc(s: ^Shared_Snapshot, z: Zone, now: time.Time) -> string
 		html(&b, `<div class="scroll"><table>
 <thead><tr><th>Template</th><th>Definition</th><th>Where</th><th>Built</th><th>State</th><th>Pools</th><th class="num">Machines</th></tr></thead><tbody>`)
 		for t in cur.templates {
-			html(&b, `<tr><td><strong>{}</strong></td><td>`, t.id)
+			// Names and times stay on one line: a narrow window scrolls the table sideways instead.
+			html(&b, `<tr><td class="nowrap"><strong>{}</strong></td><td>`, t.id)
 			if t.definition != "" {
 				html(&b, `<code>@{}</code>`, t.definition)
 			} else {
 				html(&b, `<span class="empty">none</span>`)
 			}
-			html(&b, `</td><td>{}{}</td><td>`, t.provider, fmt.tprintf(", %s", t.node) if t.node != "" else "")
+			html(&b, `</td><td class="nowrap">{}{}</td><td class="time">`, t.provider, fmt.tprintf(", %s", t.node) if t.node != "" else "")
 			if t.built > 0 {
 				html(&b, `{} <small>{} ago</small>`, when_text(z, t.built), short_duration(time.time_to_unix(now) - t.built))
 			} else {
@@ -591,7 +592,12 @@ render_templates :: proc(s: ^Shared_Snapshot, z: Zone, now: time.Time) -> string
 			case .Replaced: state = badge(.Neutral, "Replaced by a newer one")
 			case .Unused: state = badge(.Neutral, "Not used")
 			}
-			html(&b, `</td><td>{}</td><td>{}</td><td class="num">{}</td></tr>`, state, strings.join(t.pools[:], ", ", context.temp_allocator), t.machines)
+			html(&b, `</td><td>{}</td><td>`, state)
+			for name, i in t.pools {
+				// A list of pools may break between two names, not inside one.
+				html(&b, `{}<span class="nowrap">{}</span>`, ", " if i > 0 else "", name)
+			}
+			html(&b, `</td><td class="num">{}</td></tr>`, t.machines)
 		}
 		html(&b, `</tbody></table></div>`)
 	}

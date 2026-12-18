@@ -252,7 +252,7 @@ test_templates_page :: proc(t: ^testing.T) {
 	for bad in ([]string{"<45>", "<gpu>", "<img>", "<win>"}) {
 		testing.expectf(t, !strings.contains(page, bad), "%q is in the page", bad)
 	}
-	for good in ([]string{"<code>@fedora-&lt;45&gt;</code>", "2 Jan, 00:00 <small>2 h 0 min ago</small>", "In use", "Replaced by a newer one", "Not used", "ubuntu, &lt;gpu&gt;", "not known", "pve, pve3", "no template is built for pve3:@&lt;win&gt;", "Provider box does not answer", "Times are in UTC"}) {
+	for good in ([]string{"<code>@fedora-&lt;45&gt;</code>", "2 Jan, 00:00 <small>2 h 0 min ago</small>", "In use", "Replaced by a newer one", "Not used", `<span class="nowrap">ubuntu</span>, <span class="nowrap">&lt;gpu&gt;</span>`, "not known", `<td class="nowrap">pve, pve3</td><td class="time">`, `<td class="nowrap"><strong>9141</strong>`, "no template is built for pve3:@&lt;win&gt;", "Provider box does not answer", "Times are in UTC"}) {
 		testing.expectf(t, strings.contains(page, good), "%q is not in the page", good)
 	}
 	// The same pool is called out on the overview.
