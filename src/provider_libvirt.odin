@@ -10,7 +10,8 @@ package orcjo
 // mode = session                                        session (a user's libvirt) or system
 // storage_pool = orcjo                                  where the job VMs' disks go
 //
-// Templates are names of shut-off domains (VMs) with one disk (templates/linux, templates/windows).
+// Templates are names of shut-off domains (VMs) with one disk (templates/linux, templates/windows;
+// OrcJo builds Linux ones itself: provider_libvirt_build.odin).
 // One that carries template tags in its metadata is listed as a template, and a pool can name its
 // definition (`templates = @name`).
 // A job VM is a copy of the template's definition whose disk is a qcow2 overlay on the template's,
@@ -48,6 +49,8 @@ libvirt_provider := Provider_Type {
 	set_tags        = lv_set_tags,
 	agent_ping      = lv_ping,
 	write_file      = lv_write_file,
+	build           = lv_build,
+	remove_template = lv_remove_template,
 }
 
 LV_TAGS :: "urn:orcjo:tags" // metadata namespaces
@@ -59,9 +62,10 @@ Libvirt :: struct {
 	mode:         string, // session | system
 	storage_pool: string,
 	run:          proc(command: []string, stdin: string, timeout: int) -> (stdout, stderr: string, code: int, err: string), // run_command; tests replace it
+	transport:    proc(req: Http_Request) -> (Http_Response, string), // http_do, for a build's download; tests replace it
+	scratch:      string, // where a build keeps the cloud image until it is on the host; "" = TMPDIR, or /var/tmp
 }
 
-@(private = "file")
 lv_of :: proc(p: ^Provider) -> ^Libvirt {
 	return (^Libvirt)(p.data)
 }
@@ -69,6 +73,7 @@ lv_of :: proc(p: ^Provider) -> ^Libvirt {
 lv_open :: proc(s: Provider_Section) -> (data: rawptr, err: string) {
 	lv := new(Libvirt)
 	lv.run = run_command
+	lv.transport = http_do
 	if err = host_socket_open(&lv.socket, s, "libvirt-sock"); err != "" {return nil, err}
 	lv.mode = strings.clone(section_get(s, "mode", "session"))
 	if lv.mode != "session" && lv.mode != "system" {
@@ -98,7 +103,6 @@ lv_parse_template :: proc(s: string) -> (t: Template, ok: bool) {
 }
 
 // virsh_run runs virsh. errors holds its messages on one line; err is set if it could not be run.
-@(private = "file")
 virsh_run :: proc(p: ^Provider, args: []string, stdin := "", timeout := 30) -> (out, errors: string, code: int, err: string) {
 	lv := lv_of(p)
 	socket: string
@@ -128,7 +132,6 @@ virsh_run :: proc(p: ^Provider, args: []string, stdin := "", timeout := 30) -> (
 }
 
 // virsh runs one virsh command. A failure whose message contains `unless` counts as success.
-@(private = "file")
 virsh :: proc(p: ^Provider, args: ..string, stdin := "", timeout := 30, unless := "") -> (out: string, err: string) {
 	errors: string
 	code: int
@@ -299,7 +302,6 @@ lv_clone :: proc(template, storage_pool: string, req: Create_Request) -> (domain
 	return
 }
 
-@(private = "file")
 lv_volume :: proc(id: string) -> string {
 	return fmt.tprintf("%s.qcow2", id)
 }

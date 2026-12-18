@@ -24,6 +24,7 @@ Http_Request :: struct {
 	resolve: []string, // curl RESOLVE entries, "host:port:address"
 	timeout: int, // seconds, whole transfer; 0 = 60
 	unix_socket: string, // connect to this Unix socket instead of the URL's host
+	follow:  bool, // go where the server sends the request on to (https only), as a download site's mirrors need
 	// For an answer that comes in over minutes: stream is given each piece as it arrives (the
 	// response's body then stays empty), and the transfer ends early once abort says so. Both
 	// run with a default context. Optional.
@@ -96,6 +97,11 @@ http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 		curl.easy_setopt(h, .XFERINFODATA, &stream_req)
 	}
 
+	if req.follow {
+		curl.easy_setopt(h, .FOLLOWLOCATION, c.long(1))
+		curl.easy_setopt(h, .MAXREDIRS, c.long(8))
+		curl.easy_setopt(h, .REDIR_PROTOCOLS_STR, cstring("https"))
+	}
 	if req.unix_socket != "" {
 		curl.easy_setopt(h, .UNIX_SOCKET_PATH, strings.clone_to_cstring(req.unix_socket, ta))
 	}

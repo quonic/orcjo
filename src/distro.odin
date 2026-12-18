@@ -6,7 +6,10 @@ package orcjo
 // orcjo-bootstrap are those files, and the commands below are distro.sh's CHECK, RESET and WHY.
 // Keep the two in step.
 
+import "core:crypto/hash"
+import "core:encoding/hex"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 
 Distro :: struct {
@@ -66,6 +69,69 @@ distro_checksum :: proc(d: ^Distro, transport: proc(req: Http_Request) -> (Http_
 		return "", fmt.tprintf("%s has no SHA-256 for the image", d.sums)
 	}
 	return sum, ""
+}
+
+// Image_Download: where a download's pieces go (distro_download).
+@(private = "file")
+Image_Download :: struct {
+	file:   ^os.File,
+	sum:    hash.Context,
+	size:   i64,
+	failed: bool, // a piece could not be written
+	b:      ^Build,
+}
+
+DOWNLOAD_TIMEOUT :: 30 * 60 // seconds
+
+// distro_download fetches the distro's cloud image into a file, and compares it with sum, its
+// SHA-256 as distro_checksum gave it. For a provider whose host can't fetch it itself. The file
+// is the caller's to remove, also after an error.
+distro_download :: proc(d: ^Distro, sum, path: string, transport: proc(req: Http_Request) -> (Http_Response, string), b: ^Build) -> (size: i64, err: string) {
+	f, oerr := os.open(path, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
+	if oerr != nil {
+		return 0, fmt.tprintf("%s: %v", path, oerr)
+	}
+	dl := Image_Download{file = f, b = b}
+	hash.init(&dl.sum, .SHA256)
+	piece :: proc(data: []u8, user: rawptr) {
+		dl := (^Image_Download)(user)
+		if dl.failed {
+			return
+		}
+		if n, werr := os.write(dl.file, data); werr != nil || n != len(data) {
+			dl.failed = true
+			return
+		}
+		hash.update(&dl.sum, data)
+		dl.size += i64(len(data))
+	}
+	stop :: proc(user: rawptr) -> bool {
+		dl := (^Image_Download)(user)
+		return dl.failed || build_stopped(dl.b)
+	}
+	resp, herr := transport({method = "GET", url = d.image, timeout = DOWNLOAD_TIMEOUT, follow = true, stream = piece, abort = stop, user = &dl})
+	// A transport that does not stream (the tests') gives the answer as a whole.
+	if herr == "" && len(resp.body) > 0 {
+		piece(resp.body, &dl)
+	}
+	digest: [32]u8
+	hash.final(&dl.sum, digest[:])
+	cerr := os.close(f)
+	switch {
+	case build_stopped(b):
+		return 0, BUILD_STOPPED
+	case dl.failed || cerr != nil:
+		return 0, fmt.tprintf("writing %s failed: is there room for the image?", path)
+	case herr != "":
+		return 0, herr
+	case resp.status != 200:
+		return 0, fmt.tprintf("GET %s: HTTP %d", d.image, resp.status)
+	}
+	got_hex, _ := hex.encode(digest[:], context.temp_allocator)
+	if got := string(got_hex); got != sum {
+		return 0, fmt.tprintf("the image from %s is not the one its checksum list names (SHA-256 %s, expected %s)", d.image, got, sum)
+	}
+	return dl.size, ""
 }
 
 // checksum_of finds a file's checksum in a list as sha256sum writes it ("<hex>  <name>", or
