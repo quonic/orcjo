@@ -524,7 +524,7 @@ would break `--handle` binding (§1.1).
 Prerequisite fixed by the owner: pve1/pve2 rebooted, so the legacy `vmbr0v2`/`enp2s0.2` are gone
 and all three nodes now have only the VLAN-aware `vmbr0` (finding 3 in §10 is resolved).
 
-Scripts: [`spikes/windows-template/`](../spikes/windows-template/) (`build.sh create|provision|finalize`,
+Scripts: `spikes/windows-template/` (now [`templates/windows/`](../templates/windows/)) (`build.sh create|provision|finalize`,
 `autounattend.xml.in`, `setup.ps1`, `bootstrap.ps1`, `install-orcjo.ps1`),
 [`spikes/run-job-windows.sh`](../spikes/run-job-windows.sh), [`spikes/screenshot.sh`](../spikes/screenshot.sh)
 (QEMU `screendump` via the node, for watching unattended installs).
