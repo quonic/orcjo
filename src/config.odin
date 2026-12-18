@@ -8,6 +8,7 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 
 Os_Kind :: enum {
@@ -32,6 +33,29 @@ Pool :: struct {
 	warm_max_age:   int, // seconds before a warm VM is replaced
 }
 
+// Definition is a [template.NAME] section: a template OrcJo builds itself. NAME is what pools
+// name (`templates = @NAME`) and what the templates are tagged with.
+Definition :: struct {
+	name:      string,
+	base:      ^Distro,
+	providers: []int, // indexes in Config.providers: one template on each, and on each of nodes
+	nodes:     []string, // for providers with nodes: where its templates are built
+	net:       string, // Proxmox: the network of the build VM, and so of the job VMs
+	storage:   string, // Proxmox: where the template's disk goes
+	vga:       string, // Proxmox: the display
+	rebuild:   Rebuild,
+	keep:      int, // templates a newer one has replaced that stay, on each provider and node
+}
+
+// Rebuild says when a definition's templates are built anew: every so often, or at a time of day
+// (of one day of the week, or every day). The zero value: only when someone asks.
+Rebuild :: struct {
+	every:    i64, // seconds
+	by_clock: bool,
+	day:      int, // 0 = Sunday; -1 = every day
+	minute:   int, // of the day, by the server's clock
+}
+
 Config :: struct {
 	poll_interval:  int, // seconds
 	log_level:      string,
@@ -40,6 +64,7 @@ Config :: struct {
 	providers:      []Provider, // sorted by name
 	warm:           bool, // [orcjo] warm = on|off; off sets every pool's warm to 0
 	pools:          []Pool, // sorted by name
+	definitions:    []Definition, // sorted by name
 	web:            Web_Config,
 }
 
@@ -240,7 +265,132 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 	}
 	slice.sort_by(pools[:], proc(a, b: Pool) -> bool {return a.name < b.name})
 	cfg.pools = pools[:]
+
+	defs := make([dynamic]Definition)
+	for section in m {
+		if !strings.has_prefix(section, "template.") {
+			continue
+		}
+		def := Definition{name = strings.clone(section[len("template."):])}
+		if !valid_name(def.name) {
+			return {}, fmt.tprintf("config: [%s]: template names may only use a-z, 0-9 and -", section)
+		}
+		ok: bool
+		if def.base, ok = distro_by_name(get(m, section, "base")); !ok {
+			return {}, fmt.tprintf("config: [%s] base must be one of: %s", section, strings.join(distro_names(), ", ", context.temp_allocator))
+		}
+		def.nodes = split_list(get(m, section, "nodes"))
+		for n in def.nodes {
+			if !valid_tag_value(n) || strings.contains(n, ":") {
+				return {}, fmt.tprintf("config: [%s] nodes: not a node's name: %q", section, n)
+			}
+		}
+		def.net = strings.clone(get(m, section, "net", "bridge=vmbr0"))
+		def.storage = strings.clone(get(m, section, "storage", "local-zfs"))
+		def.vga = strings.clone(get(m, section, "vga", "serial0"))
+		if def.rebuild, ok = parse_rebuild(get(m, section, "rebuild")); !ok {
+			return {}, fmt.tprintf("config: [%s] rebuild: expected a time between builds (7d, 12h) or a time of day (Sun 03:00, 03:00), got %q", section, get(m, section, "rebuild"))
+		}
+		if def.keep, e = get_int(m, section, "keep", 1); e != "" {return {}, e}
+		if def.keep < 0 || def.keep > 20 {
+			return {}, fmt.tprintf("config: [%s] keep must be 0 to 20", section)
+		}
+		provs := make([dynamic]int)
+		for name in split_list(get(m, section, "providers")) {
+			found := -1
+			for pr, i in cfg.providers {
+				if pr.name == name {
+					found = i
+				}
+			}
+			if found < 0 {
+				return {}, fmt.tprintf("config: [%s] providers: no [provider.%s]", section, name)
+			}
+			if slice.contains(provs[:], found) {
+				return {}, fmt.tprintf("config: [%s] providers: %s is there twice", section, name)
+			}
+			append(&provs, found)
+		}
+		if len(provs) == 0 {
+			return {}, fmt.tprintf("config: [%s] providers is required: where the template is built", section)
+		}
+		def.providers = provs[:]
+		for i in def.providers {
+			pr := &cfg.providers[i]
+			if pr.type.build == nil {
+				return {}, fmt.tprintf("config: [%s] providers: OrcJo can't build templates on %s (%s) yet: use the scripts in templates/", section, pr.name, pr.type.name)
+			}
+			if pr.type.build_check != nil {
+				if why := pr.type.build_check(pr, def); why != "" {
+					return {}, fmt.tprintf("config: [%s] %s", section, why)
+				}
+			}
+		}
+		append(&defs, def)
+	}
+	slice.sort_by(defs[:], proc(a, b: Definition) -> bool {return a.name < b.name})
+	cfg.definitions = defs[:]
 	return cfg, ""
+}
+
+// parse_rebuild reads a definition's `rebuild`: "7d" or "12h" (the time between builds), or
+// "Sun 03:00" or "03:00" (a time of day, every week or every day). "" is no schedule.
+parse_rebuild :: proc(s: string) -> (r: Rebuild, ok: bool) {
+	if s == "" {
+		return {}, true
+	}
+	fields := strings.fields(s, context.temp_allocator)
+	clock := fields[len(fields) - 1]
+	if hours, sep, minutes := strings.partition(clock, ":"); sep != "" && len(fields) <= 2 {
+		h, hok := strconv.parse_int(hours, 10)
+		mi, mok := strconv.parse_int(minutes, 10)
+		if !hok || !mok || len(minutes) != 2 || h < 0 || h > 23 || mi < 0 || mi > 59 {
+			return {}, false
+		}
+		r = Rebuild{by_clock = true, day = -1, minute = h * 60 + mi}
+		if len(fields) == 2 {
+			for name, i in ([]string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}) {
+				if strings.equal_fold(fields[0], name) {
+					r.day = i
+				}
+			}
+			if r.day < 0 {
+				return {}, false
+			}
+		}
+		return r, true
+	}
+	if len(fields) != 1 || len(s) < 2 {
+		return {}, false
+	}
+	n, nok := strconv.parse_i64_of_base(s[:len(s) - 1], 10)
+	unit: i64
+	switch s[len(s) - 1] {
+	case 'd': unit = 86400
+	case 'h': unit = 3600
+	}
+	if !nok || unit == 0 || n < 1 || n > 3650 {
+		return {}, false
+	}
+	return Rebuild{every = n * unit}, true
+}
+
+// rebuild_next returns when a template built at `built` is due to be built anew (unix time), or 0
+// if the definition has no schedule. offset is what the server's clock is ahead of UTC, in seconds.
+rebuild_next :: proc(r: Rebuild, built, offset: i64) -> i64 {
+	switch {
+	case r.by_clock:
+		there := built + offset
+		at := there - there %% 86400 + i64(r.minute) * 60
+		// 1 January 1970 was a Thursday.
+		for at <= there || (r.day >= 0 && (at / 86400 + 4) %% 7 != i64(r.day)) {
+			at += 86400
+		}
+		return at - offset
+	case r.every > 0:
+		return built + r.every
+	}
+	return 0
 }
 
 // scope_prefix maps a config scope to the Forgejo API path prefix.

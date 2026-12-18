@@ -125,6 +125,22 @@ migrations := [?]cstring {
 		user TEXT NOT NULL,
 		at   INTEGER NOT NULL
 	) STRICT, WITHOUT ROWID;`,
+	// Template builds (builds.odin): what was built where, how it ended, and what it wrote.
+	`CREATE TABLE builds (
+		id         INTEGER PRIMARY KEY,
+		handle     TEXT NOT NULL UNIQUE,
+		definition TEXT NOT NULL,
+		provider   TEXT NOT NULL,
+		node       TEXT NOT NULL DEFAULT '',
+		why        TEXT NOT NULL, -- the user who asked for it, or '' for the schedule
+		started    INTEGER NOT NULL,
+		ended      INTEGER NOT NULL DEFAULT 0,
+		result     TEXT NOT NULL DEFAULT '', -- ok, failed or stopped, once it has ended
+		template   TEXT NOT NULL DEFAULT '', -- the id of the template it made
+		error      TEXT NOT NULL DEFAULT '',
+		log        TEXT NOT NULL DEFAULT ''
+	) STRICT;
+	CREATE INDEX builds_started ON builds(started);`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date.

@@ -217,3 +217,76 @@ test_config_forms :: proc(t: ^testing.T) {
 	list = config_consequences(old, new, &s)
 	testing.expect(t, len(list) == 1 && strings.contains(list[0], "another scope, and the 2 jobs"))
 }
+
+// A [template.NAME] section: added and changed with a form like a pool, but not without the
+// password, and not while a build runs.
+@(test)
+test_config_template_forms :: proc(t: ^testing.T) {
+	file := Config_File{path = "/x/orcjo.ini", editable = true, supervised = true}
+	c := Config_State{file = &file, text = TEST_INI}
+	c.m, _ = ini.load_map_from_string(TEST_INI, context.temp_allocator)
+	page, ok := form_view(c, {section = "template.", adding = true})
+	testing.expect(t, ok && strings.contains(page.live, "Add a template") && strings.contains(page.live, "<option>fedora-45</option>") && strings.contains(page.live, `name="f_rebuild"`) && strings.contains(page.live, "pools name it as @name"), page.live)
+
+	sent := make(map[string]string, context.temp_allocator)
+	sent["f_base"] = "fedora-45"
+	sent["f_providers"] = "p"
+	sent["f_nodes"] = "n"
+	sent["f_rebuild"] = "Sun 03:00"
+	sent["f_keep"] = ""
+	text, problem := form_apply(c, {section = "template.", adding = true, name = "fedora-45", sent = sent})
+	testing.expect(t, problem == "" && text == TEST_INI + "\n[template.fedora-45]\nbase = fedora-45\nproviders = p\nnodes = n\nrebuild = Sun 03:00\n", text)
+	testing.expect(t, config_needs_password(TEST_INI, text))
+	testing.expect_value(t, len(config_warnings(text)), 0)
+	// The provider can't build yet: OrcJo would not start with it.
+	_, err := config_try(text, env)
+	testing.expect(t, strings.contains(err, "needs build_storage"), err)
+	text = ini_set(ini_set(text, "provider.p", "build_storage", "local"), "provider.p", "template_ids", "9300-9399")
+	outline, terr := config_try(text, env)
+	testing.expect_value(t, terr, "")
+	testing.expect(t, len(outline.definitions) == 1 && outline.definitions[0] == "fedora-45" && outline.scheduled[0] && outline.keep[0] == 1)
+	testing.expect(t, strings.contains(config_warnings(ini_set(text, "template.fedora-45", "memory", "1"))[0], "has no setting memory"))
+
+	// Changing and removing one.
+	c.text = text
+	c.m, _ = ini.load_map_from_string(text, context.temp_allocator)
+	page, ok = form_view(c, {section = "template.fedora-45"})
+	testing.expect(t, ok && strings.contains(page.live, "Template fedora-45") && strings.contains(page.live, `value="Sun 03:00"`) && strings.contains(page.live, "<option selected>fedora-45</option>") && strings.contains(page.live, "Remove this template"), page.live)
+	clear(&sent)
+	sent["f_rebuild"] = ""
+	sent["f_keep"] = "3"
+	changed, cproblem := form_apply(c, {section = "template.fedora-45", sent = sent})
+	testing.expect(t, cproblem == "" && strings.contains(changed, "keep = 3") && !strings.contains(changed, "rebuild"), changed)
+	sent["remove"] = "1"
+	removed, rproblem := form_apply(c, {section = "template.fedora-45", sent = sent})
+	testing.expect(t, rproblem == "" && !strings.contains(removed, "[template.") && strings.contains(removed, "template_ids"), removed)
+
+	// The Configuration page lists it.
+	view := config_view(c, "", "", nil, env, Zone{})
+	testing.expect(t, strings.contains(view.live, "Templates OrcJo builds") && strings.contains(view.live, "<code>@fedora-45</code>") && strings.contains(view.live, "p (nodes n)") && strings.contains(view.live, `href="/config/edit?section=template.fedora-45"`) && strings.contains(view.live, `href="/config/add?kind=template"`), view.live)
+	c.text = TEST_INI
+	c.m, _ = ini.load_map_from_string(TEST_INI, context.temp_allocator)
+	view = config_view(c, "", "", nil, env, Zone{})
+	testing.expect(t, strings.contains(view.live, "None: the templates are built with the scripts"), view.live)
+
+	// What a new definition and a removed one do.
+	s := Shared_Snapshot{}
+	old, _ := config_try(TEST_INI, env)
+	list := config_consequences(old, outline, &s)
+	// (and that this test's configuration has no web interface)
+	testing.expect(t, len(list) == 2 && strings.contains(list[0], "OrcJo builds template fedora-45 right after the restart") && strings.contains(list[0], "with 1 before it"), list[0])
+	list = config_consequences(outline, old, &s)
+	testing.expect(t, len(list) == 2 && strings.contains(list[0], "OrcJo no longer builds template fedora-45"), list[0])
+	manual, _ := config_try(ini_set(text, "template.fedora-45", "rebuild", ""), env)
+	list = config_consequences(old, manual, &s)
+	testing.expect(t, strings.contains(list[0], "when someone asks for it on the Templates page"), list[0])
+
+	// While a template is being built the review has no button to save, but one to stop the build.
+	review := review_view(c, {text = text, title = "Review the change"}, &s, env)
+	testing.expect(t, strings.contains(review.live, `action="/config/save"`) && strings.contains(review.live, `name="password"`), review.live)
+	cur := Snapshot{}
+	cur.targets = {{definition = "fedora-45", provider = "p", node = "n", building = "ab12cd34"}}
+	s.cur = &cur
+	review = review_view(c, {text = text, title = "Review the change"}, &s, env)
+	testing.expect(t, !strings.contains(review.live, `action="/config/save"`) && strings.contains(review.live, `action="/templates/builds/stop"`) && strings.contains(review.live, "Template fedora-45 is being built on p, n."), review.live)
+}

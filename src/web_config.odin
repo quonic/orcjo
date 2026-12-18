@@ -37,7 +37,16 @@ section_title :: proc(section: string) -> string {
 	case "web": return "Web interface"
 	}
 	kind, _, name := strings.partition(section, ".")
-	return fmt.tprintf("%s %s", "Pool" if kind == "pool" else "Provider", name)
+	return fmt.tprintf("%s %s", kind_title(kind), name)
+}
+
+@(private = "file")
+kind_title :: proc(kind: string) -> string {
+	switch kind {
+	case "pool": return "Pool"
+	case "template": return "Template"
+	}
+	return "Provider"
 }
 
 // section_names returns the names after "pool." or "provider.", in the file's order.
@@ -76,12 +85,14 @@ restart_note :: proc(s: ^Shared_Snapshot) -> string {
 }
 
 // config_view is the Configuration page.
-config_view :: proc(c: Config_State, restarting: string, versions: []Config_Version, getenv: proc(key: string) -> string, z: Zone) -> Page {
+// building is builds_notice's text.
+config_view :: proc(c: Config_State, restarting, building: string, versions: []Config_Version, getenv: proc(key: string) -> string, z: Zone) -> Page {
 	b := page_builder()
 	page := Page{menu = .Config, title = "Configuration", path = "/config"}
 	if restarting != "" {
 		html(&b, `<p class="notice" role="status">{}</p>`, restarting)
 	}
+	html(&b, `{}`, Raw(building))
 	if c.read_err != "" {
 		html(&b, `<p class="notice critical" role="alert">OrcJo {}. It goes on with the configuration it started with, but could not start again.</p>`, c.read_err)
 		page.live = strings.to_string(b)
@@ -92,7 +103,7 @@ config_view :: proc(c: Config_State, restarting: string, versions: []Config_Vers
 		html(&b, `<p class="notice critical" role="alert">The file has a mistake, so OrcJo could not start again: {}</p>`, err)
 	} else if c.text != c.file.text && restarting == "" {
 		html(&b, `<div class="notice warning" role="status"><p>The file has changes that OrcJo does not use yet. It reads the file when it starts.</p>`)
-		if c.file.supervised {
+		if c.file.supervised && building == "" {
 			html(&b, `<form method="post" action="/config/restart"><button>Restart OrcJo</button></form>`)
 		}
 		html(&b, `</div>`)
@@ -117,7 +128,22 @@ config_view :: proc(c: Config_State, restarting: string, versions: []Config_Vers
 		s := fmt.tprintf("provider.%s", name)
 		html(&b, `<tr><td><strong>{}</strong></td><td>{}</td><td class="wrap">{}</td><td><a href="/config/edit?section={}" aria-label="{} provider {}">{}</a></td></tr>`, name, ini_get(c.m, s, "type"), ini_get(c.m, s, "url"), url_escape_string(s), action, name, action)
 	}
-	html(&b, `</tbody></table></div></section><section class="card"><h2>OrcJo</h2><div class="scroll"><table><tbody>`)
+	html(&b, `</tbody></table></div></section><section class="card"><div class="title"><h2>Templates OrcJo builds</h2>{}</div>`, Raw(`<a href="/config/add?kind=template">Add a template</a>`) if c.file.editable else Raw(""))
+	if names := section_names(c.text, "template."); len(names) == 0 {
+		html(&b, `<p class="empty">None: the templates are built with the scripts in templates/ and images/. One that OrcJo builds itself is built anew on a schedule, and from the Templates page.</p>`)
+	} else {
+		html(&b, `<div class="scroll"><table><thead><tr><th>Definition</th><th>System</th><th>Where</th><th>Built anew</th><th></th></tr></thead><tbody>`)
+		for name in names {
+			s := fmt.tprintf("template.%s", name)
+			where_ := ini_get(c.m, s, "providers", "–")
+			if nodes := ini_get(c.m, s, "nodes"); nodes != "" {
+				where_ = fmt.tprintf("%s (nodes %s)", where_, nodes)
+			}
+			html(&b, `<tr><td><code>@{}</code></td><td>{}</td><td class="wrap">{}</td><td>{}</td><td><a href="/config/edit?section={}" aria-label="{} template {}">{}</a></td></tr>`, name, ini_get(c.m, s, "base", "–"), where_, ini_get(c.m, s, "rebuild", "only when asked"), url_escape_string(s), action, name, action)
+		}
+		html(&b, `</tbody></table></div>`)
+	}
+	html(&b, `</section><section class="card"><h2>OrcJo</h2><div class="scroll"><table><tbody>`)
 	row :: proc(b: ^strings.Builder, section, what, action: string) {
 		html(b, `<tr><td><strong>{}</strong></td><td class="wrap">{}</td><td><a href="/config/edit?section={}" aria-label="{} {}">{}</a></td></tr>`, section_title(section), what, section, action, section_title(section), action)
 	}
@@ -161,7 +187,7 @@ warnings :: proc(b: ^strings.Builder, text: string) {
 
 // Config_Form is a form for one section, as first opened or as sent with a problem.
 Config_Form :: struct {
-	section: string, // "pool.arch"; for a new one, "pool." or "provider."
+	section: string, // "pool.arch"; for a new one, "pool.", "provider." or "template."
 	adding:  bool,
 	name:    string, // what was typed for a new one
 	type:    string, // of a provider
@@ -182,13 +208,16 @@ form_fields :: proc(c: Config_State, f: Config_Form) -> (fields: []Config_Field,
 		}
 		return
 	}
-	if fields, known = config_fields(c.m, f.section); !known || !strings.has_prefix(f.section, "pool.") {
+	if fields, known = config_fields(c.m, f.section); !known || strings.has_prefix(f.section, "provider.") {
 		return
 	}
 	own := make([]Config_Field, len(fields), context.temp_allocator)
 	copy(own, fields)
 	for &field in own {
-		if field.key == "provider" {
+		if field.key == "base" && strings.has_prefix(f.section, "template.") {
+			field.options = distro_names()
+		}
+		if field.key == "provider" && strings.has_prefix(f.section, "pool.") {
 			field.options = section_names(c.text, "provider.")
 			field.required = len(field.options) > 1
 			if !field.required && len(field.options) == 1 {
@@ -219,7 +248,11 @@ form_view :: proc(c: Config_State, f: Config_Form) -> (page: Page, ok: bool) {
 	kind, _, _ := strings.partition(f.section, ".")
 	title := section_title(f.section)
 	if f.adding {
-		title = "Add a pool" if kind == "pool" else fmt.tprintf("Add a provider of type %s", f.type)
+		switch kind {
+		case "pool": title = "Add a pool"
+		case "template": title = "Add a template"
+		case: title = fmt.tprintf("Add a provider of type %s", f.type)
+		}
 	}
 	html(&b, `<section class="card form"><h2>{}</h2>`, title)
 	if f.problem != "" {
@@ -228,7 +261,7 @@ form_view :: proc(c: Config_State, f: Config_Form) -> (page: Page, ok: bool) {
 	html(&b, `<form method="post" action="/config/edit"><input type="hidden" name="section" value="{}">`, f.section)
 	if f.adding {
 		html(&b, `<input type="hidden" name="adding" value="1"><input type="hidden" name="type" value="{}">
-<label>Name<input name="name" value="{}" required maxlength="32" pattern="[a-z0-9\-]+" autocapitalize="none" spellcheck="false" aria-describedby="h_name"><small id="h_name">a-z, 0-9 and -. It can't be changed later: OrcJo finds its machines by it.</small></label>`, f.type, f.name)
+<label>Name<input name="name" value="{}" required maxlength="32" pattern="[a-z0-9\-]+" autocapitalize="none" spellcheck="false" aria-describedby="h_name"><small id="h_name">a-z, 0-9 and -. It can't be changed later: {}</small></label>`, f.type, f.name, "pools name it as @name, and OrcJo finds its templates by it." if kind == "template" else "OrcJo finds its machines by it.")
 	}
 	for field in fields {
 		value := f.sent[strings.concatenate({FIELD_PREFIX, field.key}, context.temp_allocator)] if f.sent != nil else ini_get(c.m, f.section, field.key)
@@ -262,7 +295,7 @@ form_view :: proc(c: Config_State, f: Config_Form) -> (page: Page, ok: bool) {
 	}
 	if c.file.editable {
 		html(&b, `<div class="buttons"><button class="primary">Review the change</button>`)
-		if !f.adding && (kind == "pool" || kind == "provider") {
+		if !f.adding && (kind == "pool" || kind == "provider" || kind == "template") {
 			html(&b, `<button name="remove" value="1" formnovalidate>Remove this {}</button>`, kind)
 		}
 		html(&b, `</div>`)
@@ -276,7 +309,7 @@ form_apply :: proc(c: Config_State, f: Config_Form) -> (text: string, problem: s
 	section := f.section
 	text = c.text
 	if f.adding {
-		if section != "pool." && section != "provider." {
+		if section != "pool." && section != "provider." && section != "template." {
 			return "", "There is no such section."
 		}
 		if !valid_name(f.name) {
@@ -383,6 +416,18 @@ config_consequences :: proc(old, new: Config_Outline, s: ^Shared_Snapshot) -> []
 			append(&out, fmt.tprintf("Pool %s goes. A job it gets before the restart is cut off.", name))
 		}
 	}
+	for name in old.definitions {
+		if !slice.contains(new.definitions, name) {
+			append(&out, fmt.tprintf("OrcJo no longer builds template %s. The templates it has built stay, and pools that name @%s go on with the newest; OrcJo neither replaces nor removes them.", name, name))
+		}
+	}
+	for name, i in new.definitions {
+		if slice.contains(old.definitions, name) {
+			continue
+		}
+		when_ := "right after the restart wherever it has none, and from then on by its schedule" if new.scheduled[i] else "when someone asks for it on the Templates page"
+		append(&out, fmt.tprintf("OrcJo builds template %s %s. Templates that are there and tagged for @%s count as its earlier builds: on each node the newest stays, with %d before it, and OrcJo removes the others once no pool uses them and no machine is made from them.", name, when_, name, new.keep[i]))
+	}
 	switch {
 	case !new.web.enabled:
 		append(&out, "This turns the web interface off. Only someone on the server can turn it on again.")
@@ -417,7 +462,11 @@ review_view :: proc(c: Config_State, r: Config_Review, s: ^Shared_Snapshot, gete
 	}
 	warnings(&b, r.text)
 	render_diff(&b, diff_lines(c.text, r.text))
-	if err == "" && c.file.editable {
+	building := builds_active(s) > 0
+	if building {
+		builds_notice(&b, s)
+	}
+	if err == "" && c.file.editable && !building {
 		html(&b, `<form method="post" action="/config/save"><input type="hidden" name="base" value="{}"><textarea name="text" hidden>
 {}</textarea>`, text_id(c.text), r.text)
 		if config_needs_password(c.text, r.text) {

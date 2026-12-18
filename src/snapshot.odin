@@ -17,6 +17,9 @@ Shared_Snapshot :: struct {
 	restart_at:    time.Time, // when the web interface asked for a restart ({} if it has not)
 	paused:        map[string]Pause, // pool -> (keys heap-owned); see actions.odin
 	removals:      map[string]Removal, // machine key -> (keys heap-owned)
+	build_asks:    [dynamic]Build_Ask, // builds asked for since the last tick (builds.odin)
+	build_stops:   map[string]string, // build handle -> the user who stops it (both heap-owned)
+	template_removals: map[string]Template_Removal, // template key -> (keys heap-owned)
 	started:       time.Time,
 	poll_interval: int, // seconds
 	forgejo_url:   string, // without a / at the end
@@ -35,6 +38,7 @@ Snapshot :: struct {
 	machines:        []Machine_View, // by pool, then state, then key
 	templates:       []Template_View, // by definition, then where, the newest first
 	jobs:            []Job_View, // jobs no runner has taken yet
+	targets:         []Target_View, // where templates are built: by definition, then provider, then node
 }
 
 Provider_View :: struct {
@@ -125,6 +129,7 @@ Tick_View :: struct {
 	templates:  [][]Template, // per pool, in the order of Config.pools: what it clones from in this tick
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
 	paused:     map[string]bool, // pools that are paused
+	targets:    []Target_View, // where templates are built, and how that stands
 }
 
 shared_make :: proc(cfg: Config) -> ^Shared_Snapshot {
@@ -134,6 +139,8 @@ shared_make :: proc(cfg: Config) -> ^Shared_Snapshot {
 	s.forgejo_url = strings.trim_right(cfg.forgejo_url, "/")
 	s.paused = make(map[string]Pause)
 	s.removals = make(map[string]Removal)
+	s.build_stops = make(map[string]string)
+	s.template_removals = make(map[string]Template_Removal)
 	return s
 }
 
@@ -340,6 +347,16 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 	})
 	s.machines = machines[:]
 	s.templates = template_views(d, v, a)
+	s.targets = make([]Target_View, len(v.targets), a)
+	for t, i in v.targets {
+		c := t // the definition, its base, the provider and the node are the config's
+		c.template = strings.clone(t.template, a)
+		c.schedule = strings.clone(t.schedule, a)
+		c.building = strings.clone(t.building, a)
+		c.step = strings.clone(t.step, a)
+		c.failed = strings.clone(t.failed, a)
+		s.targets[i] = c
+	}
 	s.at = now
 	s.took = time.diff(v.start, now)
 	return s

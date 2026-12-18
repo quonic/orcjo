@@ -199,7 +199,6 @@ test_auth_survives_restart_and_setup_file :: proc(t: ^testing.T) {
 
 // ---- pages ----
 
-@(private = "file")
 test_snapshot :: proc() -> Snapshot {
 	providers := make([]Provider_View, 2, context.temp_allocator)
 	providers[0] = {name = "pve", type = "proxmox", ok_at = time.now(), machines = 3}
@@ -248,7 +247,7 @@ test_templates_page :: proc(t: ^testing.T) {
 	cur.pools[0].no_template = true
 	cur.pools[0].definitions = {"pve3:@<win>"}
 	s := Shared_Snapshot{cur = &cur, started = time.now(), poll_interval = 5}
-	page := render_templates(&s, Zone{}, time.unix(86400 + 7200, 0))
+	page := render_templates(&s, nil, Zone{}, time.unix(86400 + 7200, 0))
 	for bad in ([]string{"<45>", "<gpu>", "<img>", "<win>"}) {
 		testing.expectf(t, !strings.contains(page, bad), "%q is in the page", bad)
 	}
@@ -260,7 +259,7 @@ test_templates_page :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(overview, "has nothing to make machines from") && strings.contains(overview, "No template") && !strings.contains(overview, "Everything is working"))
 
 	cur.templates = nil
-	testing.expect(t, strings.contains(render_templates(&s, Zone{}, time.now()), "No templates."))
+	testing.expect(t, strings.contains(render_templates(&s, nil, Zone{}, time.now()), "No templates."))
 }
 
 @(test)

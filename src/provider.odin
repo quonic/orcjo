@@ -113,6 +113,21 @@ Provider_Type :: struct {
 	agent_ping:      proc(p: ^Provider, node, id: string) -> bool,
 	// write_file writes a whole file inside the running machine (the mailbox, model.odin).
 	write_file:      proc(p: ^Provider, node, id, path, content: string) -> (err: string),
+
+	// Building templates (builds.odin). Optional (nil): the provider's templates are then built
+	// some other way, such as the scripts in templates/.
+	//
+	// build_check says why this provider can't build a definition, or "". It is asked when the
+	// configuration is read, and must not contact the platform. Optional.
+	build_check:     proc(p: ^Provider, def: Definition) -> (err: string),
+	// build makes one template and returns its id. It runs in a thread of its own and may take
+	// long. It writes what it does with build_log, gives up when build_stopped says so, and names
+	// the machine it builds on with build_machine before it makes it. That machine carries
+	// build_tags until the template is finished; only then does it get template_tags, which is
+	// what makes pools use it. On failure build removes what it made.
+	build:           proc(p: ^Provider, b: ^Build) -> (id: string, err: string),
+	// remove_template removes a template nothing is made from any more. With build.
+	remove_template: proc(p: ^Provider, node, id: string) -> (err: string),
 }
 
 // provider_types: every provider type OrcJo knows. Add new ones here.

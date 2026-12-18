@@ -285,12 +285,10 @@ late :: proc(s: ^Shared_Snapshot, now: time.Time) -> bool {
 	return time.diff(last, now) > max(60 * time.Second, 5 * time.Duration(s.poll_interval) * time.Second)
 }
 
-@(private = "file")
 seconds_since :: proc(t, now: time.Time) -> i64 {
 	return i64(time.duration_seconds(time.diff(t, now)))
 }
 
-@(private = "file")
 render_no_poll_yet :: proc(b: ^strings.Builder, s: ^Shared_Snapshot, now: time.Time) -> string {
 	if late(s, now) {
 		html(b, `<p class="notice critical" role="alert">OrcJo started {} ago and has not finished its first poll. Its log may say why.</p>`, short_duration(seconds_since(s.started, now)))
@@ -315,6 +313,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 	}
 	for p in cur.pools {
 		failing += int(p.failing || p.no_template)
+	}
+	for t in cur.targets {
+		failing += int(t.failed != "")
 	}
 	stuck := late(s, now)
 	forgejo_bad := cur.forgejo_checked && cur.forgejo_err != ""
@@ -344,6 +345,12 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		}
 		if p.no_template {
 			html(&b, `<p class="notice critical" role="alert">Pool {} has nothing to make machines from: no template is built for {}. Its jobs wait, or go to another pool. See <a href="/templates">Templates</a>.</p>`, p.name, strings.join(p.definitions, ", ", context.temp_allocator))
+		}
+	}
+
+	for t in cur.targets {
+		if t.failed != "" {
+			html(&b, `<p class="notice warning" role="status">The last build of template {} on {}{} failed. Pools that use it go on with the template they have. <a href="/templates">Templates</a> says why.</p>`, t.definition, t.provider, fmt.tprintf(", %s", t.node) if t.node != "" else "")
 		}
 	}
 
@@ -470,7 +477,6 @@ link :: proc(b: ^strings.Builder, url, text: string) {
 	}
 }
 
-@(private = "file")
 footer :: proc(b: ^strings.Builder, s: ^Shared_Snapshot, now: time.Time) {
 	html(
 		b,
@@ -538,71 +544,6 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		html(&b, `</tbody></table></div>`)
 	}
 	html(&b, `</section>`)
-	footer(&b, s, now)
-	return strings.to_string(b)
-}
-
-// TEMPLATES_INTRO is above the list, where it is not replaced.
-TEMPLATES_INTRO :: `<p class="lead">What OrcJo makes its machines from. A pool that names a definition, such as <code>templates = @fedora-45</code>, uses the newest template built for it on each node, so a new build takes over by itself.</p>
-`
-
-// render_templates is called with s.mu held, like render_machines.
-render_templates :: proc(s: ^Shared_Snapshot, z: Zone, now: time.Time) -> string {
-	b := page_builder()
-	cur := s.cur
-	if cur == nil {
-		return render_no_poll_yet(&b, s, now)
-	}
-	if late(s, now) {
-		html(&b, `<p class="notice critical" role="alert">OrcJo has not finished a poll for {}. This list is that old.</p>`, short_duration(seconds_since(cur.at, now)))
-	}
-	for p in cur.providers {
-		if p.err != "" {
-			html(&b, `<p class="notice critical" role="alert">Provider {} does not answer, so what is known of its templates is missing here.</p>`, p.name)
-		}
-	}
-	for p in cur.pools {
-		if p.no_template {
-			html(&b, `<p class="notice critical" role="alert">Pool {} has nothing to make machines from: no template is built for {}.</p>`, p.name, strings.join(p.definitions, ", ", context.temp_allocator))
-		}
-	}
-	html(&b, `<section class="card">`)
-	if len(cur.templates) == 0 {
-		html(&b, `<p class="empty">No templates.</p>`)
-	} else {
-		html(&b, `<div class="scroll"><table>
-<thead><tr><th>Template</th><th>Definition</th><th>Where</th><th>Built</th><th>State</th><th>Pools</th><th class="num">Machines</th></tr></thead><tbody>`)
-		for t in cur.templates {
-			// Names and times stay on one line: a narrow window scrolls the table sideways instead.
-			html(&b, `<tr><td class="nowrap"><strong>{}</strong></td><td>`, t.id)
-			if t.definition != "" {
-				html(&b, `<code>@{}</code>`, t.definition)
-			} else {
-				html(&b, `<span class="empty">none</span>`)
-			}
-			html(&b, `</td><td class="nowrap">{}{}</td><td class="time">`, t.provider, fmt.tprintf(", %s", t.node) if t.node != "" else "")
-			if t.built > 0 {
-				html(&b, `{} <small>{} ago</small>`, when_text(z, t.built), short_duration(time.time_to_unix(now) - t.built))
-			} else {
-				html(&b, `<span class="empty">not known</span>`)
-			}
-			state: Raw
-			switch t.state {
-			case .Used: state = badge(.Good, "In use")
-			case .Replaced: state = badge(.Neutral, "Replaced by a newer one")
-			case .Unused: state = badge(.Neutral, "Not used")
-			}
-			html(&b, `</td><td>{}</td><td>`, state)
-			for name, i in t.pools {
-				// A list of pools may break between two names, not inside one.
-				html(&b, `{}<span class="nowrap">{}</span>`, ", " if i > 0 else "", name)
-			}
-			html(&b, `</td><td class="num">{}</td></tr>`, t.machines)
-		}
-		html(&b, `</tbody></table></div>`)
-	}
-	html(&b, `</section>`)
-	zone_note(&b, z)
 	footer(&b, s, now)
 	return strings.to_string(b)
 }

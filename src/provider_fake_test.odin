@@ -29,6 +29,15 @@ fake_provider_type := Provider_Type {
 	set_tags        = fake_set_tags,
 	agent_ping      = proc(p: ^Provider, node, id: string) -> bool {st, err := fake_status(p, node, id); return err == "" && st.status == "running"},
 	write_file      = fake_write_file,
+	build           = fake_build,
+	remove_template = proc(p: ^Provider, node, id: string) -> string {
+		f := (^Fake_Provider)(p.data)
+		sync.mutex_lock(&f.mu)
+		f.removes += 1
+		fail := f.fail_remove
+		sync.mutex_unlock(&f.mu)
+		return "fake: the template is in use" if fail else fake_destroy(p, node, id)
+	},
 }
 
 Fake_Machine :: struct {
@@ -42,6 +51,13 @@ Fake_Provider :: struct {
 	machines: [dynamic]Fake_Machine,
 	creates:  int,
 	fail_list, fail_create: bool,
+	builds:     int,
+	fail_build: bool,
+	hold_build: bool, // a build waits while this is set (atomic)
+	fail_remove: bool,
+	removes:    int, // tries to remove a template
+	end_build_in_list: bool, // the next list lets the build go and waits for its end, after it has read the machines
+	built:      int, // builds that ended
 }
 
 @(private = "file")
@@ -66,6 +82,20 @@ fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
 	out := make([]Machine, len(f.machines), context.temp_allocator)
 	for m, i in f.machines {
 		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(m.tags, context.temp_allocator), uptime = 1 if m.status == "running" else 0, template = has_template_tag(m.tags)}
+	}
+	if f.end_build_in_list {
+		// The list is a moment old by the time the tick uses it: the build ends in between.
+		f.end_build_in_list = false
+		built := f.built
+		sync.atomic_store(&f.hold_build, false)
+		for f.built == built {
+			sync.mutex_unlock(&f.mu)
+			time.sleep(time.Millisecond)
+			sync.mutex_lock(&f.mu)
+		}
+		sync.mutex_unlock(&f.mu)
+		time.sleep(20 * time.Millisecond) // the build's thread ends
+		sync.mutex_lock(&f.mu)
 	}
 	return out, ""
 }
@@ -143,6 +173,39 @@ fake_write_file :: proc(p: ^Provider, node, id, path, content: string) -> string
 	}
 	f.machines[i].files[strings.clone(path)] = strings.clone(content)
 	return ""
+}
+
+// fake_build makes a machine with the build's tags, and a template of it when the test lets it.
+fake_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
+	f := fake_of(p)
+	sync.mutex_lock(&f.mu)
+	f.next += 1
+	f.builds += 1
+	id = fmt.tprintf("t%d", f.next)
+	fail := f.fail_build
+	sync.mutex_unlock(&f.mu)
+	build_machine(b, id)
+	sync.mutex_lock(&f.mu)
+	append(&f.machines, Fake_Machine{id = strings.clone(id), tags = strings.clone(build_tags(b.def.name)), status = strings.clone("running")})
+	sync.mutex_unlock(&f.mu)
+	build_log(b, "fake build of %s", b.def.name)
+	build_output(b, "output <b>\n")
+	for sync.atomic_load(&f.hold_build) {
+		if !build_wait(b, 2 * time.Millisecond) {
+			fake_destroy(p, "", id)
+			return "", BUILD_STOPPED
+		}
+	}
+	if fail {
+		fake_destroy(p, "", id)
+		return "", "fake: build failed"
+	}
+	fake_set_tags(p, "", id, template_tags(b.def.name, time.time_to_unix(time.now())), "")
+	fake_set_status(p, id, "stopped")
+	sync.mutex_lock(&f.mu)
+	f.built += 1
+	sync.mutex_unlock(&f.mu)
+	return id, ""
 }
 
 // ---- fake Forgejo: waiting jobs and runners in the admin scope ----
@@ -846,4 +909,378 @@ test_daemon_writes_history :: proc(t: ^testing.T) {
 	testing.expect_value(t, history_prune(db, time.time_to_unix(time.now()) + 10), "")
 	n, err = db_int(db, "SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM failures) + (SELECT count(*) FROM repos)")
 	testing.expect_value(t, n, 0)
+}
+
+// ---- template builds ----
+
+// define makes the daemon build a template "lin" for its pool.
+@(private = "file")
+define :: proc(d: ^Daemon, rebuild: Rebuild, keep := 1) {
+	base, _ := distro_by_name("fedora-45")
+	defs := make([]Definition, 1)
+	defs[0] = Definition{name = "lin", base = base, providers = make([]int, 1), rebuild = rebuild, keep = keep}
+	d.cfg.definitions = defs
+	named := make([]Template_Ref, 1)
+	named[0] = Template_Ref{name = "lin"}
+	d.cfg.pools[0].templates = nil
+	d.cfg.pools[0].named = named
+	d.shared = shared_make(d.cfg)
+}
+
+@(private = "file")
+wait_for_builds :: proc(d: ^Daemon) {
+	for {
+		sync.mutex_lock(&d.mu)
+		n := len(d.builds)
+		sync.mutex_unlock(&d.mu)
+		if n == 0 {
+			return
+		}
+		time.sleep(2 * time.Millisecond)
+	}
+}
+
+// age says that a template was built long ago.
+@(private = "file")
+age :: proc(f: ^Fake_Provider, id: string, built: i64) {
+	sync.guard(&f.mu)
+	for &m in f.machines {
+		if m.id == id {
+			m.tags = template_tags("lin", built, context.allocator)
+		}
+	}
+}
+
+@(private = "file")
+fake_ids :: proc(f: ^Fake_Provider) -> string {
+	sync.guard(&f.mu)
+	ids := make([dynamic]string, context.temp_allocator)
+	for m in f.machines {
+		append(&ids, m.id)
+	}
+	return strings.join(ids[:], " ", context.temp_allocator)
+}
+
+// A definition with a schedule: built when there is none, built anew when it is due, and the ones
+// replaced are removed beyond `keep`.
+@(test)
+test_daemon_builds_templates :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("builds", 0)
+	define(d, Rebuild{every = 3600})
+	now := time.time_to_unix(time.now())
+
+	// Nothing is built yet: a build starts. Its machine is no template, and is left alone.
+	sync.atomic_store(&f.hold_build, true)
+	tick(d)
+	s := d.shared.cur
+	testing.expect_value(t, len(s.targets), 1)
+	testing.expect(t, s.targets[0].building != "" && s.targets[0].template == "" && s.targets[0].definition == "lin" && s.targets[0].provider == "fk")
+	testing.expect(t, s.pools[0].no_template)
+	testing.expect_value(t, builds_active(d.shared), 1)
+	tick(d)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, f.builds, 1)
+	testing.expect_value(t, fake_ids(f), "t1")
+	testing.expect_value(t, len(d.shared.cur.templates), 0)
+
+	// It ends while a tick has the list of machines in hand, in which it is no template yet: no
+	// second build starts for that. Then the pool has its template, and the schedule waits.
+	f.end_build_in_list = true
+	tick(d)
+	wait_for_builds(d)
+	testing.expect_value(t, f.builds, 1)
+	testing.expect_value(t, f.built, 1)
+	tick(d)
+	s = d.shared.cur
+	testing.expect(t, s.targets[0].building == "" && s.targets[0].template == "t1" && s.targets[0].failed == "")
+	testing.expect(t, s.targets[0].built >= now && s.targets[0].next == s.targets[0].built + 3600)
+	testing.expect(t, !s.pools[0].no_template)
+	testing.expect(t, s.templates[0].id == "t1" && s.templates[0].state == .Used)
+	testing.expect_value(t, builds_active(d.shared), 0)
+	tick(d)
+	testing.expect_value(t, f.builds, 1)
+
+	// A job gets a machine from it.
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "B-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "t1 m2")
+
+	// It is due: a new one is built next to it, and takes over. The old one stays (keep = 1).
+	age(f, "t1", now - 7200)
+	tick(d)
+	wait_for_builds(d)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, f.builds, 2)
+	testing.expect_value(t, fake_ids(f), "t1 m2 t3")
+	s = d.shared.cur
+	testing.expect(t, s.targets[0].template == "t3")
+	testing.expect(t, s.templates[0].id == "t3" && s.templates[0].state == .Used && s.templates[1].id == "t1" && s.templates[1].state == .Replaced)
+
+	// The next one: the oldest goes, but not while a machine is made from it.
+	age(f, "t1", now - 20000)
+	age(f, "t3", now - 10000)
+	tick(d)
+	wait_for_builds(d)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, f.builds, 3)
+	testing.expect_value(t, fake_ids(f), "t1 m2 t3 t4")
+	fake_destroy(&d.cfg.providers[0], "", "m2")
+	clear(&fj_fake.jobs)
+	// The platform refuses: OrcJo does not try again with every poll.
+	f.fail_remove = true
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+		tick(d)
+		tick(d)
+	}
+	testing.expect_value(t, f.removes, 1)
+	testing.expect_value(t, fake_ids(f), "t1 t3 t4")
+	f.fail_remove = false
+	key_put(&d.remove_failed, "fk//t1", time.time_add(time.now(), -time.Second)) // ten minutes on
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "t3 t4")
+	testing.expect_value(t, len(d.remove_failed), 0)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "t3 t4")
+	testing.expect_value(t, f.removes, 2)
+}
+
+// A build that fails is tried again later, not at once; someone who asks does not wait; a build
+// that is stopped cleans up and stays stopped.
+@(test)
+test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, _ := fake_daemon("buildfails", 0)
+	define(d, Rebuild{every = 3600})
+	f.fail_build = true
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+		wait_for_builds(d)
+		tick(d)
+		tick(d)
+	}
+	s := d.shared.cur
+	testing.expect_value(t, f.builds, 1)
+	testing.expect_value(t, fake_ids(f), "")
+	testing.expect(t, s.targets[0].failed == "fake: build failed" && s.targets[0].building == "" && time.diff(time.now(), s.targets[0].retry_at) > 5 * time.Minute, s.targets[0].failed)
+	overview := render_overview(d.shared, time.now())
+	testing.expect(t, strings.contains(overview, "The last build of template lin on fk failed") && !strings.contains(overview, "Everything is working"))
+
+	// Someone asks: it is built now. Twice asked is one build.
+	f.fail_build = false
+	sync.atomic_store(&f.hold_build, true)
+	{
+		sync.guard(&d.shared.mu)
+		build_ask(d.shared, "lin", "fk", "", "jo")
+		build_ask(d.shared, "lin", "fk", "", "al")
+		testing.expect_value(t, builds_active(d.shared), 1)
+	}
+	tick(d)
+	s = d.shared.cur
+	testing.expect_value(t, f.builds, 2)
+	testing.expect(t, s.targets[0].building != "" && !s.targets[0].stopping)
+	testing.expect_value(t, len(d.shared.build_asks), 0)
+
+	// It is stopped: its machine goes, it counts as no failure, and the schedule leaves it alone.
+	{
+		sync.guard(&d.shared.mu)
+		build_stop_ask(d.shared, s.targets[0].building, "jo")
+	}
+	tick(d)
+	testing.expect(t, d.shared.cur.targets[0].stopping)
+	wait_for_builds(d)
+	tick(d)
+	tick(d)
+	s = d.shared.cur
+	testing.expect_value(t, f.builds, 2)
+	testing.expect_value(t, fake_ids(f), "")
+	testing.expect(t, s.targets[0].building == "" && s.targets[0].failed == "" && time.diff(time.now(), s.targets[0].retry_at) > 30 * time.Minute)
+	testing.expect_value(t, len(d.shared.build_stops), 0)
+
+	// A restart is wanted: no build starts, an ask is dropped, and a build that runs gives way.
+	d.shared.restart_at = time.time_add(time.now(), -2 * time.Second)
+	{
+		sync.guard(&d.shared.mu)
+		build_ask(d.shared, "lin", "fk", "", "jo")
+	}
+	tick(d)
+	testing.expect_value(t, f.builds, 2)
+	testing.expect_value(t, len(d.shared.build_asks), 0)
+	testing.expect(t, restart_due(d))
+	d.shared.restart_at = {}
+	{
+		sync.guard(&d.shared.mu)
+		build_ask(d.shared, "lin", "fk", "", "jo")
+	}
+	tick(d)
+	testing.expect_value(t, f.builds, 3)
+	d.shared.restart_at = time.time_add(time.now(), -2 * time.Second)
+	testing.expect(t, !restart_due(d), "a build runs")
+	tick(d)
+	wait_for_builds(d)
+	testing.expect(t, restart_due(d))
+	testing.expect_value(t, fake_ids(f), "")
+}
+
+// A machine a build left behind is removed, in the second tick that sees it. An ask waits while
+// its provider does not answer.
+@(test)
+test_daemon_build_leftovers_and_waiting_asks :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, _ := fake_daemon("leftovers", 0)
+	define(d, Rebuild{})
+	append(&f.machines, Fake_Machine{id = strings.clone("old"), tags = strings.clone(build_tags("lin")), status = strings.clone("running")})
+	append(&f.machines, Fake_Machine{id = strings.clone("tpl"), tags = template_tags("lin", 100, context.allocator), status = strings.clone("stopped")})
+	append(&f.machines, Fake_Machine{id = strings.clone("other"), tags = strings.clone("someone-elses"), status = strings.clone("running")})
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "old tpl other")
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "tpl other")
+	testing.expect_value(t, f.builds, 0) // no schedule
+	testing.expect(t, d.shared.cur.targets[0].next == 0 && d.shared.cur.targets[0].template == "tpl")
+
+	f.fail_list = true
+	{
+		sync.guard(&d.shared.mu)
+		build_ask(d.shared, "lin", "fk", "", "jo")
+		build_ask(d.shared, "nothing", "fk", "", "jo") // OrcJo builds no such thing
+	}
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	testing.expect_value(t, f.builds, 0)
+	testing.expect_value(t, len(d.shared.build_asks), 1)
+	f.fail_list = false
+	tick(d)
+	wait_for_builds(d)
+	testing.expect_value(t, f.builds, 1)
+	testing.expect_value(t, len(d.shared.build_asks), 0)
+}
+
+// A template is removed when someone asks, if nothing uses it.
+@(test)
+test_daemon_removes_templates_on_request :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, _ := fake_daemon("tplremove", 0)
+	define(d, Rebuild{})
+	d.cfg.definitions = nil // the pool names it, but OrcJo does not build it
+	append(&f.machines, Fake_Machine{id = strings.clone("a"), tags = template_tags("lin", 100, context.allocator), status = strings.clone("stopped")})
+	append(&f.machines, Fake_Machine{id = strings.clone("b"), tags = template_tags("lin", 200, context.allocator), status = strings.clone("stopped")})
+	append(&f.machines, Fake_Machine{id = strings.clone("c"), tags = template_tags("lin", 50, context.allocator), status = strings.clone("stopped")})
+	tick(d)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "a b c") // nothing goes by itself
+	{
+		sync.guard(&d.shared.mu)
+		_, found := removable_template_find(d.shared, "fk//a")
+		testing.expect(t, found)
+		_, found = removable_template_find(d.shared, "fk//b")
+		testing.expect(t, !found, "the pool uses it")
+		template_removal_ask(d.shared, "fk//a", "jo")
+		template_removal_ask(d.shared, "fk//b", "jo")
+		testing.expect(t, strings.contains(render_templates(d.shared, nil, Zone{}, time.now()), "Being removed"))
+	}
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "b c")
+	testing.expect_value(t, len(d.shared.template_removals), 0)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "b c")
+}
+
+// A build in the history: its row, its log, and what a restart leaves of one that ran.
+@(test)
+test_daemon_writes_builds :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	dir, derr := os.make_directory_temp("", "orcjo-test-*", context.allocator)
+	testing.expect(t, derr == nil)
+	defer os.remove_all(dir)
+	d, f, _ := fake_daemon("buildhistory", 0)
+	define(d, Rebuild{})
+	d.cfg.web.data_dir = dir
+	d.cfg.web.history_days = 90
+	err: string
+	d.history, err = history_open(d.cfg)
+	testing.expect_value(t, err, "")
+	db := d.history.db
+
+	sync.atomic_store(&f.hold_build, true)
+	{
+		sync.guard(&d.shared.mu)
+		build_ask(d.shared, "lin", "fk", "", "jo <i>")
+	}
+	tick(d)
+	tick(d)
+	list, lerr := builds_recent(db, 10)
+	testing.expect_value(t, lerr, "")
+	testing.expect_value(t, len(list), 1)
+	b := list[0]
+	b.handle = strings.clone(b.handle) // a tick frees the temp allocator
+	testing.expect(t, b.definition == "lin" && b.provider == "fk" && b.node == "" && b.why == "jo <i>" && b.ended == 0 && b.result == "" && b.started > 0)
+	testing.expect_value(t, b.handle, d.shared.cur.targets[0].building)
+	row, output, found, ferr := build_find(db, b.handle)
+	testing.expect(t, found && ferr == "" && row.id == b.id)
+	testing.expect(t, strings.contains(output, "fake build of lin") && strings.contains(output, "output <b>"), output)
+	page: Page
+	{
+		sync.guard(&d.shared.mu)
+		page = build_view(d.shared, row, output, Zone{}, time.now())
+	}
+	testing.expect(t, strings.contains(page.live, "Stop the build") && strings.contains(page.live, "output &lt;b&gt;") && strings.contains(page.live, "jo &lt;i&gt;") && !strings.contains(page.live, "<i>") && page.path != "")
+
+	sync.atomic_store(&f.hold_build, false)
+	wait_for_builds(d)
+	tick(d)
+	row, output, found, ferr = build_find(db, b.handle)
+	testing.expect(t, found && row.ended >= row.started && row.result == "ok" && row.template == "t1" && row.error == "", row.result)
+	testing.expect(t, strings.contains(output, "template t1 is ready"), output)
+	{
+		sync.guard(&d.shared.mu)
+		page = build_view(d.shared, row, output, Zone{}, time.now())
+		testing.expect(t, !strings.contains(page.live, "Stop the build") && strings.contains(page.live, "Built") && page.path == "")
+		list, _ = builds_recent(db, 10)
+		templates := render_templates(d.shared, list, Zone{}, time.now())
+		testing.expect(t, strings.contains(templates, fmt.tprintf(`<a href="/templates/builds/%s"`, b.handle)) && strings.contains(templates, "jo &lt;i&gt;") && strings.contains(templates, "Build now"), templates)
+	}
+	_, _, found, _ = build_find(db, "nothing")
+	testing.expect(t, !found)
+
+	// One that fails says why.
+	f.fail_build = true
+	{
+		sync.guard(&d.shared.mu)
+		build_ask(d.shared, "lin", "fk", "", "")
+	}
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+		wait_for_builds(d)
+		tick(d)
+	}
+	list, _ = builds_recent(db, 10)
+	testing.expect_value(t, len(list), 2)
+	testing.expect(t, list[0].result == "failed" && list[0].error == "fake: build failed" && list[0].template == "", list[0].error)
+
+	// OrcJo ends while one runs: at the next start it is over.
+	_, err = db_run(db, "INSERT INTO builds (handle, definition, provider, why, started) VALUES ('cut', 'lin', 'fk', '', 5)")
+	testing.expect_value(t, err, "")
+	history_close(d.history)
+	d.history, err = history_open(d.cfg)
+	testing.expect_value(t, err, "")
+	defer history_close(d.history)
+	row, _, found, _ = build_find(d.history.db, "cut")
+	testing.expect(t, found && row.result == "failed" && row.ended > 0 && strings.contains(row.error, "OrcJo stopped"), row.error)
+	// Old ones go with the rest of the history.
+	testing.expect_value(t, history_prune(d.history.db, time.time_to_unix(time.now()) + 10), "")
+	list, _ = builds_recent(d.history.db, 10)
+	testing.expect_value(t, len(list), 0)
 }
