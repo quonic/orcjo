@@ -122,7 +122,8 @@ test_libvirt_clone :: proc(t: ^testing.T) {
 		{"device='disk'", "device='cdrom'", "one disk"},
 		{"type='file' device='disk'", "type='block' device='disk'", "must be a file"},
 		{"<target dev='vda'", "<backingStore/><target dev='vda'", "backingStore"},
-		{"<target dev='vda'", "<nvram>/x</nvram><target dev='vda'", "UEFI"},
+		{"<target dev='vda'", "<tpm model='tpm-crb'/><target dev='vda'", "TPM"},
+		{"<memory", "<nvram type='file'>\n<source file='/x'/>\n</nvram>\n<memory", "must be a path"},
 	}) {
 		from, to := c.from, c.to
 		if strings.has_prefix(c.to, "<backingStore/>") {
@@ -132,6 +133,30 @@ test_libvirt_clone :: proc(t: ^testing.T) {
 		_, _, err = lv_clone(xml, "pool1", req)
 		testing.expectf(t, strings.contains(err, c.want), "want %q in %q", c.want, err)
 	}
+}
+
+@(test)
+test_libvirt_clone_uefi :: proc(t: ^testing.T) {
+	// From `virsh dumpxml --inactive` of a domain defined with <os firmware='efi'> (libvirt 12).
+	os := `  <os firmware='efi'>
+    <type arch='x86_64' machine='pc-q35-10.2'>hvm</type>
+    <loader readonly='yes' type='pflash' format='qcow2'>/usr/share/edk2/ovmf/OVMF_CODE_4M.qcow2</loader>
+    <nvram template='/usr/share/edk2/ovmf/OVMF_VARS_4M.qcow2' templateFormat='qcow2' format='qcow2'>/home/orcjo/.config/libvirt/qemu/nvram/tpl_VARS.qcow2</nvram>
+    <boot dev='hd'/>
+  </os>
+  <memory`
+	xml, _ := strings.replace(LV_TEST_TEMPLATE, "  <memory", os, 1, context.temp_allocator)
+	req := Create_Request{template = {id = "tpl"}, id = "orcjo-x-1", tags = "orcjo-job;p-x"}
+	domain, _, err := lv_clone(xml, "pool1", req)
+	testing.expect_value(t, err, "")
+	testing.expect(t, strings.contains(domain, "\n    <nvram template='/usr/share/edk2/ovmf/OVMF_VARS_4M.qcow2' templateFormat='qcow2' format='qcow2'/>\n    <boot dev='hd'/>\n"), domain)
+	testing.expect(t, !strings.contains(domain, "tpl_VARS"), domain)
+	testing.expect(t, strings.contains(domain, "OVMF_CODE_4M.qcow2</loader>"), domain)
+
+	// One without a path stays as it is.
+	bare, _ := strings.replace(xml, ">/home/orcjo/.config/libvirt/qemu/nvram/tpl_VARS.qcow2</nvram>", "/>", 1, context.temp_allocator)
+	domain, _, err = lv_clone(bare, "pool1", req)
+	testing.expect(t, err == "" && strings.contains(domain, "format='qcow2'/>\n    <boot"), domain)
 }
 
 // lv_test_dump is what `virsh dumpxml` prints for a job VM.
@@ -179,7 +204,7 @@ test_libvirt_commands :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(lv_seen), 5) // and it has cleaned up
 	testing.expect(t, strings.has_prefix(lv_seen[1], "define /dev/stdin | <domain type='kvm'>\n  <name>orcjo-x-1<"), lv_seen[1])
 	testing.expect_value(t, lv_seen[3], "vol-delete orcjo-x-1.qcow2 --pool pool1 | ")
-	testing.expect_value(t, lv_seen[4], "undefine orcjo-x-1 | ")
+	testing.expect_value(t, lv_seen[4], "undefine orcjo-x-1 --nvram | ")
 
 	p = lv_test_provider({errors = "error: Failed to destroy domain 'a'\nerror: Requested operation is not valid: domain is not running", code = 1})
 	testing.expect_value(t, lv_stop(&p, "", "a"), "")

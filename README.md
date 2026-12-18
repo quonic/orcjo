@@ -48,12 +48,13 @@ Requirements:
 - For each `[provider.NAME]` with `type = proxmox`: a Proxmox VE API token that can clone,
   configure, start, stop and destroy VMs in the resource pool named in that section (default
   `orcjo`), and use the guest agent.
-- For each provider with `type = libvirt`: a host prepared with `deploy/provider-host.sh`, a
-  template built with `templates/linux/build-libvirt.sh`, and `virsh` and `ssh` where OrcJo runs.
+- For each provider with `type = libvirt`: a host prepared with `deploy/provider-host.sh`,
+  templates built with `templates/linux/build-libvirt.sh` or `templates/windows/build-libvirt.sh`,
+  and `virsh` and `ssh` where OrcJo runs.
 - For each provider with `type = podman`: a host prepared with `deploy/provider-host.sh`, an image
   built with `images/build.sh`, and `ssh` where OrcJo runs.
 - For Proxmox, VM templates with the OrcJo mailbox bootstrap, made by
-  `templates/linux/build-proxmox.sh` and `spikes/windows-template/build.sh`.
+  `templates/linux/build-proxmox.sh` and `templates/windows/build-proxmox.sh`.
 
 ## Web interface
 

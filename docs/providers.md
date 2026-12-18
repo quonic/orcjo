@@ -9,7 +9,7 @@ scheduler, the reaper, warm pools and the Forgejo side are shared by every provi
 |---|---|---|
 | `proxmox` | `src/provider_proxmox.odin` | Supported |
 | `podman` | `src/provider_podman.odin` | Supported |
-| `libvirt` | `src/provider_libvirt.odin` | Supported; Linux guests only |
+| `libvirt` | `src/provider_libvirt.odin` | Supported |
 | `fake` | `src/provider_fake_test.odin` | Unit tests only; the smallest complete example |
 
 ## Configuration
@@ -74,6 +74,31 @@ To add a release, add its cloud image to `templates/linux/distro.sh` and, if the
 `images/build.sh` does not cover it, its container image there. What one distro needs and the
 others don't is in `templates/linux/cloud-config.yml`, with the reasons.
 
+## Windows template
+
+One template, Windows Server 2025 Standard with Desktop Experience, built the same way for Proxmox
+and libvirt by the scripts in `templates/windows/`. The build installs Windows from the evaluation
+ISO with an answer file, the virtio drivers and the QEMU guest agent, then the toolchain that
+runepad's jobs need (Git, Node.js, the Visual Studio Build Tools, Odin), forgejo-runner and the
+mailbox task. Windows logs Administrator on automatically, and the task runs the runner in that
+session, so tests can open windows. Windows' own background work (Automatic Maintenance, Windows
+Update, the Store) is off in the job VMs: rebuild the template for updates. The evaluation licence
+runs for 180 days.
+
+Last, the build waits for Windows to settle and generalizes it with sysprep. Every job VM then
+boots into Windows' specialize and OOBE passes (`sysprep.xml.in`) and gets a SID and a computer name
+of its own before the automatic logon. That makes a VM take about two minutes from power-on to
+its job instead of seconds; warm VMs keep it out of a job's wait. Give a Windows pool
+`os = windows` and `boot_timeout = 600`.
+
+```sh
+templates/windows/build-proxmox.sh all pve3 9207     # from the repo root; one node at a time
+templates/windows/build-libvirt.sh all root@box      # the domain orcjo-win2025
+```
+
+`build-proxmox.sh` expects the Windows and virtio-win ISOs on the node already.
+`build-libvirt.sh` copies them to the host. Each script's header lists its stages and settings.
+
 ## libvirt
 
 Each job gets its own QEMU/KVM virtual machine. OrcJo drives libvirt with `virsh`, so install that
@@ -93,9 +118,11 @@ way, see to this yourself.
 bridged networks, but its key then controls every VM on that host, and is as good as root there.
 This mode has not been tested.
 
-**Limits.** Only templates that boot with BIOS firmware and have exactly one file-backed disk are
-supported; UEFI and Windows are planned (#13). To replace a template, build one with a new name,
-change `templates`, and remove the old one once no VM uses it.
+**Limits.** A template must have exactly one file-backed disk and no TPM. It may boot with BIOS or
+UEFI firmware; a UEFI VM starts with fresh firmware variables of its own, so the template's system
+must boot without its boot entries, as Windows and the Linux cloud images do. To replace a
+template, build one with a new name, change `templates`, and remove the old one once no VM uses it
+(`virsh undefine --nvram`, then its disk image).
 
 ## Podman
 
@@ -205,7 +232,7 @@ The guest image waits for two files: the runner token (`/run/orcjo/token`, or
 `C:\orcjo\token` on Windows) and then `job.json` (`/run/orcjo/job.json`). OrcJo writes them
 with `write_file` once `agent_ping` answers. The guest then runs `forgejo-runner one-job` and
 powers off. Every provider uses the same bootstrap. See `templates/linux/` and
-`spikes/windows-template/`.
+`templates/windows/`.
 
 ## Adding a provider
 

@@ -10,9 +10,10 @@ package orcjo
 // mode = session                                        session (a user's libvirt) or system
 // storage_pool = orcjo                                  where the job VMs' disks go
 //
-// Templates are names of shut-off domains (VMs) with one disk (templates/linux). A job
-// VM is a copy of the template's definition whose disk is a qcow2 overlay on the template's, so it
-// is made in well under a second. ORCJO_ID anywhere in the definition becomes the VM's name.
+// Templates are names of shut-off domains (VMs) with one disk (templates/linux, templates/windows).
+// A job VM is a copy of the template's definition whose disk is a qcow2 overlay on the template's,
+// so it is made in well under a second. ORCJO_ID anywhere in the definition becomes the VM's name.
+// A UEFI VM gets a fresh copy of the firmware's variable store, not the template's.
 // OrcJo's tag string and the VM's start time are elements of the domain's metadata.
 
 import "core:encoding/base64"
@@ -213,8 +214,8 @@ lv_status :: proc(p: ^Provider, node, id: string) -> (st: Machine_Status, err: s
 // the definition of its disk. It works on lines: libvirt prints one element per line, indented by
 // two spaces a level, with attributes in single quotes and "<" in text escaped.
 lv_clone :: proc(template, storage_pool: string, req: Create_Request) -> (domain, volume: string, err: string) {
-	if strings.contains(template, "<nvram") || strings.contains(template, "firmware='efi'") {
-		return "", "", "UEFI templates are not supported yet"
+	if strings.contains(template, "<tpm ") {
+		return "", "", "templates with a TPM are not supported"
 	}
 	b := strings.builder_make(context.temp_allocator)
 	backing, format: string
@@ -245,6 +246,19 @@ lv_clone :: proc(template, storage_pool: string, req: Create_Request) -> (domain
 			continue
 		case strings.has_prefix(line, "  <uuid>"), strings.has_prefix(l, "<mac address="):
 			continue // libvirt makes new ones
+		case strings.has_prefix(l, "<nvram"):
+			// The template's own variable store, by its path. Without one, libvirt makes the VM its
+			// own from the template attribute (or the firmware's), named after the VM.
+			attrs, _, rest := strings.partition(l[len("<nvram"):], ">")
+			if strings.has_suffix(attrs, "/") {
+				fmt.sbprintln(&b, line)
+			} else if strings.has_suffix(rest, "</nvram>") && strings.count(rest, "<") == 1 {
+				indent := line[:strings.index(line, "<")]
+				fmt.sbprintf(&b, "%s<nvram%s/>\n", indent, attrs)
+			} else {
+				return "", "", "the template's <nvram> must be a path"
+			}
+			continue
 		case strings.has_prefix(l, "<disk "):
 			if in_disk = strings.contains(l, " device='disk'"); in_disk {
 				disks += 1
@@ -327,7 +341,7 @@ lv_destroy :: proc(p: ^Provider, node, id: string) -> (err: string) {
 	if _, err = virsh(p, "vol-delete", lv_volume(id), "--pool", lv_of(p).storage_pool, unless = "Storage volume not found"); err != "" {
 		return
 	}
-	_, err = virsh(p, "undefine", id, unless = "failed to get domain")
+	_, err = virsh(p, "undefine", id, "--nvram", unless = "failed to get domain")
 	return
 }
 
