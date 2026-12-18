@@ -305,7 +305,7 @@ pve_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 		upid: string
 		if upid, err = pve_start_task(api, "POST", fmt.tprintf("nodes/%s/qemu", node),
 			{"vmid", fmt.tprint(vmid)}, {"name", fmt.tprintf("%s%s", PVE_BUILD_NAME, def.name)}, {"pool", pp.pool}, {"ostype", "l26"},
-			{"description", fmt.tprintf("OrcJo is building a %s template here.", def.base.name)},
+			{"description", fmt.tprintf("OrcJo is building a template here, from %s.", def.base.name)},
 			{"memory", fmt.tprint(PVE_BUILD_MEMORY)}, {"cores", fmt.tprint(PVE_BUILD_CORES)}, {"cpu", "host"}, {"agent", "enabled=1"},
 			{"serial0", "socket"}, {"vga", def.vga}, {"net0", fmt.tprintf("virtio,%s", def.net)}, {"scsihw", "virtio-scsi-pci"},
 			{"scsi0", fmt.tprintf("%s:0,import-from=%s,discard=on", def.storage, image)},

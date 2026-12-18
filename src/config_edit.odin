@@ -72,7 +72,7 @@ pool_fields := []Config_Field {
 // base's choices are the distros OrcJo can build (form_fields).
 template_fields := []Config_Field {
 	{key = "base", title = "System", required = true, help = "What the template is made of: the distro's cloud image, or on Podman its container image, with what a runner needs on top."},
-	{key = "providers", title = "Providers", required = true, help = "Where it is built, with commas between: a template on each. Proxmox and Podman for now."},
+	{key = "providers", title = "Providers", required = true, help = "Where it is built, with commas between: a template on each."},
 	{key = "nodes", title = "Nodes", help = "Proxmox: the nodes to build it on, with commas between. Each gets a template of its own."},
 	{key = "rebuild", title = "Build anew", help = "How often: 7d or 12h after the last build, or at a time by the server's clock, such as Sun 03:00 or 03:00 for every day. Empty: only when someone asks."},
 	{key = "keep", title = "Old templates kept", default = "1", help = "How many of the templates a newer one has replaced stay, on each node, to go back to. The others are removed once no machine is made from them."},

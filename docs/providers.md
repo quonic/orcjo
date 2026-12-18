@@ -82,8 +82,8 @@ echo "FROM localhost/orcjo-runner:fedora-45" | podman build -t localhost/orcjo-r
 
 ## Templates that OrcJo builds
 
-OrcJo can build Linux templates itself, on Proxmox and Podman: on a schedule, and when someone
-asks on the Templates page of the web interface. A `[template.NAME]` section says what to build.
+OrcJo can build Linux templates itself, on Proxmox, libvirt and Podman: on a schedule, and when
+someone asks on the Templates page of the web interface. A `[template.NAME]` section says what to build.
 NAME is the definition: pools use it with `templates = @NAME`.
 
 ```ini
@@ -111,8 +111,8 @@ templates = @fedora-45
 | `vga` | `serial0` | Proxmox: the display. `virtio-gl` gives the VMs a GPU (see [below](#linux-templates)). |
 
 **What a build does.** It is the same build as the scripts': the distro's cloud image with
-`templates/linux/cloud-config.yml` on Proxmox, and `images/Containerfile` on Podman. Both are part
-of the OrcJo program, so a build needs no checkout. On Proxmox the build VM is checked from the
+`templates/linux/cloud-config.yml` on Proxmox and libvirt, and `images/Containerfile` on Podman.
+Both are part of the OrcJo program, so a build needs no checkout. A build VM is checked from the
 inside before it becomes a template. A template takes its tags when it is finished, and the pools
 that name the definition use it from their next machine on. A new template never replaces the old
 one in place: it is made next to it, as a new VM or a new image.
@@ -120,7 +120,7 @@ one in place: it is made next to it, as a new VM or a new image.
 **A template that is due** is built in OrcJo's next poll. A definition whose target has no template
 yet is due at once, so a new `[template.NAME]` with `rebuild` starts to build when OrcJo starts
 with it. A template that carries the definition's tags counts as its last build, whoever built it.
-One build runs at a time on a Proxmox node or a Podman host.
+One build runs at a time on a Proxmox node, a libvirt host or a Podman host.
 
 **Old templates.** For each definition OrcJo keeps the newest template and the `keep` ones before
 it, on each node. It removes the others once no pool uses them and no machine is made from them.
@@ -158,10 +158,25 @@ template_ids = 9300-9399    ; new templates get the lowest free VMID in this ran
 - The node downloads the cloud image from the distro's site, and the build VM installs packages:
   both need the internet.
 
+**libvirt needs** no more settings. OrcJo has no shell on the host, only libvirt, so the build
+differs from the script's in where things are:
+
+- OrcJo downloads the cloud image itself, checks it against the distro's checksum, and uploads it
+  to the host. Until it is there, the image is a file where OrcJo runs: in `TMPDIR`, or in
+  `/var/tmp` without it. That needs up to 1 GB of room. The systemd unit gives OrcJo a `/var/tmp`
+  of its own, which is emptied when the service stops.
+- The template is a domain `orcjo-NAME-DATE-TIME`. Its disk is in the provider's `storage_pool`,
+  next to the job VMs' disks, and the pool must be a directory (type `dir`), as
+  `deploy/provider-host.sh` makes it.
+- The VMs get 4 GiB of memory and 2 CPUs, and the network of an unprivileged user's VMs (passt).
+  With `mode = system` they are in the host's network `default`; that has not been tested. A
+  build's VM runs beside the job VMs, so leave the host room for one more.
+- OrcJo downloads the cloud image and the build VM installs packages: both need the internet.
+
 **Podman needs** nothing more. The image is built on the host through its API, as
 `localhost/orcjo-runner:NAME-DATE-TIME`.
 
-**Not yet:** libvirt and Windows templates. Build those with the scripts below.
+**Not yet:** Windows templates. Build those with the scripts below.
 
 ## Linux templates
 
@@ -253,9 +268,10 @@ This mode has not been tested.
 **Limits.** A template must have exactly one file-backed disk and no TPM. It may boot with BIOS or
 UEFI firmware; a UEFI VM starts with fresh firmware variables of its own, so the template's system
 must boot without its boot entries, as Windows and the Linux cloud images do. To replace a
-template, build one with a new name, change `templates` if the pool names domains (a pool with
-`@definition` changes over by itself), and remove the old one once no VM uses it
-(`virsh undefine --nvram`, then its disk image). OrcJo only lists domains that carry its tags, so
+template by hand, build one with a new name, change `templates` if the pool names domains (a pool
+with `@definition` changes over by itself), and remove the old one once no VM uses it
+(`virsh undefine --nvram`, then its disk image). OrcJo does all of that itself for the templates of
+a `[template.NAME]` section. OrcJo only lists domains that carry its tags, so
 the Templates page shows a template without tags only if a pool names it.
 
 ## Podman
