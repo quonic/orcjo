@@ -65,7 +65,7 @@ fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
 	}
 	out := make([]Machine, len(f.machines), context.temp_allocator)
 	for m, i in f.machines {
-		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(m.tags, context.temp_allocator), uptime = 1 if m.status == "running" else 0}
+		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(m.tags, context.temp_allocator), uptime = 1 if m.status == "running" else 0, template = has_template_tag(m.tags)}
 	}
 	return out, ""
 }
@@ -646,6 +646,97 @@ test_daemon_snapshot_of_warm_machines :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.pools[0].jobs, 1)
 }
 
+// A pool that names a definition clones from the newest template built for it, and its warm
+// machines follow a new build.
+@(test)
+test_daemon_named_templates :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("named", 0)
+	d.shared = shared_make(d.cfg)
+	named := make([]Template_Ref, 1)
+	named[0] = Template_Ref{name = "lin"}
+	d.cfg.pools[0].templates = nil
+	d.cfg.pools[0].named = named
+	template :: proc(f: ^Fake_Provider, id: string, built: i64) {
+		sync.guard(&f.mu)
+		append(&f.machines, Fake_Machine{id = strings.clone(id), tags = template_tags("lin", built, context.allocator), status = strings.clone("stopped")})
+	}
+	machine :: proc(f: ^Fake_Provider, template: string) -> (m: Fake_Machine, ok: bool) {
+		sync.guard(&f.mu)
+		for fm in f.machines {
+			if fm.template == template {
+				return fm, true
+			}
+		}
+		return
+	}
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "N-1", runs_on = {"linux"}, status = "waiting"})
+
+	// Nothing is built for it: no machine, and the pages say why.
+	{
+		context.logger = log.nil_logger() // "no online node with a template"
+		tick(d)
+	}
+	testing.expect_value(t, f.creates, 0)
+	testing.expect(t, d.shared.cur.pools[0].no_template)
+	testing.expect_value(t, d.shared.cur.pools[0].definitions[0], "@lin")
+
+	// A template appears: the job gets a machine from it, and says so in its tags.
+	template(f, "tpl-a", 100)
+	tick(d)
+	m, found := machine(f, "tpl-a")
+	testing.expect(t, found)
+	o, ok := parse_owned(Machine{id = m.id, tags = m.tags})
+	testing.expect(t, ok && o.template == "tpl-a" && o.handle == "n-1", m.tags)
+	tick(d) // the machine is in the next tick's list
+	s := d.shared.cur
+	testing.expect(t, !s.pools[0].no_template)
+	testing.expect_value(t, len(s.templates), 1)
+	testing.expect(t, s.templates[0].id == "tpl-a" && s.templates[0].definition == "lin" && s.templates[0].built == 100 && s.templates[0].state == .Used)
+	testing.expect_value(t, s.templates[0].pools[0], "lin")
+	testing.expect_value(t, s.templates[0].machines, 1)
+
+	// A newer build: the next job is made from that one. The machine at work stays.
+	template(f, "tpl-b", 200)
+	fj_fake.jobs[0].status = "running"
+	fj_fake.runners[0].status = "active"
+	append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "N-2", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	_, found = machine(f, "tpl-b")
+	testing.expect(t, found)
+	_, found = machine(f, "tpl-a")
+	testing.expect(t, found)
+	tick(d)
+	s = d.shared.cur
+	testing.expect_value(t, len(s.templates), 2)
+	testing.expect(t, s.templates[0].id == "tpl-b" && s.templates[0].state == .Used && s.templates[0].machines == 1)
+	testing.expect(t, s.templates[1].id == "tpl-a" && s.templates[1].state == .Replaced && s.templates[1].machines == 1 && len(s.templates[1].pools) == 0)
+}
+
+@(test)
+test_daemon_warm_follows_new_template :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, _ := fake_daemon("warmnamed", 1)
+	named := make([]Template_Ref, 1)
+	named[0] = Template_Ref{name = "lin"}
+	d.cfg.pools[0].templates = nil
+	d.cfg.pools[0].named = named
+	append(&f.machines, Fake_Machine{id = strings.clone("tpl-a"), tags = template_tags("lin", 100, context.allocator), status = strings.clone("stopped")})
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(f.machines), 2)
+	testing.expect_value(t, f.machines[1].template, "tpl-a")
+
+	// A newer build: the warm machine of the old one goes, and one of the new one comes.
+	append(&f.machines, Fake_Machine{id = strings.clone("tpl-b"), tags = template_tags("lin", 200, context.allocator), status = strings.clone("stopped")})
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(f.machines), 3)
+	testing.expect_value(t, f.machines[2].template, "tpl-b")
+	o, ok := parse_owned(Machine{id = f.machines[2].id, tags = f.machines[2].tags})
+	testing.expect(t, ok && o.warm && o.template == "tpl-b")
+}
+
 // The history and the counters, tick by tick.
 @(test)
 test_daemon_writes_history :: proc(t: ^testing.T) {
@@ -724,7 +815,7 @@ test_daemon_writes_history :: proc(t: ^testing.T) {
 
 	// A machine from before there was a history, and a job whose machine went unseen.
 	f.next += 1
-	append(&f.machines, Fake_Machine{id = "m9", status = strings.clone("stopped"), tags = vm_tags("lin", "old-1", 0, 12, 5, 0, context.allocator)})
+	append(&f.machines, Fake_Machine{id = "m9", status = strings.clone("stopped"), tags = vm_tags("lin", "old-1", 0, 12, 5, "tpl", 0, context.allocator)})
 	_, err = db_run(db, "INSERT INTO jobs (handle, job_id, repo_id, pool, provider, warm, seen, launched, delivered) VALUES ('gone-1', 13, 5, 'lin', 'fk', 0, 100, 100, 101)")
 	testing.expect_value(t, err, "")
 	tick(d)

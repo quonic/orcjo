@@ -10,9 +10,11 @@
 #   all        the three in order
 #   ssh ROOT@HOST NAME [cmd]  a shell / a command in the VM
 #
-# NAME (default orcjo-win2025) must not exist yet: build a new one next to the old, change the
-# pool's `templates`, and remove the old one once no VM uses it (virsh undefine --nvram, then its
-# image in ~orcjo/images).
+# NAME (default orcjo-win2025) must not exist yet: build a new one next to the old, and remove the
+# old one once no VM uses it (virsh undefine --nvram, then its image in ~orcjo/images). finalize
+# tags the template as built for DEFINITION (from the environment, default win2025): a pool with
+# `templates = @win2025` then uses the new one by itself; a pool that names domains needs its
+# `templates` changed.
 # WIN_ISO is the Windows Server 2025 ISO (default ~/iso/Windows-Server-2025-Eval.iso). The
 # virtio-win ISO is downloaded and checked. Both are kept in ~orcjo/iso on the host.
 # Until finalize, the VM's SSH is on the host's 127.0.0.1:SSH_PORT (default 2522), through ROOT@HOST.
@@ -22,6 +24,8 @@ shopt -s inherit_errexit
 
 STAGE=${1:?stage} HOST=${2:?root@host} NAME=${3:-orcjo-win2025}
 [[ $NAME =~ ^[a-z0-9-]+$ ]] || { echo "bad name: $NAME" >&2; exit 1; }
+DEFINITION=${DEFINITION:-win2025}
+[[ $DEFINITION =~ ^[a-z0-9-]+$ ]] || { echo "bad definition: $DEFINITION (a-z, 0-9 and -)" >&2; exit 1; }
 SSH_PORT=${SSH_PORT:-2522}
 WIN_ISO=${WIN_ISO:-$HOME/iso/Windows-Server-2025-Eval.iso}
 # virtio-win drivers. The archive publishes no checksum for the ISO; this is the SHA-256 of the
@@ -42,7 +46,7 @@ vm_host() { [[ $(domstate) == running ]] && echo 127.0.0.1 || true; }
 . "$(dirname "$0")/common.sh"
 SSH_OPTS+=(-o ProxyJump="$HOST" -o Port="$SSH_PORT" -o HostKeyAlias="$NAME.libvirt.orcjo")
 
-# domain CDROMS PORT_FORWARD: the definition. The same hardware as on Proxmox where it matters:
+# domain CDROMS PORT_FORWARD [TAGS]: the definition. The same hardware as on Proxmox where it matters:
 # q35, UEFI without Secure Boot, host CPU, 8 cores, 16 GB without a balloon, virtio disk and
 # network, standard VGA, the clock in UTC, Hyper-V enlightenments. No TPM: Windows Server needs none,
 # and OrcJo's clones couldn't have one.
@@ -51,6 +55,7 @@ domain() {
 <domain type='kvm'>
   <name>$NAME</name>
   <description>OrcJo Windows Server 2025 template (templates/windows/build-libvirt.sh)</description>
+  ${3:+<metadata><orcjo:tags xmlns:orcjo='urn:orcjo:tags'>$3</orcjo:tags></metadata>}
   <memory unit='GiB'>16</memory>
   <vcpu>8</vcpu>
   <os firmware='efi'>
@@ -146,7 +151,7 @@ cmd_finalize() {
 	local deadline=$((SECONDS + 1800))
 	until [[ $(domstate) == "shut off" ]]; do ((SECONDS < deadline)) || generalize_failed; sleep 15; done
 	log "generalized"
-	define "$(domain "" "")"
+	define "$(domain "" "" "orcjo-template;d-$DEFINITION;b-$(date +%s)")"
 	as_orcjo chmod 0440 "$IMG" # clones write to overlays, never to the template
 	log "template $NAME ready ($(as_orcjo du -h "$IMG" | cut -f1))"
 }

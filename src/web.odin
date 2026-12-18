@@ -157,6 +157,7 @@ web_routes :: proc(w: ^Web) {
 	// Signed-in users.
 	user_page(r, "/", overview_page)
 	user_page(r, "/machines", machines_page)
+	user_page(r, "/templates", templates_page)
 	user_page(r, "/machines/remove", machine_remove_page)
 	user_form(r, "/machines/remove", machine_remove_submit)
 	user_form(r, "/pools/pause", pool_pause_submit)
@@ -407,6 +408,17 @@ machines_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 		live = render_machines(rq.w.shared, time.now())
 	}
 	live_page(ctx, rq, {menu = .Machines, title = "Machines", path = "/machines", live = live})
+}
+
+@(private = "file")
+templates_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	zone := request_zone(ctx, rq.w)
+	live: string
+	{
+		sync.guard(&rq.w.shared.mu)
+		live = render_templates(rq.w.shared, zone, time.now())
+	}
+	live_page(ctx, rq, {menu = .Templates, title = "Templates", path = "/templates", fixed = TEMPLATES_INTRO, live = live})
 }
 
 @(private = "file")

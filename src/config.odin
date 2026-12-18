@@ -22,7 +22,8 @@ Pool :: struct {
 	os:             Os_Kind,
 	scope:          string, // Forgejo API scope prefix: admin | orgs/X | repos/X/Y | user
 	repos:          []string, // only jobs of these repositories (owner/name or owner/*); empty: any in scope
-	templates:      []Template, // in the provider's syntax (Proxmox: one per node, node:vmid)
+	templates:      []Template, // named by id, in the provider's syntax (Proxmox: one per node, node:vmid)
+	named:          []Template_Ref, // definitions (@name): the newest template built for each, see pool_templates
 	max:            int, // concurrent VMs
 	boot_timeout:   int, // seconds until the guest agent must answer
 	assign_timeout: int, // seconds a VM may wait without its runner becoming active
@@ -194,16 +195,28 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 			}
 		}
 		tpls := make([dynamic]Template)
+		named := make([dynamic]Template_Ref)
 		for t in split_list(get(m, section, "templates")) {
+			if ref, is_ref, rok := parse_template_ref(t); is_ref {
+				switch {
+				case !rok:
+					return {}, fmt.tprintf("config: [%s] templates: expected @NAME (a-z, 0-9 and -), got %q", section, t)
+				case ref.node != "" && prov.type.nodes == nil:
+					return {}, fmt.tprintf("config: [%s] templates: provider %s (%s) has no nodes: write @%s", section, prov.name, prov.type.name, ref.name)
+				}
+				append(&named, ref)
+				continue
+			}
 			tpl, tok := prov.type.parse_template(t)
 			if !tok || !valid_tag_value(tpl.id) || !valid_tag_value(tpl.node) {
-				return {}, fmt.tprintf("config: [%s] templates: expected %s, got %q", section, prov.type.template_syntax, t)
+				return {}, fmt.tprintf("config: [%s] templates: expected %s or @NAME, got %q", section, prov.type.template_syntax, t)
 			}
 			append(&tpls, tpl)
 		}
 		p.templates = tpls[:]
-		if len(p.templates) == 0 {
-			return {}, fmt.tprintf("config: [%s] templates is required (%s, ...)", section, prov.type.template_syntax)
+		p.named = named[:]
+		if len(p.templates) == 0 && len(p.named) == 0 {
+			return {}, fmt.tprintf("config: [%s] templates is required (%s or @NAME, ...)", section, prov.type.template_syntax)
 		}
 		if p.max, e = get_int(m, section, "max", 1); e != "" {return {}, e}
 		if p.boot_timeout, e = get_int(m, section, "boot_timeout", 300); e != "" {return {}, e}

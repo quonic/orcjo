@@ -11,6 +11,8 @@ package orcjo
 // storage_pool = orcjo                                  where the job VMs' disks go
 //
 // Templates are names of shut-off domains (VMs) with one disk (templates/linux, templates/windows).
+// One that carries template tags in its metadata is listed as a template, and a pool can name its
+// definition (`templates = @name`).
 // A job VM is a copy of the template's definition whose disk is a qcow2 overlay on the template's,
 // so it is made in well under a second. ORCJO_ID anywhere in the definition becomes the VM's name.
 // A UEFI VM gets a fresh copy of the firmware's variable store, not the template's.
@@ -148,6 +150,7 @@ lv_machine :: proc(xml: string, now_unix: i64) -> Machine {
 	// Other elements hold text from people; in it "<" is always escaped.
 	meta := between(xml, "\n  <metadata>", "\n  </metadata>")
 	m.tags = xml_unescape(lv_metadata(meta, LV_TAGS))
+	m.template = has_template_tag(m.tags)
 	if started, ok := strconv.parse_i64_of_base(lv_metadata(meta, LV_STARTED), 10); ok && m.status == "running" {
 		m.uptime = max(0, now_unix - started)
 	}

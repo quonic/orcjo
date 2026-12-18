@@ -2,7 +2,7 @@
 # The part of build-proxmox.sh that runs on the node, as root.
 set -euo pipefail
 export LC_ALL=C
-ID=$1 DISTRO=$2 NET=$3 STORAGE=$4 POOL=$5 VGA=$6 SUFFIX=${7:-} HERE=$(cd "$(dirname "$0")" && pwd)
+ID=$1 DISTRO=$2 NET=$3 STORAGE=$4 POOL=$5 VGA=$6 DEFINITION=$7 SUFFIX=${8:-} HERE=$(cd "$(dirname "$0")" && pwd)
 NAME=orcjo-${DISTRO//./}$SUFFIX SNIPPET=orcjo-build-$1.yml
 . "$HERE/distro.sh"
 t0=$SECONDS; el() { printf '[%4ds] %s\n' $((SECONDS - t0)) "$*"; }
@@ -45,6 +45,7 @@ gexec "$CHECK"
 gexec "$RESET"; el "cloud-init reset"
 qm shutdown "$ID" --timeout 120; el "shut down"
 # ciupgrade=0: clones skip the package upgrade on first boot. The template was upgraded just now.
-qm set "$ID" --delete cicustom --ciupgrade 0 >/dev/null
+# The tags say what it was built for and when: a pool with `templates = @DEFINITION` takes the newest.
+qm set "$ID" --delete cicustom --ciupgrade 0 --tags "orcjo;template;orcjo-template;d-$DEFINITION;b-$(date +%s)" >/dev/null
 qm template "$ID" >/dev/null
 DONE=1; el "template $ID ($NAME) ready on $(hostname)"

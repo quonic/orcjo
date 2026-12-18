@@ -51,6 +51,32 @@ test_podman_list :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_podman_templates :: proc(t: ^testing.T) {
+	// Shortened from a real answer of Podman 5.8. The second image lost its name to a newer build.
+	body := `[
+{"Id":"17c3","RepoTags":["localhost/orcjo-runner:fedora-45","localhost/orcjo-runner:latest"],"Created":1797465793,"Labels":{"io.buildah.version":"1.43.5","orcjo.tags":"orcjo-template;d-fedora-45;b-1797465793"}},
+{"Id":"25a6","RepoTags":null,"Labels":{"orcjo.tags":"orcjo-template;d-fedora-45;b-1797000000"}},
+{"Id":"63bf","RepoTags":["registry.fedoraproject.org/fedora:45"],"Labels":{"org.opencontainers.image.version":"45"}},
+{"Id":"8d4a","RepoTags":["localhost/other:1"],"Labels":null}]`
+	images: []Pod_Image
+	testing.expect(t, json.unmarshal(transmute([]u8)string(body), &images, allocator = context.temp_allocator) == nil)
+	ms := pod_templates(images)
+	testing.expect_value(t, len(ms), 2)
+	testing.expect_value(t, ms[0], Machine{id = "localhost/orcjo-runner:fedora-45", status = "stopped", tags = "orcjo-template;d-fedora-45;b-1797465793", template = true})
+	testing.expect_value(t, ms[1].id, "localhost/orcjo-runner:latest")
+	name, built, ok := template_of(ms[0])
+	testing.expect(t, ok && name == "fedora-45" && built == 1797465793)
+
+	// pod_list asks for the containers, then for the images.
+	p := pod_test_provider()
+	pod_reply = {status = 200, sent = true, body = transmute([]u8)string(body)}
+	_, err := pod_list(&p)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, len(pod_seen), 2)
+	testing.expect(t, strings.contains(pod_seen[1].url, "/libpod/images/json?filters=%7B%22label%22%3A%5B%22orcjo.tags%22%5D%7D"), pod_seen[1].url)
+}
+
+@(test)
 test_podman_create :: proc(t: ^testing.T) {
 	p := pod_test_provider()
 	pod_reply = {status = 201, sent = true, body = transmute([]u8)string(`{"Id":"x"}`)}

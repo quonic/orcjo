@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The part of build-libvirt.sh that runs on the libvirt host, as the orcjo user.
 set -euo pipefail
-DISTRO=$1 NAME=$2 HERE=$(cd "$(dirname "$0")" && pwd)
+DISTRO=$1 NAME=$2 DEFINITION=$3 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/distro.sh"
 export LC_ALL=C LIBVIRT_DEFAULT_URI=qemu:///session
 IMG=~/images/$NAME.qcow2
@@ -26,10 +26,11 @@ xorriso -as genisoimage -quiet -V cidata -J -r -o "$WORK/seed.iso" "$WORK/user-d
 # as the hostname and as the instance ID that makes it set up the clone as a new machine.
 # dsmode=net: without it cloud-init does everything before D-Bus is up, where Fedora can't set a
 # hostname.
-domain() { # domain EXTRA_DEVICES SERIAL
+domain() { # domain EXTRA_DEVICES SERIAL [TAGS]
 	cat <<XML
 <domain type='kvm'>
   <name>$NAME</name>
+  ${3:+<metadata><orcjo:tags xmlns:orcjo='urn:orcjo:tags'>$3</orcjo:tags></metadata>}
   <memory unit='GiB'>4</memory>
   <vcpu>2</vcpu>
   <sysinfo type='smbios'><system><entry name='serial'>$2</entry></system></sysinfo>
@@ -84,7 +85,8 @@ gexec "$RESET"; el "cloud-init reset"
 virsh -q shutdown "$NAME"
 for _ in $(seq 60); do [[ $(virsh domstate "$NAME") == "shut off" ]] && break; sleep 1; done
 [[ $(virsh domstate "$NAME") == "shut off" ]] || { echo "did not shut down" >&2; exit 1; }
-domain "" "ds=nocloud;dsmode=net;h=ORCJO_ID;i=ORCJO_ID" > "$WORK/template.xml"
+# The tags say what it was built for and when: a pool with `templates = @DEFINITION` takes the newest.
+domain "" "ds=nocloud;dsmode=net;h=ORCJO_ID;i=ORCJO_ID" "orcjo-template;d-$DEFINITION;b-$(date +%s)" > "$WORK/template.xml"
 virsh -q undefine "$NAME"
 virsh -q define "$WORK/template.xml"
 chmod 0440 "$IMG" # clones write to overlays, never to the template
