@@ -11,7 +11,9 @@ package orcjo
 // cpus = 2
 // pids = 4096
 //
-// Templates are image references; the image must already be on the host (images/build.sh).
+// Templates are image references; the image must already be on the host (images/build.sh). An
+// image whose orcjo.tags label holds template tags is listed as a template, and a pool can name
+// its definition (`templates = @name`).
 // Machines are containers, named orcjo-<pool>-<random>. OrcJo's tag string is a label. Labels
 // can't change after a container is made, so there are no warm containers; a cold one starts in
 // about a second anyway. Containers share the host's kernel, so a pool must say which
@@ -63,6 +65,11 @@ Pod_Container :: struct {
 	State:     string, // created | running | exited | ...
 	StartedAt: i64, // unix time
 	Labels:    map[string]string,
+}
+
+Pod_Image :: struct {
+	RepoTags: []string, // none for an image that a newer build took the name from
+	Labels:   map[string]string,
 }
 
 @(private = "file")
@@ -197,12 +204,42 @@ pod_machines :: proc(cs: []Pod_Container, now_unix: i64) -> []Machine {
 	return out[:]
 }
 
+// pod_templates maps images to templates, one for each name an image has.
+pod_templates :: proc(images: []Pod_Image) -> []Machine {
+	out := make([dynamic]Machine, 0, len(images), context.temp_allocator)
+	for image in images {
+		tags := image.Labels[POD_LABEL_TAGS]
+		if !has_template_tag(tags) {
+			continue
+		}
+		for name in image.RepoTags {
+			append(&out, Machine{id = name, status = "stopped", tags = tags, template = true})
+		}
+	}
+	return out[:]
+}
+
+// pod_list: the containers, then the images that are templates.
 pod_list :: proc(p: ^Provider) -> (machines: []Machine, err: string) {
 	cs: []Pod_Container
 	if cs, err = pod_containers(p, "label", POD_LABEL_TAGS); err != "" {
 		return
 	}
-	return pod_machines(cs, time.time_to_unix(time.now())), ""
+	resp: Http_Response
+	path := fmt.tprintf("images/json?filters=%s", url_escape_string(fmt.tprintf(`{{"label":["%s"]}}`, POD_LABEL_TAGS)))
+	if resp, err = pod_request(p, "GET", path, {200}, timeout = 15); err != "" {
+		return
+	}
+	images: []Pod_Image
+	if jerr := json.unmarshal(resp.body, &images, allocator = context.temp_allocator); jerr != nil {
+		return nil, fmt.tprintf("podman: listing images: bad JSON (%v)", jerr)
+	}
+	containers := pod_machines(cs, time.time_to_unix(time.now()))
+	templates := pod_templates(images)
+	out := make([]Machine, len(containers) + len(templates), context.temp_allocator)
+	copy(out, containers)
+	copy(out[len(containers):], templates)
+	return out, ""
 }
 
 pod_status :: proc(p: ^Provider, node, id: string) -> (st: Machine_Status, err: string) {

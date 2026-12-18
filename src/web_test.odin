@@ -236,6 +236,34 @@ test_pages_escape_what_comes_from_outside :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_templates_page :: proc(t: ^testing.T) {
+	cur := test_snapshot()
+	pools := make([dynamic]string, context.temp_allocator)
+	append(&pools, "ubuntu", "<gpu>")
+	cur.templates = {
+		{id = "9141", provider = "pve", node = "pve3", definition = "fedora-<45>", built = 86400, state = .Used, pools = pools, machines = 2},
+		{id = "9137", provider = "pve", node = "pve3", definition = "fedora-<45>", built = 3600, state = .Replaced},
+		{id = "localhost/<img>:1", provider = "box", state = .Unused},
+	}
+	cur.pools[0].no_template = true
+	cur.pools[0].definitions = {"pve3:@<win>"}
+	s := Shared_Snapshot{cur = &cur, started = time.now(), poll_interval = 5}
+	page := render_templates(&s, Zone{}, time.unix(86400 + 7200, 0))
+	for bad in ([]string{"<45>", "<gpu>", "<img>", "<win>"}) {
+		testing.expectf(t, !strings.contains(page, bad), "%q is in the page", bad)
+	}
+	for good in ([]string{"<code>@fedora-&lt;45&gt;</code>", "2 Jan, 00:00 <small>2 h 0 min ago</small>", "In use", "Replaced by a newer one", "Not used", "ubuntu, &lt;gpu&gt;", "not known", "pve, pve3", "no template is built for pve3:@&lt;win&gt;", "Provider box does not answer", "Times are in UTC"}) {
+		testing.expectf(t, strings.contains(page, good), "%q is not in the page", good)
+	}
+	// The same pool is called out on the overview.
+	overview := render_overview(&s, time.now())
+	testing.expect(t, strings.contains(overview, "has nothing to make machines from") && strings.contains(overview, "No template") && !strings.contains(overview, "Everything is working"))
+
+	cur.templates = nil
+	testing.expect(t, strings.contains(render_templates(&s, Zone{}, time.now()), "No templates."))
+}
+
+@(test)
 test_overview_says_when_orcjo_is_stuck :: proc(t: ^testing.T) {
 	now := time.now()
 	s := Shared_Snapshot{started = now, poll_interval = 5}

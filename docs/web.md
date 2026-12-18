@@ -6,6 +6,9 @@ OrcJo can serve a small web interface for its administrators:
   each provider answer. Pools can be [paused](#pausing-a-pool-and-removing-a-machine) here.
 - **Machines**: every job machine and warm machine, what it is doing and for how long. Each can be
   [removed](#pausing-a-pool-and-removing-a-machine).
+- **Templates**: what the machines are made from: when each template was built and for which
+  definition, which pools use it, how many machines are made from it, and which ones a newer build
+  has replaced. See [which template a pool uses](providers.md#which-template-a-pool-uses).
 - **Jobs**: every job OrcJo launched a machine for, how it ended, and how long it waited, launched
   and ran. A job's own page tells what happened when, with the error of each launch that failed.
 - **Statistics**: the last 24 hours, 7, 30 or 90 days: jobs by result, the most jobs at once (is a

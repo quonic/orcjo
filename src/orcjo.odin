@@ -173,7 +173,7 @@ main :: proc() {
 		log.infof("provider %s: type=%s", pr.name, pr.type.name)
 	}
 	for p in cfg.pools {
-		log.infof("pool %s: provider=%s os=%v scope=%s labels=%v templates=%v max=%d warm=%d", p.name, cfg.providers[p.provider].name, p.os, p.scope, p.labels, p.templates, p.max, p.warm)
+		log.infof("pool %s: provider=%s os=%v scope=%s labels=%v templates=%v definitions=%v max=%d warm=%d", p.name, cfg.providers[p.provider].name, p.os, p.scope, p.labels, p.templates, p.named, p.max, p.warm)
 	}
 	if !cfg.warm {
 		log.infof("warm VMs are off ([orcjo] warm = off)")
@@ -356,6 +356,11 @@ run_tick :: proc(d: ^Daemon) {
 			}
 		}
 	}
+	// What each pool clones from in this tick: a definition it names may have a newer template.
+	d.view.templates = make([][]Template, len(d.cfg.pools), context.temp_allocator)
+	for p, i in d.cfg.pools {
+		d.view.templates[i] = pool_templates(p, tp[p.provider].machines)
+	}
 	if !any_ok {
 		return
 	}
@@ -432,6 +437,38 @@ run_tick :: proc(d: ^Daemon) {
 	if d.tick % SWEEP_EVERY == 1 {
 		sweep_runners(d)
 	}
+}
+
+// pool_now is a pool with the templates it clones from in this tick (pool_templates). Main thread
+// only. Those templates are gone when the tick ends: a thread copies the one it works with.
+pool_now :: proc(d: ^Daemon, i: int) -> Pool {
+	p := d.cfg.pools[i]
+	if i < len(d.view.templates) {
+		p.templates = d.view.templates[i]
+	}
+	return p
+}
+
+@(private = "file")
+pool_now_by_name :: proc(d: ^Daemon, name: string) -> (Pool, bool) {
+	for p, i in d.cfg.pools {
+		if p.name == name {
+			return pool_now(d, i), true
+		}
+	}
+	return {}, false
+}
+
+// template_clone copies a template for a launch or refill thread, which frees it (template_free).
+@(private = "file")
+template_clone :: proc(t: Template) -> Template {
+	return Template{node = strings.clone(t.node), id = strings.clone(t.id)}
+}
+
+@(private = "file")
+template_free :: proc(t: Template) {
+	delete(t.node)
+	delete(t.id)
 }
 
 // on_node: " on <node>" for log messages, or "" for providers without nodes.
@@ -624,7 +661,7 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 			o.status = st.status
 			o.uptime = st.uptime
 		}
-		p, known := pool_by_name(d.cfg.pools, o.pool)
+		p, known := pool_now_by_name(d, o.pool)
 		reason := ""
 		switch {
 		case !known:
@@ -632,7 +669,7 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 		case p.provider != o.provider:
 			reason = fmt.tprintf("pool %s now uses provider %s", p.name, d.cfg.providers[p.provider].name)
 		case:
-			reason = warm_stale_reason(p^, o)
+			reason = warm_stale_reason(p, o)
 		}
 		if reason == "" && !d.warm_ready[key] && o.uptime > i64(p.boot_timeout) {
 			if pr.type.agent_ping(pr, o.node, o.id) {
@@ -711,7 +748,8 @@ place :: proc(d: ^Daemon, pool: Pool, tp: []Tick_Provider) -> (tpl: Template, ok
 // waiting jobs left free (it runs after schedule).
 refill_warm :: proc(d: ^Daemon, warm: map[string][dynamic]Owned_Vm, filling, held: map[string]int, in_use: ^map[string]int, tp: []Tick_Provider) {
 	now := time.now()
-	for p, pi in d.cfg.pools {
+	for _, pi in d.cfg.pools {
+		p := pool_now(d, pi)
 		if p.warm == 0 || !tp[p.provider].ok || d.view.paused[p.name] {
 			continue
 		}
@@ -748,7 +786,7 @@ start_refill :: proc(d: ^Daemon, pool: int, tpl: Template) {
 	d.filling[name] += 1
 	sync.mutex_unlock(&d.mu)
 	args := new(Refill_Args)
-	args^ = Refill_Args{d = d, pool = pool, tpl = tpl}
+	args^ = Refill_Args{d = d, pool = pool, tpl = template_clone(tpl)}
 	log.infof("pool %s: cloning a warm VM%s", name, on_node(tpl.node))
 	thread.create_and_start_with_poly_data(args, refill, self_cleanup = true)
 }
@@ -785,6 +823,7 @@ refill :: proc(a: ^Refill_Args) {
 			key_drop(&d.filling_vms, reserved)
 		}
 		sync.mutex_unlock(&d.mu)
+		template_free(a.tpl)
 		free(a)
 		free_all(context.temp_allocator)
 	}
@@ -850,7 +889,7 @@ schedule :: proc(d: ^Daemon, jobs: []Scoped_Job, inflight: map[string]Launch, ha
 @(private = "file")
 take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][dynamic]Owned_Vm, repo: ^Job_Repo, tp: []Tick_Provider) -> bool {
 	for pi in pools {
-		pool := d.cfg.pools[pi]
+		pool := pool_now(d, pi)
 		// A warm VM already counts against max; taking it changes nothing there.
 		list, found := &warm[pool.name]
 		if !found || len(list) == 0 || !tp[pool.provider].ok || !job_allowed(d, pool, job, repo) {
@@ -859,8 +898,6 @@ take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][
 		o := list[0]
 		ordered_remove(list, 0)
 		key_put(&d.handed_out, owned_key(d, o), time.now())
-		// The pool's own Template, not one built from o: o's strings live in this tick's
-		// temp allocator, which is freed while the launch thread still runs.
 		// warm_stale_reason has made sure the template is there.
 		tpl: Template
 		for t in pool.templates {
@@ -877,7 +914,7 @@ take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][
 @(private = "file")
 take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string]int, repo: ^Job_Repo, tp: []Tick_Provider) -> bool {
 	for pi in pools {
-		pool := d.cfg.pools[pi]
+		pool := pool_now(d, pi)
 		// If the provider could not be listed, in_use is unknown.
 		if !tp[pool.provider].ok || in_use[pool.name] >= pool.max || !job_allowed(d, pool, job, repo) {
 			continue
@@ -917,7 +954,7 @@ job_allowed :: proc(d: ^Daemon, pool: Pool, job: Scoped_Job, repo: ^Job_Repo) ->
 Launch_Args :: struct {
 	d:       ^Daemon,
 	pool:    int,
-	tpl:     Template, // for a warm VM: its node and the template it was cloned from
+	tpl:     Template, // for a warm VM: its node and the template it was cloned from (heap)
 	warm:    string, // the id of the warm VM this launch takes (heap), or "" to clone one
 	job_id:  i64,
 	repo_id: i64,
@@ -966,7 +1003,7 @@ start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm
 		runs_on[i] = strings.clone(l)
 	}
 	args := new(Launch_Args)
-	args^ = Launch_Args{d = d, pool = pool, tpl = tpl, warm = strings.clone(warm_id), job_id = job.id, repo_id = job.repo_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
+	args^ = Launch_Args{d = d, pool = pool, tpl = template_clone(tpl), warm = strings.clone(warm_id), job_id = job.id, repo_id = job.repo_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
 	if warm_id != "" {
 		log.infof("job %d %v -> pool %s, warm vm %s%s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, claim, on_node(tpl.node), job.html_url)
 	} else {
@@ -1023,6 +1060,7 @@ launch :: proc(a: ^Launch_Args) {
 		delete(a.runs_on)
 		delete(a.html)
 		delete(a.warm)
+		template_free(a.tpl)
 		free(a)
 		free_all(context.temp_allocator)
 	}
@@ -1040,10 +1078,10 @@ launch :: proc(a: ^Launch_Args) {
 
 	machine_failed = a.warm == ""
 	desc := fmt.tprintf("OrcJo job VM\njob: %s\nhandle: %s\nrunner: %d", a.html, a.handle, runner.id)
-	tags := vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id)
+	tags := vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id, a.tpl.id)
 	if a.warm != "" {
 		stage = .Assign
-		tags = vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id, time.time_to_unix(time.now()))
+		tags = vm_tags(pool.name, a.handle, runner.id, a.job_id, a.repo_id, a.tpl.id, time.time_to_unix(time.now()))
 		// A warm VM that powered off would only fail at the agent, after boot_timeout.
 		st, serr := pr.type.status(pr, a.tpl.node, a.warm)
 		if serr != "" || st.status != "running" {

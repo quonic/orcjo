@@ -17,7 +17,7 @@ scheduler, the reaper, warm pools and the Forgejo side are shared by every provi
 Each `[provider.NAME]` section creates one provider. NAME may use `a-z`, `0-9` and `-`, and
 `type =` names the provider type. Each pool names its provider with `provider = NAME`. When
 only one provider is configured, a pool may leave out `provider`. A pool's `templates` use the
-provider type's syntax.
+provider type's syntax, or name a definition (see [below](#which-template-a-pool-uses)).
 
 ```ini
 [provider.pve]
@@ -31,6 +31,44 @@ provider = pve
 labels = orcjo-ubuntu-26.04
 templates = pve1:9121
 ```
+
+## Which template a pool uses
+
+A pool's `templates` can name templates in two ways:
+
+- **By definition:** `templates = @fedora-45`. The pool uses the newest template that was built
+  for `fedora-45`, on every node that has one. When you build a new one, the pool's next machine
+  is made from it, and its warm machines are replaced. Nothing in the configuration changes, and
+  OrcJo is not restarted. On Proxmox, `pve3:@fedora-45` uses only the templates on node `pve3`.
+- **By id:** `templates = pve3:9137, pve1:9138` (Proxmox), a domain name (libvirt) or an image
+  (Podman). The pool uses exactly these until you change the configuration.
+
+Both can be in one list. Use an id to keep a pool on an older template while you try a new one.
+
+Every build script tags its template with the definition it was built for and the time:
+`orcjo-template;d-<definition>;b-<unix time>`. The tags are PVE tags on Proxmox, an element of the
+domain's metadata on libvirt, and the label `orcjo.tags` on a Podman image. The definition is the
+distro without dots (`fedora-45`, `ubuntu-2604`, `arch`), plus the `SUFFIX` on Proxmox
+(`fedora-45-gpu`), and `win2025` for Windows. Set `DEFINITION` to choose another.
+
+A template only counts once it is finished: the tags are the last thing a build sets. If no
+template is built for a definition a pool names, the pool starts no machines, and the Overview and
+Templates pages of the web interface say so.
+
+OrcJo does not remove old templates. The Templates page shows which ones a newer build has
+replaced and how many machines are still made from each.
+
+**Templates you already have** get the tags without a rebuild (use the time they were built):
+
+```sh
+# Proxmox, for each node's template (keep the tags it has)
+qm set 9137 --tags "orcjo;template;orcjo-template;d-fedora-45;b-$(date -d 2026-12-17 +%s)"
+# libvirt, as the host's orcjo user
+virsh -c qemu:///session metadata orcjo-fedora-45 urn:orcjo:tags --config --key orcjo \
+  --set "<tags>orcjo-template;d-fedora-45;b-$(date -d 2026-12-17 +%s)</tags>"
+```
+
+A Podman image's labels can't change: build it again with `images/build.sh`.
 
 ## Linux templates
 
@@ -82,12 +120,13 @@ ISO with an answer file, the virtio drivers and the QEMU guest agent, then the t
 runepad's jobs need (Git, Node.js, the Visual Studio Build Tools, Odin), forgejo-runner and the
 mailbox task. Windows logs Administrator on automatically, and the task runs the runner in that
 session, so tests can open windows. Windows' own background work (Automatic Maintenance, Windows
-Update, the Store) is off in the job VMs: rebuild the template for updates. The evaluation licence
-runs for 180 days.
+Update, the Store) is off in the job VMs: rebuild the template for updates.
 
 Last, the build waits for Windows to settle and generalizes it with sysprep. Every job VM then
 boots into Windows' specialize and OOBE passes (`sysprep.xml.in`) and gets a SID and a computer name
-of its own before the automatic logon. That makes a VM take about two minutes from power-on to
+of its own before the automatic logon. Its evaluation period also starts then, not when the
+template was built: a new VM has a grace period of 10 days, and 180 days once it has reached
+Microsoft to activate. That makes a VM take about two minutes from power-on to
 its job instead of seconds; warm VMs keep it out of a job's wait. Give a Windows pool
 `os = windows` and `boot_timeout = 600`.
 
@@ -121,8 +160,10 @@ This mode has not been tested.
 **Limits.** A template must have exactly one file-backed disk and no TPM. It may boot with BIOS or
 UEFI firmware; a UEFI VM starts with fresh firmware variables of its own, so the template's system
 must boot without its boot entries, as Windows and the Linux cloud images do. To replace a
-template, build one with a new name, change `templates`, and remove the old one once no VM uses it
-(`virsh undefine --nvram`, then its disk image).
+template, build one with a new name, change `templates` if the pool names domains (a pool with
+`@definition` changes over by itself), and remove the old one once no VM uses it
+(`virsh undefine --nvram`, then its disk image). OrcJo only lists domains that carry its tags, so
+the Templates page shows a template without tags only if a pool names it.
 
 ## Podman
 
@@ -191,7 +232,7 @@ whose `data` field holds the state that `open` returned.
 |---|---|
 | `open(section)` | Read the provider's config section (`section_get`, `section_list`, `section_int`, `section_secret`) and return its state. Make no contact with the platform here. |
 | `parse_template(s)` | Parse one entry of a pool's `templates` list into a `Template{node, id}`. |
-| `list()` | Return every machine the provider can see: id, node, status, uptime, tags, whether it is a template, and its memory. |
+| `list()` | Return every machine the provider can see: id, node, status, uptime, tags, whether it is a template, and its memory. Templates are part of the list, with their tags, so that pools can name a definition. |
 | `nodes()` | Optional. Return the nodes with their free memory, for placement. If this is nil, a pool uses its first template. |
 | `new_id(pool)` | Choose the id for the next machine. The id does not have to be reserved. |
 | `create(req)` | Make a **stopped** machine from `req.template` with id `req.id` that **already carries** `req.tags`. |
@@ -207,10 +248,12 @@ pools that don't name the repositories they trust.
 ### Rules
 
 - **Tags are the only state.** OrcJo keeps no database. Every OrcJo machine carries a tag
-  string, for example `orcjo-job;p-ubuntu;h-<handle>;r-<runner>;j-<job>;rp-<repo>`
+  string, for example `orcjo-job;p-ubuntu;h-<handle>;r-<runner>;j-<job>;rp-<repo>;t-<template>`
   (`src/model.odin`). The provider stores it with the machine and `list` returns it
   unchanged. Store it however the platform allows: PVE tags, libvirt domain metadata or
-  container labels. OrcJo never asks a provider to interpret the string.
+  container labels. OrcJo never asks a provider to interpret the string. A template's tags
+  (`orcjo-template;...`) are set by whatever builds it; `list` returns them the same way, with
+  `template` set. If the platform has no templates of its own kind, `has_template_tag` tells them.
 - **Leave no untagged machine behind.** If `create` fails after it has made something, it
   removes that machine itself. A machine without tags is invisible to OrcJo and would never be
   cleaned up.

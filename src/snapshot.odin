@@ -33,6 +33,7 @@ Snapshot :: struct {
 	providers:       []Provider_View, // in the order of Config.providers
 	pools:           []Pool_View, // in the order of Config.pools
 	machines:        []Machine_View, // by pool, then state, then key
+	templates:       []Template_View, // by definition, then where, the newest first
 	jobs:            []Job_View, // jobs no runner has taken yet
 }
 
@@ -55,6 +56,25 @@ Pool_View :: struct {
 	starting:       int, // machines being made, for a job or to keep warm
 	warm:           int, // machines ready and waiting
 	failing:        bool, // a launch failed in the last POOL_FAILED_HOLD
+	no_template:    bool, // its provider answers, but has nothing to clone: no template is built for what it names
+	definitions:    []string, // what it names, as written (@name, node:@name)
+}
+
+Template_State :: enum {
+	Used, // a pool clones from it
+	Replaced, // no pool does, since a newer template of its definition is on the same node
+	Unused, // no pool names it or its definition
+}
+
+Template_View :: struct {
+	id:         string,
+	provider:   string,
+	node:       string,
+	definition: string, // "" if it was built for none
+	built:      i64, // unix time; 0 if not known
+	state:      Template_State,
+	pools:      [dynamic]string, // the pools that clone from it
+	machines:   int, // OrcJo's machines made from it
 }
 
 Machine_State :: enum {
@@ -102,6 +122,7 @@ Tick_View :: struct {
 	jobs_known: bool, // and every scope's list could be read
 	scope_jobs: []Scope_Jobs,
 	jobs:       []Scoped_Job,
+	templates:  [][]Template, // per pool, in the order of Config.pools: what it clones from in this tick
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
 	paused:     map[string]bool, // pools that are paused
 }
@@ -269,6 +290,11 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 				max         = p.max,
 				warm_want   = p.warm,
 				failing     = found && time.diff(failed, now) < POOL_FAILED_HOLD,
+				no_template = v.providers[p.provider].ok && i < len(v.templates) && len(v.templates[i]) == 0,
+				definitions = make([]string, len(p.named), a),
+			}
+			for ref, j in p.named {
+				s.pools[i].definitions[j] = strings.concatenate({ref.node, ":@" if ref.node != "" else "@", ref.name}, a)
 			}
 		}
 
@@ -313,9 +339,85 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 		return a.id < b.id
 	})
 	s.machines = machines[:]
+	s.templates = template_views(d, v, a)
 	s.at = now
 	s.took = time.diff(v.start, now)
 	return s
+}
+
+// template_views lists every template: those the providers list, and those a pool names by id that
+// no provider lists (one without template tags, on a provider that only lists tagged ones).
+@(private = "file")
+template_views :: proc(d: ^Daemon, v: ^Tick_View, a: runtime.Allocator) -> []Template_View {
+	out := make([dynamic]Template_View, 0, 16, a)
+	find :: proc(list: []Template_View, provider, node, id: string) -> ^Template_View {
+		for &t in list {
+			if t.provider == provider && t.node == node && t.id == id {
+				return &t
+			}
+		}
+		return nil
+	}
+	for tp, pi in v.providers {
+		for m in tp.machines {
+			if !m.template {
+				continue
+			}
+			definition, built, _ := parse_template_tags(m.tags)
+			append(&out, Template_View{id = strings.clone(m.id, a), provider = d.cfg.providers[pi].name, node = strings.clone(m.node, a), definition = strings.clone(definition, a), built = built})
+		}
+	}
+	for p, i in d.cfg.pools {
+		provider := d.cfg.providers[p.provider].name
+		list := v.templates[i] if i < len(v.templates) else p.templates
+		for t in list {
+			tv := find(out[:], provider, t.node, t.id)
+			if tv == nil {
+				append(&out, Template_View{id = strings.clone(t.id, a), provider = provider, node = strings.clone(t.node, a)})
+				tv = &out[len(out) - 1]
+			}
+			if tv.pools == nil {
+				tv.pools = make([dynamic]string, 0, 2, a)
+			}
+			append(&tv.pools, p.name)
+		}
+	}
+	for tp, pi in v.providers {
+		for m in tp.machines {
+			o, ok := parse_owned(m, pi)
+			if !ok || o.template == "" || machine_key(d, pi, m.id) in v.destroyed {
+				continue
+			}
+			if tv := find(out[:], d.cfg.providers[pi].name, o.node, o.template); tv != nil {
+				tv.machines += 1
+			}
+		}
+	}
+	for &t in out {
+		t.state = .Used if len(t.pools) > 0 else .Unused
+		if t.state == .Used || t.definition == "" {
+			continue
+		}
+		for other in out {
+			if other.provider == t.provider && other.node == t.node && other.definition == t.definition && other.built > t.built {
+				t.state = .Replaced
+			}
+		}
+	}
+	slice.sort_by(out[:], proc(a, b: Template_View) -> bool {
+		switch {
+		case a.definition != b.definition:
+			return b.definition == "" || (a.definition != "" && a.definition < b.definition)
+		case a.provider != b.provider:
+			return a.provider < b.provider
+		case a.node != b.node:
+			return a.node < b.node
+		case a.built != b.built:
+			return a.built > b.built
+		}
+		return a.id < b.id
+	})
+	return out[:]
 }
 
 // making is the row of a machine that is being made and is not in its provider's list.

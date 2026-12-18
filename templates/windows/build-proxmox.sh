@@ -16,12 +16,16 @@
 # and PVE will not delete a template that has them. Restart OrcJo with `warm = off` in [orcjo]
 # first (it destroys them on its next poll), rebuild, then turn warm back on.
 # To generalize a template built before sysprep: full-clone it, start the clone, `finalize` it.
+# finalize tags the template as built for DEFINITION (from the environment, default win2025): a pool
+# with `templates = @win2025` then uses the newest one on each node by itself.
 set -euo pipefail
 shopt -s inherit_errexit
 . spikes/lib.sh
 
 STAGE=${1:?stage} NODE=${2:-pve3} ID=${3:-9200}
 NAME=orcjo-win2025
+DEFINITION=${DEFINITION:-win2025}
+[[ $DEFINITION =~ ^[a-z0-9-]+$ ]] || { echo "bad definition: $DEFINITION (a-z, 0-9 and -)" >&2; exit 1; }
 WIN_ISO=orcjo-windows-server-2025-eval.iso
 VIRTIO_ISO=orcjo-virtio-win-0.1.302.iso
 UNATTEND_ISO=orcjo-unattend-$ID.iso
@@ -84,7 +88,8 @@ cmd_finalize() {
 	local deadline=$((SECONDS + 1800)) upid
 	until [[ $(vm_status) == stopped ]]; do ((SECONDS < deadline)) || generalize_failed; sleep 15; done
 	log "generalized"
-	pve PUT "nodes/$NODE/qemu/$ID/config" -d delete=sata0,sata1,sata2 --data-urlencode "boot=order=scsi0" >/dev/null
+	pve PUT "nodes/$NODE/qemu/$ID/config" -d delete=sata0,sata1,sata2 --data-urlencode "boot=order=scsi0" \
+		--data-urlencode "tags=orcjo;template;windows;orcjo-template;d-$DEFINITION;b-$(date +%s)" >/dev/null
 	upid=$(pve POST "nodes/$NODE/qemu/$ID/template"); [[ $upid == null ]] || pve_wait_task "$NODE" "$upid"
 	log "template $ID ready"
 }

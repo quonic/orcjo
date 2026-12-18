@@ -11,13 +11,19 @@ import "core:time"
 
 // A job machine carries its whole state in its tag string (PVE tags on Proxmox; each provider
 // stores it its own way), so OrcJo can restart at any time:
-//   orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>[;a-<unix time>]
+//   orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>;t-<template id>[;a-<unix time>]
 // a- is set on a machine that was warm: when its job was assigned, since its uptime includes the
 // wait. A warm machine (cloned and booted, waiting at its mailbox for a job) has no job or runner:
 //   orcjo-warm;p-<pool>;t-<template id>
 // Assigning a job to a warm machine replaces its tags with job tags.
+//
+// A template says the same way what it was built for and when:
+//   orcjo-template;d-<definition>;b-<unix time>
+// A pool that names a definition (`templates = @name`) takes the newest such template on each node,
+// so a new build replaces the old one without a change to the configuration.
 TAG_JOB :: "orcjo-job"
 TAG_WARM :: "orcjo-warm"
+TAG_TEMPLATE :: "orcjo-template"
 
 Owned_Vm :: struct {
 	provider:  int, // index in Config.providers
@@ -32,27 +38,136 @@ Owned_Vm :: struct {
 	repo_id:   i64,
 	assigned:  i64, // unix time the job was assigned to a formerly warm VM; 0 if cloned for its job
 	warm:      bool, // a warm VM: no handle, runner, job or repository yet
-	template:  string, // warm VMs: the id of the template it was cloned from
+	template:  string, // the id of the template it was cloned from ("" on job VMs made before the tag existed)
 }
 
 warm_tags :: proc(pool: string, template: string, allocator := context.temp_allocator) -> string {
 	return fmt.aprintf("%s;p-%s;t-%s", TAG_WARM, pool, template, allocator = allocator)
 }
 
-vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, assigned: i64 = 0, allocator := context.temp_allocator) -> string {
+vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, template: string, assigned: i64 = 0, allocator := context.temp_allocator) -> string {
 	tags := fmt.tprintf(
-		"%s;p-%s;h-%s;r-%d;j-%d;rp-%d",
+		"%s;p-%s;h-%s;r-%d;j-%d;rp-%d;t-%s",
 		TAG_JOB,
 		pool,
 		strings.to_lower(handle, context.temp_allocator),
 		runner_id,
 		job_id,
 		repo_id,
+		template,
 	)
 	if assigned != 0 {
 		return fmt.aprintf("%s;a-%d", tags, assigned, allocator = allocator)
 	}
 	return strings.clone(tags, allocator)
+}
+
+// template_tags: the tags of a template built for a definition.
+template_tags :: proc(definition: string, built: i64, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("%s;d-%s;b-%d", TAG_TEMPLATE, definition, built, allocator = allocator)
+}
+
+// parse_template_tags reads a template's tags. ok is false for one that was built for no
+// definition: a pool can still name it by its id.
+parse_template_tags :: proc(tags: string) -> (definition: string, built: i64, ok: bool) {
+	tagged := false
+	for tag in strings.split(tags, ";", context.temp_allocator) {
+		t := strings.trim_space(tag)
+		switch {
+		case t == TAG_TEMPLATE:
+			tagged = true
+		case strings.has_prefix(t, "d-"):
+			definition = t[2:]
+		case strings.has_prefix(t, "b-"):
+			if v, iok := strconv.parse_i64(t[2:]); iok {
+				built = v
+			}
+		}
+	}
+	if !tagged || definition == "" {
+		return "", 0, false
+	}
+	return definition, built, true
+}
+
+// has_template_tag: whether a tag string is a template's. Providers that have no templates of their
+// own kind (libvirt's are domains like any other) tell them by it.
+has_template_tag :: proc(tags: string) -> bool {
+	for tag in strings.split(tags, ";", context.temp_allocator) {
+		if strings.trim_space(tag) == TAG_TEMPLATE {
+			return true
+		}
+	}
+	return false
+}
+
+// Template_Ref is a definition named in a pool's `templates`: "@name", or "node:@name" for the
+// templates on one node only.
+Template_Ref :: struct {
+	node: string, // "" for every node
+	name: string,
+}
+
+// parse_template_ref reads one entry of a pool's `templates`. is_ref says whether it names a
+// definition at all; if not, it is a template id in the provider's own syntax.
+parse_template_ref :: proc(s: string) -> (ref: Template_Ref, is_ref: bool, ok: bool) {
+	switch at := strings.index(s, ":@"); {
+	case strings.has_prefix(s, "@"):
+		ref.name = s[1:]
+	case at > 0:
+		ref.node, ref.name = s[:at], s[at + 2:]
+	case:
+		return {}, false, false
+	}
+	return ref, true, valid_name(ref.name) && valid_tag_value(ref.node) && !strings.contains(ref.node, ":")
+}
+
+// pool_templates is what a pool clones from right now: the templates it names by id, and for each
+// definition it names the newest template on each node. machines is the provider's list. The
+// result's strings are the pool's and the list's.
+pool_templates :: proc(p: Pool, machines: []Machine) -> []Template {
+	out := make([dynamic]Template, 0, len(p.templates) + len(p.named), context.temp_allocator)
+	append(&out, ..p.templates)
+	add :: proc(out: ^[dynamic]Template, t: Template) {
+		for have in out {
+			if have == t {
+				return
+			}
+		}
+		append(out, t)
+	}
+	for ref in p.named {
+		newest := make(map[string]int, 4, context.temp_allocator) // node -> index in machines
+		for m, i in machines {
+			name, built := template_of(m) or_continue
+			if name != ref.name || (ref.node != "" && ref.node != m.node) {
+				continue
+			}
+			if j, found := newest[m.node]; found {
+				_, other, _ := template_of(machines[j])
+				// On a tie the later one in the list: any rule does, as long as it is the same every time.
+				if built < other {
+					continue
+				}
+			}
+			newest[m.node] = i
+		}
+		// In the list's order, so that the result is the same every tick.
+		for m, i in machines {
+			if j, found := newest[m.node]; found && j == i {
+				add(&out, Template{node = m.node, id = m.id})
+			}
+		}
+	}
+	return out[:]
+}
+
+// template_of: the definition a listed machine is a finished template of, and when it was built.
+template_of :: proc(m: Machine) -> (definition: string, built: i64, ok: bool) {
+	if !m.template {
+		return "", 0, false
+	}
+	return parse_template_tags(m.tags)
 }
 
 // job_age: how long a job VM has been working on its job, in seconds.

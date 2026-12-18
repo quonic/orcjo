@@ -175,6 +175,10 @@ test_libvirt_list :: proc(t: ^testing.T) {
 	}, context.temp_allocator)
 	p := lv_test_provider({out = "u-1\nu-2\nu-3\nu-4\n\n"}, {out = dumps, errors = "error: failed to get domain 'u-4'\n", code = 1})
 	ms, err := lv_list(&p)
+	testing.expect(t, err == "" && !ms[0].template, err)
+	// A shut-off domain with a template's tags is a template.
+	tpl := lv_machine(lv_test_dump("u-9", "orcjo-fedora-45", "", "d", "orcjo-template;d-fedora-45;b-100", 0), started)
+	testing.expect(t, tpl.template && tpl.id == "orcjo-fedora-45" && tpl.status == "stopped")
 	testing.expect_value(t, err, "")
 	testing.expect_value(t, len(ms), 2) // u-2 is not OrcJo's, u-4 went away in between
 	testing.expect_value(t, ms[0].id, "orcjo-x-1")
@@ -240,9 +244,12 @@ test_libvirt_config :: proc(t: ^testing.T) {
 	Case :: struct {
 		provider, templates, want: string,
 	}
+	cfg, err = load(URL, "@ubuntu-2604")
+	testing.expect(t, err == "" && cfg.pools[0].named[0].name == "ubuntu-2604", err)
 	for c in ([]Case{
 		{URL, "--all", "expected a domain name"},
 		{URL, "a b", "expected a domain name"},
+		{URL, "ama:@ubuntu-2604", "has no nodes: write @ubuntu-2604"},
 		{URL + "\nmode = root", "a", "session or system"},
 		{URL + "\nstorage_pool = a'b", "a", "storage_pool"},
 		{"url = qemu:///system", "a", "url must be"},

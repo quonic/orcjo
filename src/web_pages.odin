@@ -35,6 +35,7 @@ Menu :: enum {
 	None,
 	Overview,
 	Machines,
+	Templates,
 	Jobs,
 	Stats,
 	Config,
@@ -47,7 +48,7 @@ Menu_Item :: struct {
 }
 
 @(private = "file", rodata)
-menu_items := [?]Menu_Item{{.Overview, "/", "Overview"}, {.Machines, "/machines", "Machines"}, {.Jobs, "/jobs", "Jobs"}, {.Stats, "/stats", "Statistics"}, {.Config, "/config", "Configuration"}}
+menu_items := [?]Menu_Item{{.Overview, "/", "Overview"}, {.Machines, "/machines", "Machines"}, {.Templates, "/templates", "Templates"}, {.Jobs, "/jobs", "Jobs"}, {.Stats, "/stats", "Statistics"}, {.Config, "/config", "Configuration"}}
 
 // Page is a page with the menu.
 Page :: struct {
@@ -313,7 +314,7 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		down += int(p.err != "")
 	}
 	for p in cur.pools {
-		failing += int(p.failing)
+		failing += int(p.failing || p.no_template)
 	}
 	stuck := late(s, now)
 	forgejo_bad := cur.forgejo_checked && cur.forgejo_err != ""
@@ -340,6 +341,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		}
 		if p.failing {
 			html(&b, `<p class="notice warning" role="status">A launch in pool {} failed in the last few minutes. Other pools go first for now.</p>`, p.name)
+		}
+		if p.no_template {
+			html(&b, `<p class="notice critical" role="alert">Pool {} has nothing to make machines from: no template is built for {}. Its jobs wait, or go to another pool. See <a href="/templates">Templates</a>.</p>`, p.name, strings.join(p.definitions, ", ", context.temp_allocator))
 		}
 	}
 
@@ -383,6 +387,7 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		state: Raw
 		switch {
 		case !p.provider_ok: state = badge(.Critical, "Provider down")
+		case p.no_template: state = badge(.Critical, "No template")
 		case paused: state = badge(.Neutral, "Paused")
 		case p.failing: state = badge(.Warning, "Launch failed")
 		case used >= p.max: state = badge(.Neutral, "Full")
@@ -533,6 +538,65 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		html(&b, `</tbody></table></div>`)
 	}
 	html(&b, `</section>`)
+	footer(&b, s, now)
+	return strings.to_string(b)
+}
+
+// TEMPLATES_INTRO is above the list, where it is not replaced.
+TEMPLATES_INTRO :: `<p class="lead">What OrcJo makes its machines from. A pool that names a definition, such as <code>templates = @fedora-45</code>, uses the newest template built for it on each node, so a new build takes over by itself.</p>
+`
+
+// render_templates is called with s.mu held, like render_machines.
+render_templates :: proc(s: ^Shared_Snapshot, z: Zone, now: time.Time) -> string {
+	b := page_builder()
+	cur := s.cur
+	if cur == nil {
+		return render_no_poll_yet(&b, s, now)
+	}
+	if late(s, now) {
+		html(&b, `<p class="notice critical" role="alert">OrcJo has not finished a poll for {}. This list is that old.</p>`, short_duration(seconds_since(cur.at, now)))
+	}
+	for p in cur.providers {
+		if p.err != "" {
+			html(&b, `<p class="notice critical" role="alert">Provider {} does not answer, so what is known of its templates is missing here.</p>`, p.name)
+		}
+	}
+	for p in cur.pools {
+		if p.no_template {
+			html(&b, `<p class="notice critical" role="alert">Pool {} has nothing to make machines from: no template is built for {}.</p>`, p.name, strings.join(p.definitions, ", ", context.temp_allocator))
+		}
+	}
+	html(&b, `<section class="card">`)
+	if len(cur.templates) == 0 {
+		html(&b, `<p class="empty">No templates.</p>`)
+	} else {
+		html(&b, `<div class="scroll"><table>
+<thead><tr><th>Template</th><th>Definition</th><th>Where</th><th>Built</th><th>State</th><th>Pools</th><th class="num">Machines</th></tr></thead><tbody>`)
+		for t in cur.templates {
+			html(&b, `<tr><td><strong>{}</strong></td><td>`, t.id)
+			if t.definition != "" {
+				html(&b, `<code>@{}</code>`, t.definition)
+			} else {
+				html(&b, `<span class="empty">none</span>`)
+			}
+			html(&b, `</td><td>{}{}</td><td>`, t.provider, fmt.tprintf(", %s", t.node) if t.node != "" else "")
+			if t.built > 0 {
+				html(&b, `{} <small>{} ago</small>`, when_text(z, t.built), short_duration(time.time_to_unix(now) - t.built))
+			} else {
+				html(&b, `<span class="empty">not known</span>`)
+			}
+			state: Raw
+			switch t.state {
+			case .Used: state = badge(.Good, "In use")
+			case .Replaced: state = badge(.Neutral, "Replaced by a newer one")
+			case .Unused: state = badge(.Neutral, "Not used")
+			}
+			html(&b, `</td><td>{}</td><td>{}</td><td class="num">{}</td></tr>`, state, strings.join(t.pools[:], ", ", context.temp_allocator), t.machines)
+		}
+		html(&b, `</tbody></table></div>`)
+	}
+	html(&b, `</section>`)
+	zone_note(&b, z)
 	footer(&b, s, now)
 	return strings.to_string(b)
 }

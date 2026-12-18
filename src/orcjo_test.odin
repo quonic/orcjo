@@ -1,6 +1,7 @@
 package orcjo
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -14,8 +15,8 @@ test_form_encode :: proc(t: ^testing.T) {
 
 @(test)
 test_tags_roundtrip :: proc(t: ^testing.T) {
-	tags := vm_tags("win2025", "16C7117A-2fba-49df-9e68-d888743c0c30", 7, 4622, 23)
-	testing.expect_value(t, tags, "orcjo-job;p-win2025;h-16c7117a-2fba-49df-9e68-d888743c0c30;r-7;j-4622;rp-23")
+	tags := vm_tags("win2025", "16C7117A-2fba-49df-9e68-d888743c0c30", 7, 4622, 23, "9207")
+	testing.expect_value(t, tags, "orcjo-job;p-win2025;h-16c7117a-2fba-49df-9e68-d888743c0c30;r-7;j-4622;rp-23;t-9207")
 	o, ok := parse_owned(Machine{id = "121", node = "pve3", status = "running", tags = tags, uptime = 30}, 1)
 	testing.expect(t, ok)
 	testing.expect_value(t, o.pool, "win2025")
@@ -23,11 +24,77 @@ test_tags_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, o.runner_id, 7)
 	testing.expect_value(t, o.job_id, 4622)
 	testing.expect_value(t, o.repo_id, 23)
+	testing.expect_value(t, o.template, "9207")
 	testing.expect_value(t, o.id, "121")
 	testing.expect_value(t, o.provider, 1)
-	// Tags from before job and repository IDs: still owned, IDs zero.
+	// Tags from before job and repository IDs, and the template's: still owned, those empty.
 	o, ok = parse_owned(Machine{id = "122", tags = "orcjo-job;p-x;h-abc;r-9"})
-	testing.expect(t, ok && o.runner_id == 9 && o.job_id == 0 && o.repo_id == 0)
+	testing.expect(t, ok && o.runner_id == 9 && o.job_id == 0 && o.repo_id == 0 && o.template == "")
+}
+
+@(test)
+test_template_tags :: proc(t: ^testing.T) {
+	tags := template_tags("fedora-45", 1_797_000_000)
+	testing.expect_value(t, tags, "orcjo-template;d-fedora-45;b-1797000000")
+	// PVE sorts tags, and people add their own.
+	name, built, ok := parse_template_tags("b-1797000000;d-fedora-45;orcjo;orcjo-template;template")
+	testing.expect(t, ok && name == "fedora-45" && built == 1_797_000_000)
+	_, _, ok = parse_template_tags("orcjo;template")
+	testing.expect(t, !ok, "a template built for no definition")
+	_, _, ok = parse_template_tags("d-fedora-45;b-1")
+	testing.expect(t, !ok)
+	testing.expect(t, has_template_tag(tags) && !has_template_tag("orcjo-job;p-x") && !has_template_tag("orcjo-template-x"))
+	// A machine with a template's tags that its provider does not call a template: one being built.
+	_, _, ok = template_of(Machine{id = "9300", tags = tags})
+	testing.expect(t, !ok)
+
+	Case :: struct {
+		text:       string,
+		ref:        Template_Ref,
+		is_ref, ok: bool,
+	}
+	for c in ([]Case {
+		{"@fedora-45", {name = "fedora-45"}, true, true},
+		{"pve3:@win2025", {node = "pve3", name = "win2025"}, true, true},
+		{"pve3:9137", {}, false, false},
+		{"localhost/img@sha256:abc", {}, false, false},
+		{"@", {}, true, false},
+		{"@Fedora", {name = "Fedora"}, true, false},
+		{"a:b:@x", {node = "a:b", name = "x"}, true, false},
+	}) {
+		ref, is_ref, rok := parse_template_ref(c.text)
+		testing.expectf(t, is_ref == c.is_ref && rok == c.ok && (!rok || ref == c.ref), "%q: %v %v %v", c.text, ref, is_ref, rok)
+	}
+}
+
+@(test)
+test_pool_templates :: proc(t: ^testing.T) {
+	machines := []Machine {
+		{id = "9137", node = "pve3", template = true, tags = "orcjo;template"}, // built for no definition
+		{id = "9140", node = "pve3", template = true, tags = template_tags("fedora-45", 100)},
+		{id = "9141", node = "pve3", template = true, tags = template_tags("fedora-45", 300)},
+		{id = "9142", node = "pve3", template = true, tags = template_tags("fedora-45", 200)},
+		{id = "9143", node = "pve1", template = true, tags = template_tags("fedora-45", 50)},
+		{id = "9144", node = "pve1", tags = template_tags("fedora-45", 400)}, // not finished
+		{id = "9150", node = "pve1", template = true, tags = template_tags("arch", 500)},
+		{id = "101", node = "pve1", status = "running", tags = "orcjo-job;p-x;h-a"},
+	}
+	ids :: proc(list: []Template) -> string {
+		b := strings.builder_make(context.temp_allocator)
+		for tpl in list {
+			fmt.sbprintf(&b, "%s:%s ", tpl.node, tpl.id)
+		}
+		return strings.to_string(b)
+	}
+	// The newest on each node.
+	testing.expect_value(t, ids(pool_templates(Pool{named = {{name = "fedora-45"}}}, machines)), "pve3:9141 pve1:9143 ")
+	// One node only.
+	testing.expect_value(t, ids(pool_templates(Pool{named = {{node = "pve1", name = "fedora-45"}}}, machines)), "pve1:9143 ")
+	// Fixed ones stay, and one that is also the newest is not there twice.
+	testing.expect_value(t, ids(pool_templates(Pool{templates = {{node = "pve3", id = "9141"}, {node = "pve2", id = "9139"}}, named = {{name = "fedora-45"}}}, machines)), "pve3:9141 pve2:9139 pve1:9143 ")
+	// Nothing built for it, or the provider did not answer.
+	testing.expect_value(t, len(pool_templates(Pool{named = {{name = "ubuntu-2604"}}}, machines)), 0)
+	testing.expect_value(t, len(pool_templates(Pool{named = {{name = "fedora-45"}}}, nil)), 0)
 }
 
 @(test)
@@ -246,6 +313,13 @@ scope = org:acme
 	bad(t, cat(fj, "[provider.x]\ntype = vmware\n"), "type must be one of: proxmox, podman", getenv)
 	bad(t, cat(fj, pve, "[pool.a]\nprovider = nope\nlabels = a\ntemplates = pve:1\n"), "no [provider.nope]", getenv)
 	bad(t, cat(fj, pve, "[pool.a]\nlabels = a\ntemplates = 9100\n"), "expected node:vmid", getenv)
+	bad(t, cat(fj, pve, "[pool.a]\nlabels = a\ntemplates = @Fedora\n"), "expected @NAME", getenv)
+	bad(t, cat(fj, pve, "[pool.a]\nlabels = a\n"), "templates is required", getenv)
+	cfg, err = config_load(cat(fj, pve, "[pool.a]\nlabels = a\ntemplates = @fedora-45, pve3:@win2025, pve1:9100\n"), getenv, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect(t, len(cfg.pools[0].templates) == 1 && len(cfg.pools[0].named) == 2)
+	testing.expect_value(t, cfg.pools[0].named[0], Template_Ref{name = "fedora-45"})
+	testing.expect_value(t, cfg.pools[0].named[1], Template_Ref{node = "pve3", name = "win2025"})
 	two := cat(pve, "[provider.pve-b]\ntype = proxmox\nurl = https://b:8006/\ntoken_id_env = ID\ntoken_secret_env = SECRET\n")
 	bad(t, cat(fj, two, "[pool.a]\nlabels = a\ntemplates = pve:1\n"), "provider is required", getenv)
 	cfg, err = config_load(cat(fj, two, "[pool.a]\nprovider = pve-b\nlabels = a\ntemplates = pve:1\n"), getenv, context.temp_allocator)
@@ -419,8 +493,8 @@ test_warm_tags :: proc(t: ^testing.T) {
 	testing.expect_value(t, o.runner_id, 0)
 
 	// Assigned: job tags with the assignment time; job age counts from it, not from boot.
-	tags = vm_tags("ubuntu", "abc", 7, 8, 9, 1_000_000)
-	testing.expect_value(t, tags, "orcjo-job;p-ubuntu;h-abc;r-7;j-8;rp-9;a-1000000")
+	tags = vm_tags("ubuntu", "abc", 7, 8, 9, "9101", 1_000_000)
+	testing.expect_value(t, tags, "orcjo-job;p-ubuntu;h-abc;r-7;j-8;rp-9;t-9101;a-1000000")
 	o, ok = parse_owned(Machine{id = "130", status = "running", tags = tags, uptime = 3000})
 	testing.expect(t, ok && !o.warm && o.assigned == 1_000_000)
 	testing.expect_value(t, job_age(o, 1_000_030), 30)

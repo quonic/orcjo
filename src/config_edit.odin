@@ -58,7 +58,7 @@ pool_fields := []Config_Field {
 	{key = "provider", title = "Provider", help = "Where its machines run."},
 	{key = "os", title = "System", default = "linux", options = {"linux", "windows"}},
 	{key = "labels", title = "Labels", required = true, help = "With commas between. The pool runs a job if these include every label in the job's runs-on."},
-	{key = "templates", title = "Templates", required = true, help = "What machines are made from, with commas between. Proxmox: node:vmid, one per node. libvirt: the name of a domain. Podman: an image."},
+	{key = "templates", title = "Templates", required = true, help = "What machines are made from, with commas between. @name: the newest template built for that definition, on every node (Proxmox: node:@name for one node). Or fixed ones. Proxmox: node:vmid, one per node. libvirt: the name of a domain. Podman: an image."},
 	{key = "max", title = "Most machines at once", default = "1"},
 	{key = "warm", title = "Warm machines", default = "0", help = "Kept booted and waiting for a job. They count against the most at once."},
 	{key = "scope", title = "Scope", default = "global", help = "Whose jobs: global, org:NAME, repo:OWNER/NAME or user."},

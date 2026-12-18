@@ -68,9 +68,14 @@ configuration there too, pause pools and remove machines.
 OrcJo needs no database to find its jobs and VMs (the web interface has one, for its accounts and
 the history it shows). Each job VM carries a tag string, which a provider stores its own way (on
 Proxmox, as the VM's PVE tags). Job VMs carry
-`orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>`, and its runners
-have the description `orcjo:<job handle>`. Warm VMs carry `orcjo-warm;p-<pool>;t-<template id>`.
-OrcJo only destroys VMs with those tags and only deletes ephemeral runners with that description.
+`orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>;t-<template id>`,
+and its runners have the description `orcjo:<job handle>`. Warm VMs carry
+`orcjo-warm;p-<pool>;t-<template id>`. OrcJo only destroys VMs with those tags and only deletes
+ephemeral runners with that description.
+
+Templates carry `orcjo-template;d-<definition>;b-<unix time>`: what they were built for, and when.
+A pool with `templates = @<definition>` uses the newest one on each node (see
+[docs/providers.md](docs/providers.md#which-template-a-pool-uses)).
 
 ## Which pool a job goes to
 
@@ -90,9 +95,10 @@ the runner, re-tags the VM as a job VM (adding `a-<unix time>`, from which `assi
 first; warm VMs are cloned in the background only into the slots they leave free.
 
 A warm VM is destroyed and replaced when it stops, when its guest agent has not answered within
-`boot_timeout`, when it is older than `warm_max_age`, when its template is no longer in the
-pool's `templates`, or when the pool has more than `warm` (also after `warm` is lowered or
-`[orcjo] warm = off`). `--once` never makes warm VMs.
+`boot_timeout`, when it is older than `warm_max_age`, when its template is no longer one of the
+pool's (it left `templates`, or a newer one was built for the definition the pool names), or when
+the pool has more than `warm` (also after `warm` is lowered or `[orcjo] warm = off`). `--once`
+never makes warm VMs.
 
 Before rebuilding a template in place, restart OrcJo with `warm = off`: PVE will not delete a
 template that still has linked clones.
