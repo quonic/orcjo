@@ -57,6 +57,13 @@ Daemon :: struct {
 	forgejo_ok_at: time.Time, // when Forgejo last listed the waiting jobs of every scope (main thread only)
 	history:       ^History, // what happened to jobs, for the web interface; nil if it is off
 	first_seen:    map[string]time.Time, // waiting job -> when it was first listed, for history (main thread only)
+	// Template builds (builds.odin).
+	builds:          [dynamic]^Build, // the ones that run (guarded by mu)
+	build_failed:    map[string]Build_Failure, // target -> its last build, if that failed (guarded by mu; keys heap-owned)
+	build_leftovers: map[string]bool, // machines a build seems to have left behind (main thread only; keys heap-owned)
+	remove_failed:   map[string]time.Time, // template key -> when to try again to remove it (main thread only; keys heap-owned)
+	zone:            Zone, // the server's time zone, for schedules by the clock (main thread only)
+	zone_loaded:     bool,
 }
 
 machine_key :: proc(d: ^Daemon, provider: int, id: string, allocator := context.temp_allocator) -> string {
@@ -225,7 +232,7 @@ restart_due :: proc(d: ^Daemon) -> bool {
 		return false
 	}
 	sync.guard(&d.mu)
-	making := len(d.launching)
+	making := len(d.launching) + builds_running(d)
 	for _, n in d.filling {
 		making += n
 	}
@@ -261,6 +268,9 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.handed_out = make(map[string]time.Time)
 	d.first_seen = make(map[string]time.Time)
 	d.pool_failed = make(map[string]time.Time)
+	d.build_failed = make(map[string]Build_Failure)
+	d.build_leftovers = make(map[string]bool)
+	d.remove_failed = make(map[string]time.Time)
 	d.provider_down = make([]bool, len(cfg.providers))
 	d.provider_ok_at = make([]time.Time, len(cfg.providers))
 	d.once = once
@@ -327,6 +337,7 @@ run_tick :: proc(d: ^Daemon) {
 		failing[k] = time.diff(t, now) < POOL_FAILED_HOLD
 	}
 	sync.mutex_unlock(&d.mu)
+	building := builds_snapshot(d)
 
 	any_ok, all_ok := false, true
 	owned := make([dynamic]Owned_Vm, 0, 8, context.temp_allocator) // job VMs
@@ -361,6 +372,7 @@ run_tick :: proc(d: ^Daemon) {
 	for p, i in d.cfg.pools {
 		d.view.templates[i] = pool_templates(p, tp[p.provider].machines)
 	}
+	builds_tick(d, tp, building)
 	if !any_ok {
 		return
 	}

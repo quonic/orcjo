@@ -24,6 +24,12 @@ Http_Request :: struct {
 	resolve: []string, // curl RESOLVE entries, "host:port:address"
 	timeout: int, // seconds, whole transfer; 0 = 60
 	unix_socket: string, // connect to this Unix socket instead of the URL's host
+	// For an answer that comes in over minutes: stream is given each piece as it arrives (the
+	// response's body then stays empty), and the transfer ends early once abort says so. Both
+	// run with a default context. Optional.
+	stream:  proc(data: []u8, user: rawptr),
+	abort:   proc(user: rawptr) -> bool,
+	user:    rawptr,
 }
 
 USER_AGENT :: "orcjo/0.1"
@@ -39,6 +45,23 @@ write_body :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outst
 	n := int(size * nitems)
 	append(buf, ..buffer[:n])
 	return c.size_t(n)
+}
+
+@(private = "file")
+write_stream :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
+	context = runtime.default_context()
+	req := cast(^Http_Request)outstream
+	n := int(size * nitems)
+	req.stream(buffer[:n], req.user)
+	return c.size_t(n)
+}
+
+// A value other than 0 ends the transfer.
+@(private = "file")
+check_abort :: proc "c" (clientp: rawptr, dltotal, dlnow, ultotal, ulnow: curl.off_t) -> c.int {
+	context = runtime.default_context()
+	req := cast(^Http_Request)clientp
+	return 1 if req.abort(req.user) else 0
 }
 
 // http_do performs one request. err is empty on transport success, whatever the HTTP status.
@@ -62,6 +85,16 @@ http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 	curl.easy_setopt(h, .ERRORBUFFER, &errbuf[0])
 	curl.easy_setopt(h, .WRITEFUNCTION, write_body)
 	curl.easy_setopt(h, .WRITEDATA, &body)
+	stream_req := req
+	if req.stream != nil {
+		curl.easy_setopt(h, .WRITEFUNCTION, write_stream)
+		curl.easy_setopt(h, .WRITEDATA, &stream_req)
+	}
+	if req.abort != nil {
+		curl.easy_setopt(h, .NOPROGRESS, c.long(0))
+		curl.easy_setopt(h, .XFERINFOFUNCTION, check_abort)
+		curl.easy_setopt(h, .XFERINFODATA, &stream_req)
+	}
 
 	if req.unix_socket != "" {
 		curl.easy_setopt(h, .UNIX_SOCKET_PATH, strings.clone_to_cstring(req.unix_socket, ta))

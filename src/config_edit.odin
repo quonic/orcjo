@@ -69,6 +69,18 @@ pool_fields := []Config_Field {
 	{key = "warm_max_age", title = "Warm machine age", default = "3600", help = "Seconds before an unused warm machine is replaced."},
 }
 
+// base's choices are the distros OrcJo can build (form_fields).
+template_fields := []Config_Field {
+	{key = "base", title = "System", required = true, help = "What the template is made of: the distro's cloud image, or on Podman its container image, with what a runner needs on top."},
+	{key = "providers", title = "Providers", required = true, help = "Where it is built, with commas between: a template on each. Proxmox and Podman for now."},
+	{key = "nodes", title = "Nodes", help = "Proxmox: the nodes to build it on, with commas between. Each gets a template of its own."},
+	{key = "rebuild", title = "Build anew", help = "How often: 7d or 12h after the last build, or at a time by the server's clock, such as Sun 03:00 or 03:00 for every day. Empty: only when someone asks."},
+	{key = "keep", title = "Old templates kept", default = "1", help = "How many of the templates a newer one has replaced stay, on each node, to go back to. The others are removed once no machine is made from them."},
+	{key = "storage", title = "Storage", default = "local-zfs", help = "Proxmox: where the template's disk goes."},
+	{key = "net", title = "Network", default = "bridge=vmbr0", help = "Proxmox: the network of the build machine, and so of the job machines. Such as bridge=vmbr0,tag=20."},
+	{key = "vga", title = "Display", default = "serial0", help = "Proxmox: serial0 for a serial console, or std."},
+}
+
 // For providers that reach a socket with host_socket_open.
 SSH_CONFIG_FIELD :: Config_Field{key = "ssh_config", title = "SSH configuration", help = "The path of an ssh_config on the server that defines the host in the address. Only for ssh:// addresses."}
 
@@ -81,6 +93,9 @@ config_fields :: proc(m: ini.Map, section: string) -> (fields: []Config_Field, k
 	}
 	if strings.has_prefix(section, "pool.") {
 		return pool_fields, true
+	}
+	if strings.has_prefix(section, "template.") {
+		return template_fields, true
 	}
 	if strings.has_prefix(section, "provider.") {
 		if t, ok := provider_type_by_name(ini_get(m, section, "type")); ok {
@@ -285,6 +300,9 @@ config_warnings :: proc(text: string) -> []string {
 Config_Outline :: struct {
 	pools, providers: []string, // names
 	scopes:           []string, // of the pools
+	definitions:      []string, // names
+	scheduled:        []bool, // of the definitions: whether OrcJo builds it by itself
+	keep:             []int, // of the definitions
 	web:              Web_Config, // without its secret
 }
 
@@ -307,6 +325,14 @@ config_try :: proc(text: string, getenv: proc(key: string) -> string) -> (o: Con
 	o.providers = make([]string, len(cfg.providers), context.temp_allocator)
 	for p, i in cfg.providers {
 		o.providers[i] = strings.clone(p.name, context.temp_allocator)
+	}
+	o.definitions = make([]string, len(cfg.definitions), context.temp_allocator)
+	o.scheduled = make([]bool, len(cfg.definitions), context.temp_allocator)
+	o.keep = make([]int, len(cfg.definitions), context.temp_allocator)
+	for def, i in cfg.definitions {
+		o.definitions[i] = strings.clone(def.name, context.temp_allocator)
+		o.scheduled[i] = def.rebuild != {}
+		o.keep[i] = def.keep
 	}
 	o.web = cfg.web
 	o.web.metrics_token = ""

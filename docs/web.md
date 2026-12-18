@@ -8,7 +8,8 @@ OrcJo can serve a small web interface for its administrators:
   [removed](#pausing-a-pool-and-removing-a-machine).
 - **Templates**: what the machines are made from: when each template was built and for which
   definition, which pools use it, how many machines are made from it, and which ones a newer build
-  has replaced. See [which template a pool uses](providers.md#which-template-a-pool-uses).
+  has replaced. For the templates OrcJo builds itself: when the next build is due, a button to
+  build one now, and every build with its log. See [below](#building-templates).
 - **Jobs**: every job OrcJo launched a machine for, how it ended, and how long it waited, launched
   and ran. A job's own page tells what happened when, with the error of each launch that failed.
 - **Statistics**: the last 24 hours, 7, 30 or 90 days: jobs by result, the most jobs at once (is a
@@ -84,6 +85,29 @@ web interface's database: if you turn the web interface off, nothing is paused.
 Machines that are still being made can't be removed: they get their job, or fail, by themselves
 within `boot_timeout`.
 
+## Building templates
+
+OrcJo builds the templates that have a `[template.NAME]` section in the configuration: on their
+schedule, and when you press **Build now** on the Templates page.
+[Templates that OrcJo builds](providers.md#templates-that-orcjo-builds) has the settings and what a
+provider needs for it. Add a section on the Configuration page, under "Templates OrcJo builds".
+
+The Templates page shows for each definition and place the newest template, when the next build is
+due, and whether a build runs or the last one failed. A build's page has its log, which grows while
+it runs, and a button to **stop** it. A stopped build removes what it made.
+
+A finished template goes into use by itself: the pools that name its definition make their next
+machine from it. To try a template before your jobs get it, build it under a definition that no
+pool names yet, and give it a pool with a label of its own.
+
+**Remove** an old template on the Templates page. Only templates that OrcJo's tags mark as built
+for a definition can be removed there, and only while no pool uses them and no machine is made
+from them. OrcJo removes the ones beyond a definition's `keep` by itself.
+
+While a build runs or waits to start, the configuration can't be saved and OrcJo can't be
+restarted from the web interface: a restart would end the build. The Configuration page then has a
+button that stops the builds.
+
 ## Changing the configuration
 
 `orcjo.ini` stays the only place the configuration is in. You can change it in the browser, by form
@@ -98,7 +122,7 @@ or as text, and on the server with any editor. A change in the browser goes like
    finds their machines again.
 
 Changes to anything but pools and `[orcjo]` need your password, because they can decide where OrcJo
-sends its tokens.
+sends its tokens and what its machines are made from.
 
 The last 100 versions are in the database, and each can be compared with the file and brought back.
 Changes made on the server are among them from the next start on, or the next change in the browser.

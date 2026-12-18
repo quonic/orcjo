@@ -158,6 +158,11 @@ web_routes :: proc(w: ^Web) {
 	user_page(r, "/", overview_page)
 	user_page(r, "/machines", machines_page)
 	user_page(r, "/templates", templates_page)
+	user_form(r, "/templates/build", template_build_submit)
+	user_page(r, "/templates/builds/:handle", build_page)
+	user_form(r, "/templates/builds/stop", build_stop_submit)
+	user_page(r, "/templates/remove", template_remove_page)
+	user_form(r, "/templates/remove", template_remove_submit)
 	user_page(r, "/machines/remove", machine_remove_page)
 	user_form(r, "/machines/remove", machine_remove_submit)
 	user_form(r, "/pools/pause", pool_pause_submit)
@@ -413,12 +418,124 @@ machines_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 @(private = "file")
 templates_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	zone := request_zone(ctx, rq.w)
+	builds, err := builds_recent(rq.w.auth.db, 20)
+	if err != "" {
+		log.errorf("web: reading the builds: %s", err)
+	}
 	live: string
 	{
 		sync.guard(&rq.w.shared.mu)
-		live = render_templates(rq.w.shared, zone, time.now())
+		live = render_templates(rq.w.shared, builds, zone, time.now())
 	}
 	live_page(ctx, rq, {menu = .Templates, title = "Templates", path = "/templates", fixed = TEMPLATES_INTRO, live = live})
+}
+
+@(private = "file")
+template_build_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	s := rq.w.shared
+	definition, provider, node := rq.form["definition"], rq.form["provider"], rq.form["node"]
+	{
+		sync.guard(&s.mu)
+		t, found := target_find(s, definition, provider, node)
+		if !found {
+			respond_text(ctx, .Not_Found, "OrcJo builds no such template.\n")
+			return
+		}
+		// Not once a restart is on its way: the build would be cut off, or hold the restart up.
+		if t.building == "" && s.restart_at == {} {
+			log.infof("web: %q asks for a build of template %s on %s%s from %s", rq.session.user, definition, provider, on_node(node), client_address(ctx))
+			build_ask(s, definition, provider, node, rq.session.user)
+		}
+	}
+	redirect(ctx, "/templates")
+}
+
+@(private = "file")
+build_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	b, output, found, err := build_find(rq.w.auth.db, http.route_param(ctx, "handle"))
+	if err != "" {
+		log.errorf("web: reading a build: %s", err)
+		respond_text(ctx, .Internal_Server_Error, "The builds cannot be read. OrcJo's log says why.\n")
+		return
+	}
+	if !found {
+		respond_text(ctx, .Not_Found, "There is no such build. One that has just started shows up after OrcJo's next poll.\n")
+		return
+	}
+	zone := request_zone(ctx, rq.w)
+	page: Page
+	{
+		sync.guard(&rq.w.shared.mu)
+		page = build_view(rq.w.shared, b, output, zone, time.now())
+	}
+	if page.path == "" && is_htmx(ctx) {
+		// It has ended: load the page anew, so that it stops asking.
+		redirect(ctx, fmt.tprintf("/templates/builds/%s", b.handle))
+		return
+	}
+	live_page(ctx, rq, page)
+}
+
+@(private = "file")
+build_stop_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	s := rq.w.shared
+	if rq.form["all"] != "" {
+		n: int
+		{
+			sync.guard(&s.mu)
+			n = builds_stop_all(s, rq.session.user)
+		}
+		if n > 0 {
+			log.infof("web: %q stops every template build from %s", rq.session.user, client_address(ctx))
+		}
+		redirect(ctx, "/config")
+		return
+	}
+	handle := rq.form["handle"]
+	{
+		sync.guard(&s.mu)
+		if _, running := target_of(s, handle); running {
+			log.infof("web: %q stops template build %s from %s", rq.session.user, handle, client_address(ctx))
+			build_stop_ask(s, handle, rq.session.user)
+		}
+	}
+	for c in handle {
+		if !strings.contains_rune("0123456789abcdef", c) {
+			redirect(ctx, "/templates")
+			return
+		}
+	}
+	redirect(ctx, fmt.tprintf("/templates/builds/%s", handle))
+}
+
+@(private = "file")
+template_remove_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	zone := request_zone(ctx, rq.w)
+	page: Page
+	found: bool
+	{
+		sync.guard(&rq.w.shared.mu)
+		page, found = template_removal_view(rq.w.shared, http.query_get(ctx, "template"), zone)
+	}
+	if !found { // in use again, or gone
+		redirect(ctx, "/templates")
+		return
+	}
+	send_page(ctx, rq, page)
+}
+
+@(private = "file")
+template_remove_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	s := rq.w.shared
+	key := rq.form["template"]
+	{
+		sync.guard(&s.mu)
+		if _, found := removable_template_find(s, key); found {
+			log.infof("web: %q removes template %s from %s", rq.session.user, key, client_address(ctx))
+			template_removal_ask(s, key, rq.session.user)
+		}
+	}
+	redirect(ctx, "/templates")
 }
 
 @(private = "file")
@@ -535,11 +652,13 @@ config_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 		log.errorf("web: reading the configuration's versions: %s", err)
 	}
 	note: string
+	building := strings.builder_make(context.temp_allocator)
 	{
 		sync.guard(&rq.w.shared.mu)
 		note = restart_note(rq.w.shared)
+		builds_notice(&building, rq.w.shared)
 	}
-	live_page(ctx, rq, config_view(config_state(rq.w.file), note, versions, env, request_zone(ctx, rq.w)))
+	live_page(ctx, rq, config_view(config_state(rq.w.file), note, strings.to_string(building), versions, env, request_zone(ctx, rq.w)))
 }
 
 @(private = "file")
@@ -559,7 +678,11 @@ config_edit_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 
 @(private = "file")
 config_add_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
-	section := "provider." if http.query_get(ctx, "kind") == "provider" else "pool."
+	section := "pool."
+	switch http.query_get(ctx, "kind") {
+	case "provider": section = "provider."
+	case "template": section = "template."
+	}
 	send_form(ctx, rq, config_state(rq.w.file), {section = section, adding = true, type = http.query_get(ctx, "type")})
 }
 
@@ -650,8 +773,15 @@ config_save_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 			problem = fmt.tprintf("OrcJo could not start with this: %s", err)
 		}
 	}
+	building: bool
+	{
+		sync.guard(&w.shared.mu)
+		building = builds_active(w.shared) > 0
+	}
 	switch {
 	case problem != "":
+	case building:
+		problem = "A template is being built. The configuration can be saved when that is done, or stopped."
 	case c.read_err != "" || rq.form["base"] != text_id(c.text):
 		problem = "The file was changed in the meantime. See below what your version changes now."
 	case config_needs_password(c.text, text):
@@ -682,7 +812,12 @@ config_save_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 @(private = "file")
 config_restart_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	// With a mistake in the file OrcJo would end and not come back.
-	if c := config_state(rq.w.file); c.read_err == "" {
+	building: bool
+	{
+		sync.guard(&rq.w.shared.mu)
+		building = builds_active(rq.w.shared) > 0
+	}
+	if c := config_state(rq.w.file); c.read_err == "" && !building {
 		if _, err := config_try(c.text, env); err == "" {
 			log.infof("web: %q asked for a restart from %s", rq.session.user, client_address(ctx))
 			restart(rq.w)

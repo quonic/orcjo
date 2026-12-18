@@ -120,7 +120,7 @@ select, .filters button { font: inherit; height: 38px; padding: 0 10px; color: v
 .back { margin-bottom: 12px; }
 .lead { color: var(--ink-2); max-width: 80ch; margin: 0 0 14px; }
 .pages { display: flex; gap: 20px; padding-top: 12px; border-top: 1px solid var(--line); }
-.time { white-space: nowrap; }
+.time, .nowrap { white-space: nowrap; }
 .title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 12px; }
 .title h2 { margin: 0; overflow-wrap: anywhere; }
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; }

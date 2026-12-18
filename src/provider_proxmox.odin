@@ -76,29 +76,33 @@ pve_make :: proc(urls: []string, token_id, token_secret: string, resolve: []stri
 // pve_fail_over: whether a failed attempt may be repeated on the next endpoint. A 5xx is the
 // node's API failing, and a transport error that sent nothing (no connection, TLS failure) never
 // reached it. Only a GET is repeated after a transport error midway (a timeout, a dropped
-// connection), since the node may have acted on a write. A ping of a guest agent that isn't up yet is
-// a 500 too, and that is the VM's answer, not the node's.
+// connection), since the node may have acted on a write. A call to a guest agent that isn't up yet
+// is a 500 too, and that is the VM's answer, not the node's.
 pve_fail_over :: proc(method, path: string, resp: Http_Response, transport_err: string) -> bool {
 	if transport_err != "" {
 		return !resp.sent || method == "GET"
 	}
-	return resp.status >= 500 && !(resp.status == 500 && strings.has_suffix(path, "/agent/ping"))
+	return resp.status >= 500 && !(resp.status == 500 && strings.contains(path, "/agent/"))
 }
 
 // pve_request sends one request and returns the raw response body (2xx only).
 pve_request :: proc(p: Pve, method, path: string, form: ..Kv) -> (body: []u8, err: string) {
+	if len(form) == 0 {
+		return pve_send(p, method, path, "", "", nil)
+	}
+	enc := form_encode(form)
+	if method == "GET" || method == "DELETE" {
+		return pve_send(p, method, path, fmt.tprintf("?%s", enc), "", nil)
+	}
+	return pve_send(p, method, path, "", "application/x-www-form-urlencoded", transmute([]u8)enc)
+}
+
+// pve_send sends one request with a body as it is, to the endpoint that answers.
+pve_send :: proc(p: Pve, method, path, query, content_type: string, req_body: []u8) -> (body: []u8, err: string) {
 	headers := make([dynamic]string, 0, 2, context.temp_allocator)
 	append(&headers, p.auth)
-	req_body: []u8
-	query := ""
-	if len(form) > 0 {
-		enc := form_encode(form)
-		if method == "GET" || method == "DELETE" {
-			query = fmt.tprintf("?%s", enc)
-		} else {
-			append(&headers, "Content-Type: application/x-www-form-urlencoded")
-			req_body = transmute([]u8)enc
-		}
+	if content_type != "" {
+		append(&headers, fmt.tprintf("Content-Type: %s", content_type))
 	}
 	n := len(p.bases)
 	start := sync.atomic_load(p.current) % n
@@ -295,6 +299,8 @@ proxmox_provider := Provider_Type {
 		{key = "token_secret_file", title = "Token secret: file", help = "Or the path of a file on the server that holds it."},
 		{key = "pool", title = "Resource pool", default = "orcjo", help = "The Proxmox resource pool for OrcJo's machines. It must exist."},
 		{key = "resolve", title = "Fixed addresses", help = "For host names that DNS does not know: host:port:address, with commas between."},
+		{key = "build_storage", title = "Storage for builds", help = "Only to build templates: a storage that allows ISO images and import content, such as local. OrcJo puts the cloud images there and removes them again, so best give it one of its own."},
+		{key = "template_ids", title = "VMIDs for templates", help = "Only to build templates: the range new templates get their VMIDs from, such as 9300-9399."},
 	},
 	open            = pve_open,
 	parse_template  = pve_parse_template,
@@ -309,24 +315,26 @@ proxmox_provider := Provider_Type {
 	set_tags        = pve_set_tags,
 	agent_ping      = pve_provider_ping,
 	write_file      = pve_write_file,
+	build_check     = pve_build_check,
+	build           = pve_build,
+	remove_template = pve_provider_destroy,
 }
 
 Pve_Provider :: struct {
-	using api: Pve,
-	pool:      string, // PVE resource pool
+	using api:     Pve,
+	pool:          string, // PVE resource pool
+	build_storage: string, // where a build's seed ISO and cloud images go; "" if it builds none
+	template_ids:  [2]int, // the first and the last VMID for new templates; 0 if it builds none
 }
 
-@(private = "file")
 pve_of :: proc(p: ^Provider) -> ^Pve_Provider {
 	return (^Pve_Provider)(p.data)
 }
 
-@(private = "file")
 api_of :: proc(p: ^Provider) -> Pve {
 	return pve_of(p).api
 }
 
-@(private = "file")
 vmid_of :: proc(id: string) -> (int, string) {
 	v, ok := strconv.parse_int(id)
 	if !ok || v <= 0 {
@@ -351,6 +359,19 @@ pve_open :: proc(s: Provider_Section) -> (data: rawptr, err: string) {
 	pp := new(Pve_Provider)
 	pp.api = pve_make(urls, token_id, token_secret, section_list(s, "resolve"))
 	pp.pool = strings.clone(section_get(s, "pool", "orcjo"))
+	pp.build_storage = strings.clone(section_get(s, "build_storage"))
+	if !pve_plain(pp.build_storage) && pp.build_storage != "" {
+		return nil, fmt.tprintf("config: [%s] build_storage: not a storage's name: %q", s.section, pp.build_storage)
+	}
+	if ids := section_get(s, "template_ids"); ids != "" {
+		first, _, last := strings.partition(ids, "-")
+		lo, lok := strconv.parse_int(strings.trim_space(first), 10)
+		hi, hok := strconv.parse_int(strings.trim_space(last), 10)
+		if !lok || !hok || lo < 100 || hi < lo || hi > 999_999_999 {
+			return nil, fmt.tprintf("config: [%s] template_ids: expected a range of VMIDs such as 9300-9399, got %q", s.section, ids)
+		}
+		pp.template_ids = {lo, hi}
+	}
 	return pp, ""
 }
 
@@ -362,19 +383,25 @@ pve_parse_template :: proc(s: string) -> (t: Template, ok: bool) {
 	return Template{node = node, id = id}, true
 }
 
-// pve_machines maps PVE's VM list to machines: QEMU VMs only (containers are not OrcJo's).
-pve_machines :: proc(vms: []Pve_Vm) -> []Machine {
+// pve_machines maps PVE's VM list to machines: QEMU VMs only (containers are not OrcJo's). pool
+// is OrcJo's resource pool: a build's VM there has no tags for a moment (see pve_build), and is
+// then known by its name.
+pve_machines :: proc(vms: []Pve_Vm, pool := "") -> []Machine {
 	out := make([dynamic]Machine, 0, len(vms), context.temp_allocator)
 	for vm in vms {
 		if vm.type != "qemu" {
 			continue
+		}
+		tags := vm.tags
+		if tags == "" && pool != "" && vm.pool == pool && vm.template == 0 && strings.has_prefix(vm.name, PVE_BUILD_NAME) {
+			tags = TAG_BUILD
 		}
 		append(&out, Machine {
 			id = fmt.tprint(vm.vmid),
 			node = vm.node,
 			status = vm.status,
 			uptime = vm.uptime,
-			tags = vm.tags,
+			tags = tags,
 			template = vm.template != 0,
 			mem = vm.maxmem,
 		})
@@ -387,7 +414,7 @@ pve_list :: proc(p: ^Provider) -> (machines: []Machine, err: string) {
 	if vms, err = pve_vms(api_of(p)); err != "" {
 		return
 	}
-	return pve_machines(vms), ""
+	return pve_machines(vms, pve_of(p).pool), ""
 }
 
 pve_list_nodes :: proc(p: ^Provider) -> (nodes: []Node, err: string) {

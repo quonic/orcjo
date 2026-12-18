@@ -47,6 +47,8 @@ podman_provider := Provider_Type {
 	status          = pod_status,
 	agent_ping      = pod_ping,
 	write_file      = pod_write_file,
+	build           = pod_build,
+	remove_template = pod_remove_image,
 }
 
 POD_LABEL_TAGS :: "orcjo.tags"
@@ -121,7 +123,6 @@ pod_parse_template :: proc(s: string) -> (t: Template, ok: bool) {
 }
 
 // pod_request sends one request to the libpod API. ok lists the HTTP statuses that mean success.
-@(private = "file")
 pod_request :: proc(p: ^Provider, method, path: string, ok: []int, body: []u8 = nil, content_type := "", timeout := 60) -> (resp: Http_Response, err: string) {
 	pod := pod_of(p)
 	socket: string
@@ -219,20 +220,28 @@ pod_templates :: proc(images: []Pod_Image) -> []Machine {
 	return out[:]
 }
 
+// pod_images lists the images that carry OrcJo's label.
+pod_images :: proc(p: ^Provider) -> (images: []Pod_Image, err: string) {
+	resp: Http_Response
+	path := fmt.tprintf("images/json?filters=%s", url_escape_string(fmt.tprintf(`{{"label":["%s"]}}`, POD_LABEL_TAGS)))
+	if resp, err = pod_request(p, "GET", path, {200}, timeout = 15); err != "" {
+		return
+	}
+	if jerr := json.unmarshal(resp.body, &images, allocator = context.temp_allocator); jerr != nil {
+		return nil, fmt.tprintf("podman: listing images: bad JSON (%v)", jerr)
+	}
+	return
+}
+
 // pod_list: the containers, then the images that are templates.
 pod_list :: proc(p: ^Provider) -> (machines: []Machine, err: string) {
 	cs: []Pod_Container
 	if cs, err = pod_containers(p, "label", POD_LABEL_TAGS); err != "" {
 		return
 	}
-	resp: Http_Response
-	path := fmt.tprintf("images/json?filters=%s", url_escape_string(fmt.tprintf(`{{"label":["%s"]}}`, POD_LABEL_TAGS)))
-	if resp, err = pod_request(p, "GET", path, {200}, timeout = 15); err != "" {
-		return
-	}
 	images: []Pod_Image
-	if jerr := json.unmarshal(resp.body, &images, allocator = context.temp_allocator); jerr != nil {
-		return nil, fmt.tprintf("podman: listing images: bad JSON (%v)", jerr)
+	if images, err = pod_images(p); err != "" {
+		return
 	}
 	containers := pod_machines(cs, time.time_to_unix(time.now()))
 	templates := pod_templates(images)

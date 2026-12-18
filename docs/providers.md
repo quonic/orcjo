@@ -45,7 +45,8 @@ A pool's `templates` can name templates in two ways:
 
 Both can be in one list. Use an id to keep a pool on an older template while you try a new one.
 
-Every build script tags its template with the definition it was built for and the time:
+Every build, by OrcJo or by a script, tags its template with the definition it was built for and
+the time:
 `orcjo-template;d-<definition>;b-<unix time>`. The tags are PVE tags on Proxmox, an element of the
 domain's metadata on libvirt, and the label `orcjo.tags` on a Podman image. The definition is the
 distro without dots (`fedora-45`, `ubuntu-2604`, `arch`), plus the `SUFFIX` on Proxmox
@@ -55,8 +56,10 @@ A template only counts once it is finished: the tags are the last thing a build 
 template is built for a definition a pool names, the pool starts no machines, and the Overview and
 Templates pages of the web interface say so.
 
-OrcJo does not remove old templates. The Templates page shows which ones a newer build has
-replaced and how many machines are still made from each.
+The Templates page shows which templates a newer build has replaced and how many machines are
+still made from each. OrcJo removes old templates only for definitions that it
+[builds itself](#templates-that-orcjo-builds). Of the others you can remove one there once no pool
+uses it and no machine is made from it.
 
 **Templates you already have** get the tags without a rebuild (use the time they were built):
 
@@ -68,18 +71,108 @@ virsh -c qemu:///session metadata orcjo-fedora-45 urn:orcjo:tags --config --key 
   --set "<tags>orcjo-template;d-fedora-45;b-$(date -d 2026-12-17 +%s)</tags>"
 ```
 
-A Podman image's labels can't change: build it again with `images/build.sh`.
+A Podman image's labels can't change. Build it again with `images/build.sh`, or make a new image
+from the same layers that only adds the label:
+
+```sh
+# as the host's orcjo user
+echo "FROM localhost/orcjo-runner:fedora-45" | podman build -t localhost/orcjo-runner:fedora-45 \
+  --label "orcjo.tags=orcjo-template;d-fedora-45;b-$(date -d 2026-12-17 +%s)" -f - .
+```
+
+## Templates that OrcJo builds
+
+OrcJo can build Linux templates itself, on Proxmox and Podman: on a schedule, and when someone
+asks on the Templates page of the web interface. A `[template.NAME]` section says what to build.
+NAME is the definition: pools use it with `templates = @NAME`.
+
+```ini
+[template.fedora-45]
+base = fedora-45
+providers = pve, box       ; a template on each
+nodes = pve1, pve3         ; Proxmox: on each of these nodes
+rebuild = Sun 03:00
+
+[pool.fedora]
+provider = pve
+labels = orcjo-fedora-45
+templates = @fedora-45
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `base` | | The distro, one of the arguments in the table [below](#linux-templates). |
+| `providers` | | Where it is built, with commas between. Each provider gets a template of its own. |
+| `nodes` | | Proxmox only, and required there: the nodes that get a template. |
+| `rebuild` | never | When it is built anew. `7d` or `12h`: that long after the last build. `Sun 03:00`, or `03:00` for every day: at that time by the server's clock. Without it, only when someone asks. |
+| `keep` | `1` | How many of the templates that a newer one has replaced stay, on each node. |
+| `storage` | `local-zfs` | Proxmox: where the template's disk goes. |
+| `net` | `bridge=vmbr0` | Proxmox: the network of the build VM, and so of the job VMs. For VLAN 2: `bridge=vmbr0,tag=2`. |
+| `vga` | `serial0` | Proxmox: the display. `virtio-gl` gives the VMs a GPU (see [below](#linux-templates)). |
+
+**What a build does.** It is the same build as the scripts': the distro's cloud image with
+`templates/linux/cloud-config.yml` on Proxmox, and `images/Containerfile` on Podman. Both are part
+of the OrcJo program, so a build needs no checkout. On Proxmox the build VM is checked from the
+inside before it becomes a template. A template takes its tags when it is finished, and the pools
+that name the definition use it from their next machine on. A new template never replaces the old
+one in place: it is made next to it, as a new VM or a new image.
+
+**A template that is due** is built in OrcJo's next poll. A definition whose target has no template
+yet is due at once, so a new `[template.NAME]` with `rebuild` starts to build when OrcJo starts
+with it. A template that carries the definition's tags counts as its last build, whoever built it.
+One build runs at a time on a Proxmox node or a Podman host.
+
+**Old templates.** For each definition OrcJo keeps the newest template and the `keep` ones before
+it, on each node. It removes the others once no pool uses them and no machine is made from them.
+That includes templates a script built for the same definition.
+
+**When a build fails**, the Overview and Templates pages say so, and the build's page has its log.
+The pools go on with the template they have. The schedule tries again after 10 minutes, then
+after 20, and so on up to 6 hours. "Build now" on the Templates page does not wait for that. The
+build's VM is removed.
+
+**Stopping.** A build's page has a button that stops it. The schedule then leaves that target
+alone for an hour. While a build runs, the configuration can't be saved and OrcJo can't be
+restarted from the web interface, because a restart ends the build; the Configuration page has a
+button that stops every build. If OrcJo ends during a build anyway, the build counts as failed, and
+OrcJo removes its VM after the next start.
+
+**Proxmox needs** two more settings in the provider's section, and more rights for its token:
+
+```ini
+[provider.pve]
+build_storage = local       ; a storage for ISO images and import content
+template_ids = 9300-9399    ; new templates get the lowest free VMID in this range
+```
+
+- `build_storage` holds each distro's cloud image (one for each distro, replaced when the distro
+  publishes a new one) and, during a build, a small ISO image with the cloud-config. The storage
+  must allow the content types "ISO image" and "Import". Best give OrcJo a storage of its own: to
+  remove its old cloud images it needs `Datastore.Allocate`, which lets it delete everything on that
+  storage.
+- The token's rights, beyond what job VMs need: on the pool `VM.Config.Disk`, `VM.Config.CDROM`,
+  `VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Network`, `VM.Config.HWType`,
+  `VM.Config.Cloudinit` and `VM.GuestAgent.Unrestricted`; on the build storage
+  `Datastore.AllocateTemplate`, `Datastore.Audit` and `Datastore.Allocate`; on `/nodes`
+  `Sys.AccessNetwork`, with which the node downloads the cloud image.
+- The node downloads the cloud image from the distro's site, and the build VM installs packages:
+  both need the internet.
+
+**Podman needs** nothing more. The image is built on the host through its API, as
+`localhost/orcjo-runner:NAME-DATE-TIME`.
+
+**Not yet:** libvirt and Windows templates. Build those with the scripts below.
 
 ## Linux templates
 
-The same scripts build the templates for every distro, from the distro's own cloud or container
-image. Each template has forgejo-runner, the mailbox bootstrap, git, curl, jq and Node.js, which
+OrcJo and the scripts build the same templates for every distro, from the distro's own cloud or
+container image. Each template has forgejo-runner, the mailbox bootstrap, git, curl, jq and Node.js, which
 JavaScript actions such as `actions/checkout` need. Jobs run as the user `runner`, who has no root
 rights. VM templates also have rootless Podman, so a job can bring the packages it needs in an
 image: with `container:` and `services:`, or with `podman` in its steps. The job containers of a
 Podman provider don't have it.
 
-| Distro | Argument | Notes |
+| Distro | Argument, or `base` | Notes |
 |---|---|---|
 | Ubuntu 26.04 LTS | `ubuntu-26.04` | |
 | Ubuntu 26.10 | `ubuntu-26.10` | Interim release, supported for nine months |
@@ -104,12 +197,12 @@ VGA=virtio-gl SUFFIX=-gpu templates/linux/build-proxmox.sh root@pve1 9161 fedora
 ```
 
 A build takes a few minutes and upgrades every package. Clones don't upgrade anything, so
-rebuild the templates now and then for security updates. Arch's mirrors only keep the newest
-packages, and installing one on an old system without upgrading the rest can break it, so
-an Arch template is best rebuilt every week or two.
+rebuild the templates now and then for security updates, or let OrcJo do it with `rebuild`. Arch's
+mirrors only keep the newest packages, and installing one on an old system without upgrading the
+rest can break it, so an Arch template is best rebuilt every week or two.
 
-To add a release, add its cloud image to `templates/linux/distro.sh` and, if the pattern in
-`images/build.sh` does not cover it, its container image there. What one distro needs and the
+To add a release, add its cloud image to `templates/linux/distro.sh` and to `src/distro.odin`
+and, if the pattern in `images/build.sh` does not cover it, its container image there. What one distro needs and the
 others don't is in `templates/linux/cloud-config.yml`, with the reasons.
 
 ## Windows template
@@ -241,6 +334,9 @@ whose `data` field holds the state that `open` returned.
 | `set_tags(node, id, tags, description)` | Optional. Replace the tags of a running machine. Without it, the provider's pools cannot have warm machines. |
 | `agent_ping(node, id)` | Say whether the agent inside the machine answers. |
 | `write_file(node, id, path, content)` | Write a whole file inside the running machine. This is how the mailbox is delivered. |
+| `build(build)` | Optional. Build a template for `build.def` on `build.node` and return its id. See below. |
+| `build_check(definition)` | Optional. Say what is wrong with a definition for this provider, when the configuration is read. |
+| `remove_template(node, id)` | Optional. Remove a template with its disks. Without it, OrcJo removes no old templates there. |
 
 If machines of this type share the host's kernel, set `shared_kernel`. The config then refuses
 pools that don't name the repositories they trust.
@@ -268,6 +364,24 @@ pools that don't name the repositories they trust.
   errors start with `config: [provider.NAME]`.
 - **Statuses** are `"running"` and `"stopped"`. A machine whose job has ended must power
   itself off and show up as stopped, which is how the reaper notices that the job is over.
+
+### Building templates
+
+`build` is optional: without it, a `[template.NAME]` section can't name the provider. It runs on a
+thread of its own and may take as long as it needs. `src/provider_podman_build.odin` is the short
+example, `src/provider_proxmox_build.odin` the one with a machine.
+
+- **Return the id only when the template is finished**: `list` then has it with `template` set
+  and with `template_tags(def.name, now)`. Set those tags last.
+- **The machine a build works on carries `build_tags(def.name)`** from the moment it exists
+  until it is a template. Name it with `build_machine(b, id)` before you make it, and choose its
+  id and make it between `build_lock(b)` and `build_unlock(b)`. OrcJo removes a machine with build
+  tags that no build is working on: that is how a build that was cut off is cleaned up.
+- **A build can be stopped.** Ask `build_stopped(b)` between steps, wait with `build_wait`, and
+  return `BUILD_STOPPED`. Stopped or failed, a build removes what it made.
+- **Say what you do** with `build_log` (a step, shown as the build's state) and `build_output`
+  (what the platform or the machine wrote). Both end up in the build's log in the web interface,
+  so keep secrets out of them.
 
 ### The mailbox
 

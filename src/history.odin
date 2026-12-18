@@ -49,6 +49,9 @@ Event_Kind :: union {
 	Ended,
 	Repo_Named,
 	Orphan_Deleted,
+	Build_Started,
+	Build_Output,
+	Build_Ended,
 }
 
 Launch_Started :: struct {
@@ -93,6 +96,11 @@ history_open :: proc(cfg: Config) -> (h: ^History, err: string) {
 	}
 	// A power cut may lose the last few rows, but never damages the file.
 	if err = db_exec(db, "PRAGMA synchronous = NORMAL"); err != "" {
+		db_close(&db)
+		return
+	}
+	// A build that was running when OrcJo stopped has no end.
+	if _, err = db_run(db, "UPDATE builds SET ended = ?, result = 'failed', error = 'OrcJo stopped while it ran' WHERE ended = 0", time.time_to_unix(time.now())); err != "" {
 		db_close(&db)
 		return
 	}
@@ -159,6 +167,12 @@ record :: proc(d: ^Daemon, what: Event_Kind) {
 		copied = Repo_Named{id = v.id, name = strings.clone(v.name, a)}
 	case Orphan_Deleted:
 		return // only counted
+	case Build_Started:
+		copied = Build_Started{strings.clone(v.handle, a), v.definition, v.provider, v.node, strings.clone(v.why, a)} // the others are the config's
+	case Build_Output:
+		copied = Build_Output{strings.clone(v.handle, a), strings.clone(v.text, a)}
+	case Build_Ended:
+		copied = Build_Ended{strings.clone(v.handle, a), strings.clone(v.template, a), v.result, strings.clone(v.err, a)}
 	}
 	if h.batch.events == nil {
 		h.batch.events = make([dynamic]Event, 0, 16, a)
@@ -272,6 +286,12 @@ write_event :: proc(db: Db, e: Event) -> (err: string) {
 	case Repo_Named:
 		_, err = db_run(db, "INSERT INTO repos (id, name) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name", v.id, v.name)
 	case Orphan_Deleted:
+	case Build_Started:
+		_, err = db_run(db, "INSERT INTO builds (handle, definition, provider, node, why, started) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (handle) DO NOTHING", v.handle, v.definition, v.provider, v.node, v.why, e.at)
+	case Build_Output:
+		_, err = db_run(db, "UPDATE builds SET log = log || ? WHERE handle = ?", v.text, v.handle)
+	case Build_Ended:
+		_, err = db_run(db, "UPDATE builds SET ended = ?, result = ?, template = ?, error = ? WHERE handle = ?", e.at, build_result_names[v.result], v.template, v.err, v.handle)
 	}
 	return
 }
@@ -398,6 +418,9 @@ history_prune :: proc(db: Db, before: i64) -> (err: string) {
 	if _, err = db_run(db, "DELETE FROM failures WHERE at < ?", before); err != "" {
 		return
 	}
-	_, err = db_run(db, "DELETE FROM repos WHERE id NOT IN (SELECT repo_id FROM jobs)")
+	if _, err = db_run(db, "DELETE FROM repos WHERE id NOT IN (SELECT repo_id FROM jobs)"); err != "" {
+		return
+	}
+	_, err = db_run(db, "DELETE FROM builds WHERE ended > 0 AND ended < ?", before)
 	return
 }

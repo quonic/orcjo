@@ -60,7 +60,8 @@ Requirements:
 
 With a `[web]` section in the config, OrcJo serves pages that show its health, pools, waiting jobs
 and machines, a history of jobs with statistics, and `/metrics` for Prometheus. You can change the
-configuration there too, pause pools and remove machines.
+configuration there too, pause pools, remove machines, and build templates, which OrcJo can also
+do on a schedule.
 [docs/web.md](docs/web.md) explains how to set it up.
 
 ## How OrcJo tracks VMs
