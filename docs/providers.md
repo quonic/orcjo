@@ -141,6 +141,13 @@ restarted from the web interface, because a restart ends the build; the Configur
 button that stops every build. If OrcJo ends during a build anyway, the build counts as failed, and
 OrcJo removes its VM after the next start.
 
+On Debian and Ubuntu, needrestart restarts services after a library upgrade, and the daily
+unattended upgrade is enough for that: an upgrade of libcurl ended a Windows build 12 minutes
+before its end. `deploy/install.sh` installs `deploy/needrestart.conf` as
+`/etc/needrestart/conf.d/orcjo.conf`, which tells needrestart to leave OrcJo alone. OrcJo then
+uses the old library until its next restart. `sudo needrestart -r l` lists `orcjo.service` when
+a restart is due: do `sudo systemctl restart orcjo` when no build is running.
+
 **Proxmox needs** two more settings in the provider's section, and more rights for its token:
 
 ```ini

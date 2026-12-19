@@ -39,7 +39,9 @@ cp orcjo.example.ini orcjo.ini   # then edit
 
 Secrets come from environment variables or files named in the config, never from the config
 itself. `deploy/orcjo.service` is a systemd unit, and `deploy/install.sh` installs or updates
-OrcJo on a server over SSH.
+OrcJo on a server over SSH. On a server with needrestart (Debian, Ubuntu) it also installs
+`deploy/needrestart.conf`, so that a library upgrade does not restart OrcJo during a template
+build.
 
 Requirements:
 

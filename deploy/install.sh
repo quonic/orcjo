@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install or update OrcJo on a host over SSH: binary, config, secrets, systemd unit.
+# Install or update OrcJo on a host over SSH: binary, config, secrets, systemd unit, and a rule
+# for needrestart, if the host has it, not to restart OrcJo by itself (deploy/needrestart.conf).
 # Usage: deploy/install.sh USER@HOST CONFIG.ini ENV_FILE
 #   CONFIG.ini goes to /var/lib/orcjo/orcjo.ini, but only if the host has none: from then on the
 #   host's file is the one in use, and the web interface may have changed it. To replace it, set
@@ -13,7 +14,7 @@ HOST=${1:?user@host} CONF=${2:?config} ENVF=${3:?env file}
 mkdir -p build
 "${ODIN:-odin}" build src -o:speed -out:build/orcjo
 tmp=$(ssh "$HOST" mktemp -d)
-scp -q build/orcjo deploy/orcjo.service "$HOST:$tmp/"
+scp -q build/orcjo deploy/orcjo.service deploy/needrestart.conf "$HOST:$tmp/"
 scp -q "$CONF" "$HOST:$tmp/orcjo.ini"
 scp -q "$ENVF" "$HOST:$tmp/orcjo.env"
 ssh "$HOST" "set -e; cd $tmp
@@ -21,6 +22,8 @@ sudo install -m 0755 orcjo /usr/local/bin/orcjo
 sudo install -d -m 0755 /etc/orcjo
 sudo install -m 0600 orcjo.env /etc/orcjo/orcjo.env
 sudo install -m 0644 orcjo.service /etc/systemd/system/orcjo.service
+# Debian, Ubuntu: needrestart restarts services after a library upgrade, and that ends a build.
+if [ -d /etc/needrestart/conf.d ]; then sudo install -m 0644 needrestart.conf /etc/needrestart/conf.d/orcjo.conf; fi
 # On a new host systemd takes this directory over, with what is in it, at the first start.
 state=/var/lib/orcjo
 sudo test -d \$state || sudo install -d -m 0700 \$state
