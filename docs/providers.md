@@ -242,6 +242,18 @@ tools are there. It must end with status 0, within three hours; the last lines i
 the build's log. Install for the whole machine, and change the machine's `PATH`, not a user's:
 jobs run as Administrator. The script is in the template only while it runs.
 
+`templates/windows/runepad-tools.ps1` is such a script, and the one to start from: it installs the
+Visual Studio Build Tools, Odin and ols for runepad's jobs, at the versions runepad's repository
+pins when the template is built. With it, the template has the tools of the scripts' template.
+Copy it to OrcJo's host and name it:
+
+```sh
+scp templates/windows/runepad-tools.ps1 orcjo-host:/tmp/ &&
+  ssh orcjo-host sudo install -m 0644 /tmp/runepad-tools.ps1 /etc/orcjo/runepad-tools.ps1
+```
+
+It added four minutes to a build on a fast line: most of it is the Build Tools' download.
+
 **Access.** OrcJo reaches the build VM through the guest agent alone. It sets up no SSH: the
 OpenSSH server that Windows ships stays stopped, without a key. The Administrator password is made
 anew for every build. Windows keeps it for the automatic logon, as in every job VM; OrcJo keeps it
@@ -320,7 +332,7 @@ templates/windows/build-libvirt.sh all root@box      # the domain orcjo-win2025
 `build-libvirt.sh` copies them to the host. Each script's header lists its stages and settings.
 
 OrcJo can also [build a Windows template itself](#windows-templates-that-orcjo-builds), with your
-own tools in place of runepad's.
+own tools in place of runepad's, or with runepad's from `templates/windows/runepad-tools.ps1`.
 
 ## libvirt
 
