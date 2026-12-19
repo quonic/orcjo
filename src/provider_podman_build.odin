@@ -73,6 +73,14 @@ pod_image_name :: proc(definition: string, now: time.Time) -> string {
 	return fmt.tprintf("localhost/orcjo-runner:%s-%04d%02d%02d-%02d%02d%02d", definition, year, int(month), day, hour, minute, second)
 }
 
+// pod_build_check: a container shares the host's kernel, so it can't be Windows.
+pod_build_check :: proc(p: ^Provider, def: Definition) -> (err: string) {
+	if def.base.container == "" {
+		return fmt.tprintf("providers: %s can't be built on %s: Podman has Linux images only", def.base.name, p.name)
+	}
+	return ""
+}
+
 pod_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	pod := (^Podman)(p.data)
 	now := time.now()

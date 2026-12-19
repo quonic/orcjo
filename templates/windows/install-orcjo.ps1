@@ -1,5 +1,6 @@
-# Install the OrcJo mailbox task into the template. build.sh copies this, bootstrap.ps1 and
-# forgejo-runner.exe in over SSH and runs it as Administrator.
+# Install the OrcJo mailbox task into the template. The build scripts copy this, bootstrap.ps1 and
+# forgejo-runner.exe in over SSH and run it as Administrator; OrcJo's own build runs it as SYSTEM
+# (build.ps1).
 $ErrorActionPreference = 'Stop'
 $Mailbox = 'C:\orcjo'
 New-Item -ItemType Directory -Force -Path $Mailbox, C:\runner | Out-Null

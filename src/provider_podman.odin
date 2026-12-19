@@ -48,6 +48,7 @@ podman_provider := Provider_Type {
 	agent_ping      = pod_ping,
 	write_file      = pod_write_file,
 	build           = pod_build,
+	build_check     = pod_build_check,
 	remove_template = pod_remove_image,
 }
 

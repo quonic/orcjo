@@ -145,11 +145,16 @@ test_distros :: proc(t: ^testing.T) {
 	for bad in ([]string{"", "<html>not found</html>", "8b30 *noble-server-cloudimg-amd64.img", "ZZ30889c4dd7210ebb9a875fb57ea0a678064afcbeea2c73fc921352dacf8757 *noble-server-cloudimg-amd64.img", "8b30889c4dd7210ebb9a875fb57ea0a678064afcbeea2c73fc921352dacf8757 *other.img"}) {
 		testing.expectf(t, checksum_of(bad, "noble-server-cloudimg-amd64.img") == "", "%q gave a checksum", bad)
 	}
-	// Every distro can be asked for, has an image with a checksum or a list of them, and a container image.
+	// Every distro can be asked for, has an image with a checksum or a list of them, and a container
+	// image. Windows has neither: an ISO that is on the provider, and the edition to install.
 	for &d in distros {
 		found, ok := distro_by_name(d.name)
 		testing.expect(t, ok && found == &d, d.name)
-		testing.expect(t, strings.has_prefix(d.image, "https://") && d.container != "" && (len(d.sum) == 64) != (d.sums != ""), d.name)
+		if d.windows {
+			testing.expect(t, d.image == "" && d.container == "" && plain_file_name(d.iso) && d.edition != "", d.name)
+			continue
+		}
+		testing.expect(t, strings.has_prefix(d.image, "https://") && d.container != "" && (len(d.sum) == 64) != (d.sums != "") && d.iso == "", d.name)
 	}
 	_, ok := distro_by_name("fedora-99")
 	testing.expect(t, !ok)

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build the OrcJo Windows Server 2025 template on Proxmox (adapted from runepad's
 # tools/vm/windows/vm.sh). build-libvirt.sh builds the same machine for the libvirt provider.
+# OrcJo builds a Windows template itself too (a [template.NAME] section with base = windows-2025,
+# see docs/providers.md): the same machine, with your own tools in place of runepad's and without
+# SSH access. It shares setup.ps1, bootstrap.ps1, install-orcjo.ps1 and the answer files with
+# this script; build.ps1 and provision.ps1 are its own.
 #
 # Usage (repo root): templates/windows/build-proxmox.sh <stage> [NODE] [VMID]
 #   create     unattended install from the ISOs on NODE:local, first-logon setup, guest agent

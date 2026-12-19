@@ -9,6 +9,7 @@ package orcjo
 // Everything of a build is in the provider's storage pool, which must be a directory: the disk,
 // named after the domain as a job VM's is, and the seed while the build runs.
 
+import "base:runtime"
 import "core:crypto"
 import "core:encoding/base64"
 import "core:encoding/json"
@@ -86,6 +87,11 @@ random_uuid :: proc() -> string {
 // false if the agent could not be asked (it is not up yet, or is restarting): try again. err is
 // set when the command took too long or the build was stopped. Keep the output small.
 lv_guest_run :: proc(p: ^Provider, b: ^Build, id, command: string, timeout: time.Duration) -> (out: string, code: int, ran: bool, err: string) {
+	return lv_guest_exec(p, b, id, {"/bin/sh", "-c", command}, timeout)
+}
+
+// lv_guest_exec runs a program in a VM, as lv_guest_run runs a shell command.
+lv_guest_exec :: proc(p: ^Provider, b: ^Build, id: string, argv: []string, timeout: time.Duration) -> (out: string, code: int, ran: bool, err: string) {
 	Exec :: struct {
 		execute:   string,
 		arguments: struct {
@@ -94,7 +100,7 @@ lv_guest_run :: proc(p: ^Provider, b: ^Build, id, command: string, timeout: time
 			capture_output: bool `json:"capture-output"`,
 		},
 	}
-	request, merr := json.marshal(Exec{"guest-exec", {"/bin/sh", {"-c", command}, true}}, allocator = context.temp_allocator)
+	request, merr := json.marshal(Exec{"guest-exec", {argv[0], argv[1:], true}}, allocator = context.temp_allocator)
 	if merr != nil {
 		return "", 0, true, "libvirt: marshal guest-exec"
 	}
@@ -119,6 +125,8 @@ lv_guest_run :: proc(p: ^Provider, b: ^Build, id, command: string, timeout: time
 	ask := fmt.tprintf("{{\"execute\":\"guest-exec-status\",\"arguments\":{{\"pid\":%d}}}}", started.ret.pid)
 	deadline := time.time_add(time.now(), timeout)
 	for {
+		// As on Proxmox: what an unfinished command's answer took is given back at once.
+		asking := runtime.default_temp_allocator_temp_begin()
 		st: Status
 		if reply, serr = virsh(p, "qemu-agent-command", id, ask, "--timeout", "10", timeout = 20); serr != "" || json.unmarshal(transmute([]u8)reply, &st, allocator = context.temp_allocator) != nil {
 			// The agent restarts during a build, and takes what it knew of the command with it.
@@ -133,6 +141,7 @@ lv_guest_run :: proc(p: ^Provider, b: ^Build, id, command: string, timeout: time
 			}
 			return out, st.ret.exitcode, true, ""
 		}
+		runtime.default_temp_allocator_temp_end(asking)
 		if time.diff(time.now(), deadline) < 0 {
 			return "", 0, true, "the command did not end in time"
 		}
@@ -170,6 +179,9 @@ lv_scratch :: proc(lv: ^Libvirt) -> string {
 }
 
 lv_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
+	if b.def.base.windows {
+		return lv_build_windows(p, b)
+	}
 	lv := lv_of(p)
 	def := b.def
 	pool := lv.storage_pool
@@ -419,4 +431,226 @@ lv_remove_template :: proc(p: ^Provider, node, id: string) -> (err: string) {
 @(private = "file")
 first_or :: proc(out, err: string) -> string {
 	return out if err == "" else ""
+}
+
+// ---- Windows ----
+
+// lv_windows_xml writes the definition of a Windows VM that is being built (with its CDs), or of
+// the template (without). The same machine as templates/windows/build-libvirt.sh makes, and as on
+// Proxmox where it matters: q35, UEFI without Secure Boot, host CPU, virtio disk and network,
+// standard VGA, the clock in UTC, Hyper-V enlightenments. No TPM: Windows Server needs none, and
+// OrcJo's clones couldn't have one.
+lv_windows_xml :: proc(d: Lv_Build_Domain, cds: []string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, "<domain type='kvm'>\n  <name>%s</name>\n  <uuid>%s</uuid>\n  <description>%s</description>\n", xml_escape(d.name), d.uuid, xml_escape(d.description))
+	fmt.sbprintf(&b, "  <metadata><orcjo:tags xmlns:orcjo='%s'>%s</orcjo:tags></metadata>\n", LV_TAGS, xml_escape(d.tags))
+	fmt.sbprintf(&b, "  <memory unit='MiB'>%d</memory>\n  <vcpu>%d</vcpu>\n", WIN_BUILD_MEMORY, WIN_BUILD_CORES)
+	strings.write_string(&b, "  <os firmware='efi'>\n    <type arch='x86_64' machine='q35'>hvm</type>\n")
+	strings.write_string(&b, "    <firmware><feature enabled='no' name='secure-boot'/><feature enabled='no' name='enrolled-keys'/></firmware>\n  </os>\n")
+	strings.write_string(&b, "  <features>\n    <acpi/><apic/>\n    <hyperv mode='custom'>\n")
+	strings.write_string(&b, "      <relaxed state='on'/><vapic state='on'/><spinlocks state='on' retries='8191'/><vpindex state='on'/>\n")
+	strings.write_string(&b, "      <runtime state='on'/><synic state='on'/><stimer state='on'/><frequencies state='on'/>\n")
+	strings.write_string(&b, "      <tlbflush state='on'/><ipi state='on'/>\n    </hyperv>\n  </features>\n")
+	fmt.sbprintf(&b, "  <cpu mode='host-passthrough'><topology sockets='1' dies='1' clusters='1' cores='%d' threads='1'/></cpu>\n", WIN_BUILD_CORES)
+	strings.write_string(&b, "  <clock offset='utc'>\n    <timer name='rtc' tickpolicy='catchup'/><timer name='pit' tickpolicy='delay'/>\n")
+	strings.write_string(&b, "    <timer name='hpet' present='no'/><timer name='hypervclock' present='yes'/>\n  </clock>\n")
+	strings.write_string(&b, "  <pm><suspend-to-mem enabled='no'/><suspend-to-disk enabled='no'/></pm>\n  <devices>\n")
+	// The disk boots first: while it is empty, the firmware goes on to the Windows ISO, the first CD.
+	fmt.sbprintf(&b, "    <disk type='file' device='disk'>\n      <driver name='qemu' type='qcow2' discard='unmap'/>\n      <source file='%s'/>\n      <target dev='vda' bus='virtio'/>\n      <boot order='1'/>\n    </disk>\n", xml_escape(d.disk))
+	for cd, i in cds {
+		fmt.sbprintf(&b, "    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>\n      <source file='%s'/>\n      <target dev='sd%c' bus='sata'/>\n      <readonly/>\n", xml_escape(cd), 'a' + rune(i))
+		if i == 0 {
+			strings.write_string(&b, "      <boot order='2'/>\n")
+		}
+		strings.write_string(&b, "    </disk>\n")
+	}
+	if d.system {
+		strings.write_string(&b, "    <interface type='network'><source network='default'/><model type='virtio'/></interface>\n")
+	} else {
+		strings.write_string(&b, "    <interface type='user'><backend type='passt'/><model type='virtio'/></interface>\n")
+	}
+	strings.write_string(&b, "    <channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>\n")
+	strings.write_string(&b, "    <video><model type='vga'/></video>\n    <memballoon model='none'/>\n")
+	strings.write_string(&b, "    <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>\n  </devices>\n</domain>\n")
+	return strings.to_string(b)
+}
+
+// lv_iso_volume: the path of an ISO in the storage pool, or "" if libvirt has no such volume
+// there, also after looking again: a file someone put into the directory is new to it.
+@(private = "file")
+lv_iso_volume :: proc(p: ^Provider, name: string) -> (path: string, err: string) {
+	pool := lv_of(p).storage_pool
+	for try in 0 ..< 2 {
+		out, errors, code, rerr := virsh_run(p, {"vol-path", name, "--pool", pool})
+		switch {
+		case rerr != "":
+			return "", rerr
+		case code == 0:
+			return strings.trim_space(out), ""
+		case !strings.contains(errors, "Storage volume not found"):
+			return "", fmt.tprintf("libvirt: virsh vol-path: %s", truncate(errors, 300))
+		}
+		if try == 0 {
+			if _, err = virsh(p, "pool-refresh", pool); err != "" {
+				return
+			}
+		}
+	}
+	return "", ""
+}
+
+// lv_build_windows builds a Windows template as templates/windows/build-libvirt.sh does, but
+// through libvirt and the guest agent alone. The Windows ISO must be in the storage pool; the
+// virtio-win ISO is fetched and put there if it is missing.
+lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
+	lv := lv_of(p)
+	def := b.def
+	pool := lv.storage_pool
+	dir: string
+	if dir, err = lv_pool_dir(p); err != "" {
+		return
+	}
+	windows, virtio: string
+	if windows, err = lv_iso_volume(p, def.iso); err != "" {
+		return
+	}
+	if windows == "" {
+		return "", fmt.tprintf("the Windows ISO %s is not in storage pool %s (%s): put it there", def.iso, pool, dir)
+	}
+	if virtio, err = lv_iso_volume(p, VIRTIO_ISO); err != "" {
+		return
+	}
+	if virtio == "" {
+		file := fmt.tprintf("%s/orcjo-%s-virtio.iso", lv_scratch(lv), p.name)
+		defer os.remove(file)
+		build_log(b, "downloading the virtio-win drivers")
+		size: i64
+		if size, err = file_download(VIRTIO_URL, VIRTIO_SHA256, file, lv.transport, b); err != "" {
+			return "", err if err == BUILD_STOPPED else fmt.tprintf("downloading the virtio-win drivers: %s", err)
+		}
+		build_log(b, "uploading them to the host (%d MB)", size / (1024 * 1024))
+		if _, err = virsh(p, "vol-create-as", pool, VIRTIO_ISO, fmt.tprint(size), "--format", "raw"); err != "" {
+			return
+		}
+		if _, err = virsh(p, "vol-upload", VIRTIO_ISO, file, "--pool", pool, timeout = LV_UPLOAD_TIMEOUT); err != "" {
+			// Half a file under that name would pass for the drivers next time.
+			virsh(p, "vol-delete", VIRTIO_ISO, "--pool", pool, unless = "Storage volume not found")
+			return
+		}
+		virtio = fmt.tprintf("%s/%s", dir, VIRTIO_ISO)
+	}
+	if build_stopped(b) {
+		return "", BUILD_STOPPED
+	}
+
+	now := time.now()
+	name := lv_template_name(def.name, now)
+	if !lv_valid_name(name) {
+		return "", fmt.tprintf("libvirt: %q can't be a domain's name", name)
+	}
+	disk := lv_volume(name)
+	unattend_name := fmt.tprintf("orcjo-unattend-%s.iso", def.name)
+	unattend := fmt.tprintf("%s/%s", dir, unattend_name)
+	year, month, day := time.date(now)
+	domain := Lv_Build_Domain {
+		name        = name,
+		uuid        = random_uuid(),
+		description = fmt.tprintf("OrcJo is building a template here, from %s.", def.base.name),
+		tags        = build_tags(def.name),
+		disk        = fmt.tprintf("%s/%s", dir, disk),
+		system      = lv.mode == "system",
+	}
+	image: []u8
+	if image, err = windows_unattend(def, windows_password(), now); err != "" {
+		return
+	}
+
+	// As for Linux: the domain first, so that it is found whatever happens; and when the build
+	// gives up, the domain goes before the image it has as a CD. That image holds the password, so
+	// it goes as soon as Windows has copied what it needs.
+	build_machine(b, name)
+	done, have_unattend := false, false
+	remove_unattend :: proc(p: ^Provider, b: ^Build, name: string, have: ^bool) {
+		if have^ {
+			if _, derr := virsh(p, "vol-delete", name, "--pool", lv_of(p).storage_pool, unless = "Storage volume not found"); derr != "" {
+				build_log(b, "the answer file's image %s stays: %s", name, derr)
+			} else {
+				have^ = false
+			}
+		}
+	}
+	defer remove_unattend(p, b, unattend_name, &have_unattend)
+	if _, err = virsh(p, "define", "/dev/stdin", stdin = lv_windows_xml(domain, {windows, virtio, unattend})); err != "" {
+		return
+	}
+	defer if !done {
+		lv_stop(p, "", name)
+		if derr := lv_destroy(p, "", name); derr != "" {
+			build_log(b, "domain %s could not be removed: %s", name, derr)
+		}
+	}
+	if _, err = virsh(p, "vol-create-as", pool, disk, fmt.tprintf("%dG", WIN_BUILD_DISK), "--format", "qcow2"); err != "" {
+		return
+	}
+	if at, perr := virsh(p, "vol-path", disk, "--pool", pool); perr != "" || strings.trim_space(at) != domain.disk {
+		return "", fmt.tprintf("libvirt: storage pool %s put %s at %q, not in its directory %s", pool, disk, strings.trim_space(at), dir)
+	}
+	if _, err = virsh(p, "vol-delete", unattend_name, "--pool", pool, unless = "Storage volume not found"); err != "" {
+		return
+	}
+	have_unattend = true
+	if _, err = virsh(p, "vol-create-as", pool, unattend_name, fmt.tprint(len(image)), "--format", "raw"); err != "" {
+		return
+	}
+	if _, err = virsh(p, "vol-upload", unattend_name, "/dev/stdin", "--pool", pool, stdin = string(image), timeout = 120); err != "" {
+		return
+	}
+	if err = lv_start(p, "", name); err != "" {
+		return
+	}
+	// The ISO's loader waits for a key ("Press any key to boot from CD or DVD").
+	for _ in 0 ..< WIN_KEY_PRESSES {
+		virsh(p, "send-key", name, "KEY_ENTER")
+		if !build_wait(b, time.Second) {
+			return "", BUILD_STOPPED
+		}
+	}
+	build_log(b, "VM %s started; Windows installs itself (15 to 30 minutes)", name)
+
+	g := Win_Guest {
+		b = b,
+		p = p,
+		id = name,
+		exec = proc(g: ^Win_Guest, argv: []string, timeout: time.Duration) -> (out: string, code: int, ran: bool, err: string) {
+			return lv_guest_exec(g.p, g.b, g.id, argv, timeout)
+		},
+		stopped = proc(g: ^Win_Guest) -> bool {
+			state, serr := virsh(g.p, "domstate", g.id)
+			return serr == "" && strings.trim_space(state) == "shut off"
+		},
+	}
+	if err = windows_wait_install(&g); err != "" {
+		return
+	}
+	build_log(b, "Windows is installed")
+	if _, eerr := virsh(p, "change-media", name, "sdc", "--eject", "--live", "--config"); eerr != "" {
+		build_log(b, "the answer file's image stays in its drive: %s", eerr)
+	}
+	remove_unattend(p, b, unattend_name, &have_unattend)
+	if err = windows_provision(&g); err != "" {
+		return
+	}
+	if err = windows_generalize(&g); err != "" {
+		return
+	}
+
+	// The template's definition takes the build's place: the same UUID, so the firmware's
+	// variables stay, no CDs, and the tags that make pools use it.
+	domain.description = fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)
+	domain.tags = template_tags(def.name, time.time_to_unix(time.now()))
+	if _, err = virsh(p, "define", "/dev/stdin", stdin = lv_windows_xml(domain, nil)); err != "" {
+		return "", fmt.tprintf("turning the VM into a template: %s", err)
+	}
+	done = true
+	return name, ""
 }
