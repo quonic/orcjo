@@ -18,6 +18,10 @@ Distro :: struct {
 	sums:      string, // where the image's SHA-256 is published, or
 	sum:       string, // the SHA-256 itself, if the address always serves the same image
 	container: string, // its base image, for containers
+	// A Windows base is installed from an ISO that is on the provider already (windows_builds.odin).
+	windows:   bool,
+	iso:       string, // the ISO's file name, unless the definition gives one
+	edition:   string, // the image in the ISO that is installed
 }
 
 @(rodata)
@@ -34,6 +38,8 @@ distros := [?]Distro {
 		container = "registry.fedoraproject.org/fedora:45",
 	},
 	{name = "arch", image = "https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2", sums = "https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2.SHA256", container = "docker.io/library/archlinux:latest"},
+	// Standard, with the Desktop Experience: jobs run in an interactive session.
+	{name = "windows-2025", windows = true, iso = "orcjo-windows-server-2025-eval.iso", edition = "Windows Server 2025 SERVERSTANDARD"},
 }
 
 distro_by_name :: proc(name: string) -> (^Distro, bool) {
@@ -87,6 +93,11 @@ DOWNLOAD_TIMEOUT :: 30 * 60 // seconds
 // SHA-256 as distro_checksum gave it. For a provider whose host can't fetch it itself. The file
 // is the caller's to remove, also after an error.
 distro_download :: proc(d: ^Distro, sum, path: string, transport: proc(req: Http_Request) -> (Http_Response, string), b: ^Build) -> (size: i64, err: string) {
+	return file_download(d.image, sum, path, transport, b)
+}
+
+// file_download fetches a file whose SHA-256 is known, and compares.
+file_download :: proc(url, sum, path: string, transport: proc(req: Http_Request) -> (Http_Response, string), b: ^Build) -> (size: i64, err: string) {
 	f, oerr := os.open(path, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
 	if oerr != nil {
 		return 0, fmt.tprintf("%s: %v", path, oerr)
@@ -109,7 +120,7 @@ distro_download :: proc(d: ^Distro, sum, path: string, transport: proc(req: Http
 		dl := (^Image_Download)(user)
 		return dl.failed || build_stopped(dl.b)
 	}
-	resp, herr := transport({method = "GET", url = d.image, timeout = DOWNLOAD_TIMEOUT, follow = true, stream = piece, abort = stop, user = &dl})
+	resp, herr := transport({method = "GET", url = url, timeout = DOWNLOAD_TIMEOUT, follow = true, stream = piece, abort = stop, user = &dl})
 	// A transport that does not stream (the tests') gives the answer as a whole.
 	if herr == "" && len(resp.body) > 0 {
 		piece(resp.body, &dl)
@@ -125,11 +136,11 @@ distro_download :: proc(d: ^Distro, sum, path: string, transport: proc(req: Http
 	case herr != "":
 		return 0, herr
 	case resp.status != 200:
-		return 0, fmt.tprintf("GET %s: HTTP %d", d.image, resp.status)
+		return 0, fmt.tprintf("GET %s: HTTP %d", url, resp.status)
 	}
 	got_hex, _ := hex.encode(digest[:], context.temp_allocator)
 	if got := string(got_hex); got != sum {
-		return 0, fmt.tprintf("the image from %s is not the one its checksum list names (SHA-256 %s, expected %s)", d.image, got, sum)
+		return 0, fmt.tprintf("the file from %s is not the one expected (SHA-256 %s, not %s)", url, got, sum)
 	}
 	return dl.size, ""
 }
@@ -159,6 +170,21 @@ checksum_of :: proc(list, file: string) -> string {
 BUILD_CLOUD_CONFIG :: #load("../templates/linux/cloud-config.yml")
 BUILD_CONTAINERFILE :: #load("../images/Containerfile")
 BUILD_BOOTSTRAP :: #load("../images/orcjo-bootstrap")
+
+// A Windows build's files: templates/windows, which the scripts there use too.
+BUILD_WIN_AUTOUNATTEND :: #load("../templates/windows/autounattend.xml.in", string)
+BUILD_WIN_SYSPREP :: #load("../templates/windows/sysprep.xml.in", string)
+BUILD_WIN_SETUP :: #load("../templates/windows/setup.ps1")
+BUILD_WIN_STAGES :: #load("../templates/windows/build.ps1")
+BUILD_WIN_PROVISION :: #load("../templates/windows/provision.ps1")
+BUILD_WIN_BOOTSTRAP :: #load("../templates/windows/bootstrap.ps1")
+BUILD_WIN_INSTALL :: #load("../templates/windows/install-orcjo.ps1")
+
+// The virtio-win drivers and guest agent for Windows. The archive publishes no checksum for the
+// ISO; this is the SHA-256 of the file as first downloaded (runepad, 2026-11-06).
+VIRTIO_ISO :: "orcjo-virtio-win-0.1.302.iso"
+VIRTIO_URL :: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso"
+VIRTIO_SHA256 :: "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"
 
 // ---- commands run in a VM that is being built (sh -c) ----
 

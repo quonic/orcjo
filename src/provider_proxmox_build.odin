@@ -10,6 +10,7 @@ package orcjo
 //
 // What the token needs for this, beyond what job VMs need, is in docs/providers.md.
 
+import "base:runtime"
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:encoding/json"
@@ -147,6 +148,11 @@ pve_volume_delete :: proc(p: Pve, node, storage, volid: string) -> string {
 // (the end of it) and its exit code. ran is false if the agent did not take the command: it is
 // not up yet. Keep a command's output small: the agent never finishes one that writes megabytes.
 pve_guest_run :: proc(p: Pve, b: ^Build, node: string, vmid: int, command: string, timeout: time.Duration) -> (out: string, code: int, ran: bool, err: string) {
+	return pve_guest_exec(p, b, node, vmid, {"/bin/sh", "-c", command}, timeout)
+}
+
+// pve_guest_exec runs a program in a VM, as pve_guest_run runs a shell command.
+pve_guest_exec :: proc(p: Pve, b: ^Build, node: string, vmid: int, argv: []string, timeout: time.Duration) -> (out: string, code: int, ran: bool, err: string) {
 	number :: proc(v: json.Value) -> (int, bool) {
 		#partial switch n in v {
 		case json.Integer: return int(n), true
@@ -170,7 +176,11 @@ pve_guest_run :: proc(p: Pve, b: ^Build, node: string, vmid: int, command: strin
 		return nil
 	}
 	base := fmt.tprintf("nodes/%s/qemu/%d/agent", node, vmid)
-	body, serr := pve_request(p, "POST", fmt.tprintf("%s/exec", base), {"command", "/bin/sh"}, {"command", "-c"}, {"command", command})
+	form := make([]Kv, len(argv), context.temp_allocator)
+	for arg, i in argv {
+		form[i] = {"command", arg}
+	}
+	body, serr := pve_request(p, "POST", fmt.tprintf("%s/exec", base), ..form)
 	if serr != "" {
 		return "", 0, false, ""
 	}
@@ -180,6 +190,9 @@ pve_guest_run :: proc(p: Pve, b: ^Build, node: string, vmid: int, command: strin
 	}
 	deadline := time.time_add(time.now(), timeout)
 	for {
+		// A Windows build asks thousands of times, and a build's temporary memory lasts as long as
+		// the build: what an unfinished command's answer took is given back at once.
+		asking := runtime.default_temp_allocator_temp_begin()
 		if body, err = pve_request(p, "GET", fmt.tprintf("%s/exec-status", base), {"pid", fmt.tprint(pid)}); err != "" {
 			// The agent restarts during a build, and takes what it knew of the command with it.
 			return "", 0, false, ""
@@ -195,6 +208,7 @@ pve_guest_run :: proc(p: Pve, b: ^Build, node: string, vmid: int, command: strin
 			code, _ = number(st["exitcode"])
 			return out, code, true, ""
 		}
+		runtime.default_temp_allocator_temp_end(asking)
 		if time.diff(time.now(), deadline) < 0 {
 			return "", 0, true, "the command did not end in time"
 		}
@@ -227,6 +241,9 @@ pve_template_id :: proc(pp: ^Pve_Provider) -> (id: int, err: string) {
 }
 
 pve_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
+	if b.def.base.windows {
+		return pve_build_windows(p, b)
+	}
 	pp := pve_of(p)
 	api := pp.api
 	node, def := b.node, b.def
@@ -409,6 +426,180 @@ pve_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 		return
 	}
 	if err = pve_task(api, b, node, "POST", fmt.tprintf("nodes/%s/qemu/%d/template", node, vmid), 5 * time.Minute); err != "" {
+		return "", fmt.tprintf("turning the VM into a template: %s", err)
+	}
+	done = true
+	if terr := pve_set_config(api, node, vmid, {"tags", tags}); terr != "" {
+		build_log(b, "the template keeps the tag %s: %s", TAG_BUILD, terr)
+	}
+	return fmt.tprint(vmid), ""
+}
+
+// ---- Windows ----
+
+// pve_build_windows builds a Windows template as templates/windows/build-proxmox.sh does, but
+// through the API and the guest agent alone. The Windows ISO must be on the build storage; the
+// virtio-win ISO is fetched there by the node if it is missing.
+pve_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
+	pp := pve_of(p)
+	api := pp.api
+	node, def := b.node, b.def
+	store := pp.build_storage
+
+	volumes: []Pve_Volume
+	if err = pve_call(api, "GET", fmt.tprintf("nodes/%s/storage/%s/content", node, store), &volumes, {"content", "iso"}); err != "" {
+		return "", fmt.tprintf("listing storage %s: %s", store, err)
+	}
+	windows := fmt.tprintf("%s:iso/%s", store, def.iso)
+	virtio := fmt.tprintf("%s:iso/%s", store, VIRTIO_ISO)
+	have_windows, have_virtio := false, false
+	for v in volumes {
+		have_windows |= v.volid == windows
+		have_virtio |= v.volid == virtio
+	}
+	if !have_windows {
+		return "", fmt.tprintf("the Windows ISO %s is not on storage %s of node %s: put it there as an ISO image", def.iso, store, node)
+	}
+	if !have_virtio {
+		build_log(b, "downloading the virtio-win drivers")
+		if err = pve_task(api, b, node, "POST", fmt.tprintf("nodes/%s/storage/%s/download-url", node, store), 30 * time.Minute,
+			{"content", "iso"}, {"filename", VIRTIO_ISO}, {"url", VIRTIO_URL}, {"checksum-algorithm", "sha256"}, {"checksum", VIRTIO_SHA256}); err != "" {
+			return "", fmt.tprintf("downloading %s: %s", VIRTIO_URL, err)
+		}
+	}
+	if build_stopped(b) {
+		return "", BUILD_STOPPED
+	}
+
+	// The answer file and the build's scripts. The ISO holds the password, so it goes as soon as
+	// Windows has copied what it needs.
+	now := time.now()
+	image: []u8
+	if image, err = windows_unattend(def, windows_password(), now); err != "" {
+		return
+	}
+	unattend_name := fmt.tprintf("orcjo-unattend-%s.iso", def.name)
+	unattend := fmt.tprintf("%s:iso/%s", store, unattend_name)
+	if err = pve_upload(api, b, node, store, unattend_name, image); err != "" {
+		return "", fmt.tprintf("uploading the answer file's image to storage %s: %s", store, err)
+	}
+	have_unattend := true
+	remove_unattend :: proc(api: Pve, b: ^Build, node, store, volume: string, have: ^bool) {
+		if have^ {
+			if derr := pve_volume_delete(api, node, store, volume); derr != "" {
+				build_log(b, "the answer file's image %s stays: %s", volume, derr)
+			} else {
+				have^ = false
+			}
+		}
+	}
+	defer remove_unattend(api, b, node, store, unattend, &have_unattend)
+
+	vmid: int
+	made := false
+	done := false
+	defer if made && !done {
+		pve_stop(api, node, vmid)
+		if derr := pve_destroy(api, node, vmid); derr != "" {
+			build_log(b, "VM %d could not be removed: %s", vmid, derr)
+		}
+	}
+	{
+		build_lock(b)
+		defer build_unlock(b)
+		if vmid, err = pve_template_id(pp); err != "" {
+			return
+		}
+		build_machine(b, fmt.tprint(vmid))
+		// localtime=0: the answer file sets the time zone to UTC, and for Windows PVE would set the
+		// VM's clock to the node's local time. The disk boots first: while it is empty, the firmware
+		// goes on to the Windows ISO.
+		upid: string
+		if upid, err = pve_start_task(api, "POST", fmt.tprintf("nodes/%s/qemu", node),
+			{"vmid", fmt.tprint(vmid)}, {"name", fmt.tprintf("%s%s", PVE_BUILD_NAME, def.name)}, {"pool", pp.pool}, {"ostype", "win11"},
+			{"description", fmt.tprintf("OrcJo is building a template here, from %s.", def.base.name)},
+			{"localtime", "0"}, {"machine", "q35"}, {"bios", "ovmf"}, {"cpu", "host"}, {"cores", fmt.tprint(WIN_BUILD_CORES)},
+			{"memory", fmt.tprint(WIN_BUILD_MEMORY)}, {"balloon", "0"}, {"agent", "1"}, {"vga", def.vga},
+			{"efidisk0", fmt.tprintf("%s:1,efitype=4m,pre-enrolled-keys=0", def.storage)},
+			{"tpmstate0", fmt.tprintf("%s:1,version=v2.0", def.storage)},
+			{"scsihw", "virtio-scsi-single"}, {"scsi0", fmt.tprintf("%s:%d,discard=on,iothread=1,ssd=1", def.storage, WIN_BUILD_DISK)},
+			{"sata0", fmt.tprintf("%s,media=cdrom", windows)}, {"sata1", fmt.tprintf("%s,media=cdrom", virtio)},
+			{"sata2", fmt.tprintf("%s,media=cdrom", unattend)},
+			{"net0", fmt.tprintf("virtio,%s", def.net)}, {"boot", "order=scsi0;sata0"}); err != "" {
+			return "", fmt.tprintf("making the VM: %s", err)
+		}
+		made = true
+		if err = pve_build_wait(api, b, node, upid, 15 * time.Minute); err != "" {
+			return "", fmt.tprintf("making the VM: %s", err)
+		}
+	}
+	if err = pve_set_config(api, node, vmid, {"tags", fmt.tprintf("orcjo;windows;%s", build_tags(def.name))}); err != "" {
+		return
+	}
+	if err = pve_task(api, b, node, "POST", fmt.tprintf("nodes/%s/qemu/%d/status/start", node, vmid), 2 * time.Minute); err != "" {
+		return
+	}
+	// The ISO's loader waits for a key ("Press any key to boot from CD or DVD").
+	pressed := false
+	key_err: string
+	for _ in 0 ..< WIN_KEY_PRESSES {
+		if kerr := pve_call(api, "PUT", fmt.tprintf("nodes/%s/qemu/%d/sendkey", node, vmid), cast(^int)nil, {"key", "ret"}); kerr == "" {
+			pressed = true
+		} else {
+			key_err = kerr
+		}
+		if !build_wait(b, time.Second) {
+			return "", BUILD_STOPPED
+		}
+	}
+	if !pressed {
+		return "", fmt.tprintf("could not press a key at the installer's prompt (the token needs VM.Console): %s", key_err)
+	}
+	build_log(b, "VM %d started; Windows installs itself (15 to 30 minutes)", vmid)
+
+	g := Win_Guest {
+		b = b,
+		p = p,
+		node = node,
+		id = fmt.tprint(vmid),
+		exec = proc(g: ^Win_Guest, argv: []string, timeout: time.Duration) -> (out: string, code: int, ran: bool, err: string) {
+			vmid, _ := strconv.parse_int(g.id, 10)
+			return pve_guest_exec(pve_of(g.p).api, g.b, g.node, vmid, argv, timeout)
+		},
+		stopped = proc(g: ^Win_Guest) -> bool {
+			vmid, _ := strconv.parse_int(g.id, 10)
+			st, serr := pve_vm_status(pve_of(g.p).api, g.node, vmid)
+			return serr == "" && st.status == "stopped"
+		},
+	}
+	if err = windows_wait_install(&g); err != "" {
+		return
+	}
+	build_log(b, "Windows is installed")
+	// The scripts are on the disk now: the answer file's image leaves the drive and the storage.
+	if eerr := pve_set_config(api, node, vmid, {"sata2", "none,media=cdrom"}); eerr != "" {
+		build_log(b, "the answer file's image stays in its drive: %s", eerr)
+	}
+	remove_unattend(api, b, node, store, unattend, &have_unattend)
+	if err = windows_provision(&g); err != "" {
+		return
+	}
+	if err = windows_generalize(&g); err != "" {
+		return
+	}
+
+	// The installation media go; the template's tags come once nothing can fail any more (see
+	// pve_build).
+	config := fmt.tprintf("nodes/%s/qemu/%d/config", node, vmid)
+	year, month, day := time.date(now)
+	tags := fmt.tprintf("orcjo;template;windows;%s", template_tags(def.name, time.time_to_unix(time.now())))
+	if err = pve_task(api, b, node, "PUT", config, time.Minute, {"delete", "sata0,sata1,sata2"}, {"boot", "order=scsi0"},
+		{"name", fmt.tprintf("orcjo-%s", def.name)},
+		{"description", fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)},
+		{"tags", fmt.tprintf("%s;%s", tags, TAG_BUILD)}); err != "" {
+		return
+	}
+	if err = pve_task(api, b, node, "POST", fmt.tprintf("nodes/%s/qemu/%d/template", node, vmid), 10 * time.Minute); err != "" {
 		return "", fmt.tprintf("turning the VM into a template: %s", err)
 	}
 	done = true

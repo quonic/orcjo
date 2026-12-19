@@ -71,14 +71,17 @@ pool_fields := []Config_Field {
 
 // base's choices are the distros OrcJo can build (form_fields).
 template_fields := []Config_Field {
-	{key = "base", title = "System", required = true, help = "What the template is made of: the distro's cloud image, or on Podman its container image, with what a runner needs on top."},
+	{key = "base", title = "System", required = true, help = "What the template is made of: the distro's cloud image, or on Podman its container image, with what a runner needs on top. For windows-2025, the Windows ISO you put on the storage, installed and set up by OrcJo."},
 	{key = "providers", title = "Providers", required = true, help = "Where it is built, with commas between: a template on each."},
 	{key = "nodes", title = "Nodes", help = "Proxmox: the nodes to build it on, with commas between. Each gets a template of its own."},
 	{key = "rebuild", title = "Build anew", help = "How often: 7d or 12h after the last build, or at a time by the server's clock, such as Sun 03:00 or 03:00 for every day. Empty: only when someone asks."},
 	{key = "keep", title = "Old templates kept", default = "1", help = "How many of the templates a newer one has replaced stay, on each node, to go back to. The others are removed once no machine is made from them."},
 	{key = "storage", title = "Storage", default = "local-zfs", help = "Proxmox: where the template's disk goes."},
 	{key = "net", title = "Network", default = "bridge=vmbr0", help = "Proxmox: the network of the build machine, and so of the job machines. Such as bridge=vmbr0,tag=20."},
-	{key = "vga", title = "Display", default = "serial0", help = "Proxmox: serial0 for a serial console, or std."},
+	{key = "vga", title = "Display", help = "Proxmox: serial0 for a serial console (the default for Linux), or std (the default for Windows)."},
+	{key = "iso", title = "Windows ISO", help = "Windows: the file name of the installation ISO. On Proxmox it is on the provider's build storage of each node; on libvirt it is in the provider's storage pool. Empty: orcjo-windows-server-2025-eval.iso."},
+	{key = "updates", title = "Windows updates", help = "Windows: on (the default) installs what Windows Update offers before the template is made, which can take an hour or more. off leaves Windows as the ISO has it."},
+	{key = "provision", title = "Own setup script", help = "Windows: the path, on OrcJo's server, of a PowerShell script of yours that installs what your jobs need. It runs in the build machine as SYSTEM, after OrcJo has installed Git, Node.js and the runner."},
 }
 
 // For providers that reach a socket with host_socket_open.

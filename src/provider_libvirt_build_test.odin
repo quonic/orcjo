@@ -223,7 +223,7 @@ test_libvirt_build_fails :: proc(t: ^testing.T) {
 	defer os.remove_all(dir)
 	lvb.image = "another image altogether"
 	_, err := lv_build(&p, &b)
-	testing.expect(t, strings.contains(err, "downloading the arch cloud image: the image from https://") && strings.contains(err, "is not the one its checksum list names"), err)
+	testing.expect(t, strings.contains(err, "downloading the arch cloud image: the file from https://") && strings.contains(err, "is not the one expected (SHA-256 "), err)
 	all := strings.join(lvb.calls[:], "\n", context.temp_allocator)
 	testing.expect(t, !strings.contains(all, "define") && !strings.contains(all, "vol-"), all)
 	testing.expect(t, lvb_empty(dir))

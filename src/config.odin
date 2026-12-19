@@ -43,8 +43,23 @@ Definition :: struct {
 	net:       string, // Proxmox: the network of the build VM, and so of the job VMs
 	storage:   string, // Proxmox: where the template's disk goes
 	vga:       string, // Proxmox: the display
+	iso:       string, // Windows: the file name of the installation ISO on the provider
+	updates:   bool, // Windows: install Windows' updates in the build
+	provision: string, // Windows: a script of the site's own, on OrcJo's host, run after OrcJo's ("" = none)
 	rebuild:   Rebuild,
 	keep:      int, // templates a newer one has replaced that stay, on each provider and node
+}
+
+// plain_file_name: a file's name that needs no quoting anywhere, and names no directory.
+plain_file_name :: proc(s: string) -> bool {
+	for ch in s {
+		switch ch {
+		case 'A' ..= 'Z', 'a' ..= 'z', '0' ..= '9', '_', '.', '-':
+		case:
+			return false
+		}
+	}
+	return s != "" && s[0] != '.' && s[0] != '-'
 }
 
 // Rebuild says when a definition's templates are built anew: every so often, or at a time of day
@@ -287,7 +302,30 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		}
 		def.net = strings.clone(get(m, section, "net", "bridge=vmbr0"))
 		def.storage = strings.clone(get(m, section, "storage", "local-zfs"))
-		def.vga = strings.clone(get(m, section, "vga", "serial0"))
+		def.vga = strings.clone(get(m, section, "vga", "std" if def.base.windows else "serial0"))
+		def.iso = strings.clone(get(m, section, "iso", def.base.iso))
+		def.provision = strings.clone(get(m, section, "provision"))
+		switch get(m, section, "updates", "on") {
+		case "on", "true", "yes", "1":
+			def.updates = true
+		case "off", "false", "no", "0":
+		case:
+			return {}, fmt.tprintf("config: [%s] updates must be on or off", section)
+		}
+		if def.base.windows {
+			if !plain_file_name(def.iso) {
+				return {}, fmt.tprintf("config: [%s] iso: expected the file name of the Windows ISO, without a directory, got %q", section, def.iso)
+			}
+			if def.provision != "" && (!strings.has_prefix(def.provision, "/") || !os.is_file(def.provision)) {
+				return {}, fmt.tprintf("config: [%s] provision: no file %q on OrcJo's host (give its whole path)", section, def.provision)
+			}
+		} else {
+			for key in ([]string{"iso", "provision", "updates"}) {
+				if get(m, section, key) != "" {
+					return {}, fmt.tprintf("config: [%s] %s is for a Windows base only", section, key)
+				}
+			}
+		}
 		if def.rebuild, ok = parse_rebuild(get(m, section, "rebuild")); !ok {
 			return {}, fmt.tprintf("config: [%s] rebuild: expected a time between builds (7d, 12h) or a time of day (Sun 03:00, 03:00), got %q", section, get(m, section, "rebuild"))
 		}

@@ -47,6 +47,7 @@ Build :: struct {
 	machine:  string, // the id of the machine it builds on, once chosen (heap)
 	step:     string, // what it is doing (heap)
 	// The build thread's own:
+	quick:    bool, // tests: nothing waits
 	logged:   int, // bytes of output so far
 	lines:    [dynamic]string, // without a daemon: the log, for tests (temp)
 }
@@ -220,6 +221,9 @@ build_unlock :: proc(b: ^Build) {
 
 // build_wait sleeps, and says whether the build goes on (false: it was stopped).
 build_wait :: proc(b: ^Build, d: time.Duration) -> bool {
+	if b.quick {
+		return !build_stopped(b)
+	}
 	end := time.time_add(time.now(), d)
 	for !build_stopped(b) {
 		rest := time.diff(time.now(), end)

@@ -82,9 +82,10 @@ echo "FROM localhost/orcjo-runner:fedora-45" | podman build -t localhost/orcjo-r
 
 ## Templates that OrcJo builds
 
-OrcJo can build Linux templates itself, on Proxmox, libvirt and Podman: on a schedule, and when
-someone asks on the Templates page of the web interface. A `[template.NAME]` section says what to build.
-NAME is the definition: pools use it with `templates = @NAME`.
+OrcJo can build templates itself: Linux ones on Proxmox, libvirt and Podman, and
+[Windows ones](#windows-templates-that-orcjo-builds) on Proxmox and libvirt. It builds them on a
+schedule, and when someone asks on the Templates page of the web interface. A `[template.NAME]`
+section says what to build. NAME is the definition: pools use it with `templates = @NAME`.
 
 ```ini
 [template.fedora-45]
@@ -101,16 +102,19 @@ templates = @fedora-45
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `base` | | The distro, one of the arguments in the table [below](#linux-templates). |
+| `base` | | The system: a distro, one of the arguments in the table [below](#linux-templates), or `windows-2025`. |
 | `providers` | | Where it is built, with commas between. Each provider gets a template of its own. |
 | `nodes` | | Proxmox only, and required there: the nodes that get a template. |
 | `rebuild` | never | When it is built anew. `7d` or `12h`: that long after the last build. `Sun 03:00`, or `03:00` for every day: at that time by the server's clock. Without it, only when someone asks. |
 | `keep` | `1` | How many of the templates that a newer one has replaced stay, on each node. |
 | `storage` | `local-zfs` | Proxmox: where the template's disk goes. |
 | `net` | `bridge=vmbr0` | Proxmox: the network of the build VM, and so of the job VMs. For VLAN 2: `bridge=vmbr0,tag=2`. |
-| `vga` | `serial0` | Proxmox: the display. `virtio-gl` gives the VMs a GPU (see [below](#linux-templates)). |
+| `vga` | `serial0`, Windows `std` | Proxmox: the display. `virtio-gl` gives the VMs a GPU (see [below](#linux-templates)). |
+| `iso` | `orcjo-windows-server-2025-eval.iso` | Windows: the file name of the installation ISO, which you put on the provider. |
+| `updates` | `on` | Windows: install what Windows Update offers before the template is made. |
+| `provision` | | Windows: the path, on OrcJo's host, of a PowerShell script of yours that installs what your jobs need. |
 
-**What a build does.** It is the same build as the scripts': the distro's cloud image with
+**What a build does.** For Linux it is the same build as the scripts': the distro's cloud image with
 `templates/linux/cloud-config.yml` on Proxmox and libvirt, and `images/Containerfile` on Podman.
 Both are part of the OrcJo program, so a build needs no checkout. A build VM is checked from the
 inside before it becomes a template. A template takes its tags when it is finished, and the pools
@@ -154,7 +158,8 @@ template_ids = 9300-9399    ; new templates get the lowest free VMID in this ran
   `VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Network`, `VM.Config.HWType`,
   `VM.Config.Cloudinit` and `VM.GuestAgent.Unrestricted`; on the build storage
   `Datastore.AllocateTemplate`, `Datastore.Audit` and `Datastore.Allocate`; on `/nodes`
-  `Sys.AccessNetwork`, with which the node downloads the cloud image.
+  `Sys.AccessNetwork`, with which the node downloads the cloud image. A Windows build also needs
+  `VM.Console` on the pool (see [below](#windows-templates-that-orcjo-builds)).
 - The node downloads the cloud image from the distro's site, and the build VM installs packages:
   both need the internet.
 
@@ -176,7 +181,75 @@ differs from the script's in where things are:
 **Podman needs** nothing more. The image is built on the host through its API, as
 `localhost/orcjo-runner:NAME-DATE-TIME`.
 
-**Not yet:** Windows templates. Build those with the scripts below.
+### Windows templates that OrcJo builds
+
+`base = windows-2025` installs Windows Server 2025 Standard with Desktop Experience from an ISO, on
+Proxmox and libvirt. Podman can't have it. The template is the [Windows template](#windows-template)
+of the scripts, with two differences: it has the tools every job needs (Git, Node.js,
+forgejo-runner) and what your own script adds, where the scripts install runepad's toolchain; and
+nothing can sign in to it over SSH.
+
+```ini
+[template.win2025]
+base = windows-2025
+providers = pve
+nodes = pve1, pve3
+net = bridge=vmbr0,tag=2
+provision = /etc/orcjo/windows-tools.ps1   ; optional
+rebuild = 30d
+
+[pool.win2025]
+provider = pve
+os = windows
+labels = orcjo-win2025
+templates = @win2025
+boot_timeout = 600
+```
+
+**What you provide.**
+
+- The Windows ISO, under the name in `iso`. On Proxmox it is an ISO image on the provider's
+  `build_storage`, on each node in `nodes`. On libvirt it is a file in the directory of the
+  provider's `storage_pool`. OrcJo only reads it. The evaluation ISO from Microsoft works; another
+  ISO must hold the image "Windows Server 2025 SERVERSTANDARD".
+- On Proxmox, one more right for the token on the pool: `VM.Console`. The installation ISO starts
+  only when a key is pressed, and OrcJo presses it through the API.
+- Room: the build VM has 8 CPUs, 16 GiB of memory and a 120 GB disk, and so has every job VM.
+
+OrcJo gets the virtio-win drivers itself, as an ISO image next to the Windows one: on Proxmox the
+node downloads it; for libvirt OrcJo downloads it (840 MB, in `TMPDIR`) and uploads it. It stays
+there for the next build.
+
+**What a build does**, in the build VM:
+
+1. Windows installs itself from an answer file, with the virtio drivers and the QEMU guest agent.
+   The answer file and OrcJo's scripts are on a small ISO image that OrcJo writes. It is removed
+   as soon as Windows is set up.
+2. Windows Update installs everything it offers, with restarts between, until nothing is left
+   (at most six rounds). `updates = off` leaves that out.
+3. Git, Node.js and forgejo-runner are installed. The runner is built in the VM from its source at
+   a pinned commit, with a pinned Go that is removed again.
+4. Your `provision` script runs, if the definition has one.
+5. The mailbox task is installed, and after a restart OrcJo checks that the runner waits for a job.
+6. Windows settles, then sysprep generalizes it and powers the VM off, as in the scripts' build.
+
+A build without updates takes about half an hour, one with updates an hour or more: the evaluation
+ISO of late 2026 needed 35 minutes of updates. Each step's output is in the build's log.
+
+**Your own script.** `provision` names a PowerShell script on the host where OrcJo runs. OrcJo
+reads it when a build starts and runs it in the VM as `SYSTEM`, without a desktop, after its own
+tools are there. It must end with status 0, within three hours; the last lines it wrote are in
+the build's log. Install for the whole machine, and change the machine's `PATH`, not a user's:
+jobs run as Administrator. The script is in the template only while it runs.
+
+**Access.** OrcJo reaches the build VM through the guest agent alone. It sets up no SSH: the
+OpenSSH server that Windows ships stays stopped, without a key. The Administrator password is made
+anew for every build. Windows keeps it for the automatic logon, as in every job VM; OrcJo keeps it
+nowhere and writes it to no log.
+
+**Evaluation ISOs.** A job VM's evaluation period starts when it first boots (see
+[below](#windows-template)), so a template does not expire with the ISO's 180 days. Rebuild for
+the updates: `rebuild = 30d`, for example.
 
 ## Linux templates
 
@@ -245,6 +318,9 @@ templates/windows/build-libvirt.sh all root@box      # the domain orcjo-win2025
 
 `build-proxmox.sh` expects the Windows and virtio-win ISOs on the node already.
 `build-libvirt.sh` copies them to the host. Each script's header lists its stages and settings.
+
+OrcJo can also [build a Windows template itself](#windows-templates-that-orcjo-builds), with your
+own tools in place of runepad's.
 
 ## libvirt
 
@@ -385,7 +461,10 @@ pools that don't name the repositories they trust.
 
 `build` is optional: without it, a `[template.NAME]` section can't name the provider. It runs on a
 thread of its own and may take as long as it needs. `src/provider_podman_build.odin` is the short
-example, `src/provider_proxmox_build.odin` the one with a machine.
+example, `src/provider_proxmox_build.odin` the one with a machine. A Windows build's steps in the
+VM are the same on every provider (`src/windows_builds.odin`): the provider makes the VM with its
+three CDs and gives those steps a `Win_Guest`, which runs a program in the VM and says whether the
+VM is powered off.
 
 - **Return the id only when the template is finished**: `list` then has it with `template` set
   and with `template_tags(def.name, now)`. Set those tags last.
