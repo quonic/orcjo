@@ -14,6 +14,9 @@ how to add one.
 
 See [docs/research.md](docs/research.md) for the design research and spike results.
 
+To report a security bug, see [SECURITY.md](SECURITY.md). It also says what is yours to keep safe
+when you run OrcJo, and what is the project's.
+
 ## Build
 
 Needs the [Odin](https://odin-lang.org/) compiler, libcurl and SQLite (Fedora: `sqlite-devel`,
