@@ -139,6 +139,7 @@ main :: proc() {
 	once := false
 	test_notify := false
 	cache_server := false
+	check := false
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
@@ -154,8 +155,10 @@ main :: proc() {
 			test_notify = true
 		case "--cache-server":
 			cache_server = true
+		case "--check":
+			check = true
 		case "-h", "--help":
-			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --test-notify | --cache-server | --version]")
+			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --check | --test-notify | --cache-server | --version]")
 			return
 		case "--version":
 			fmt.println("orcjo", VERSION)
@@ -188,7 +191,7 @@ main :: proc() {
 		fmt.eprintln("orcjo:", err)
 		os.exit(1)
 	}
-	if test_notify {
+	if test_notify || check {
 		// Started by hand, OrcJo lacks the data directory that systemd gives it. This needs none.
 		getenv = proc(key: string) -> string {
 			v := os.get_env(key, context.temp_allocator)
@@ -215,6 +218,12 @@ main :: proc() {
 		os.exit(1)
 	}
 
+	if check {
+		c: Checks
+		check_setup(&c, &cfg, forgejo_make(cfg.forgejo_url, cfg.forgejo_token), normal_text(string(src)))
+		good := check_print(&c)
+		os.exit(0 if good else 1) // os.exit, so that ssh tunnels end with it
+	}
 	if test_notify {
 		if cfg.notify.url == "" {
 			fmt.eprintln("orcjo: the configuration has no [notify] section")

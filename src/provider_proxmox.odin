@@ -332,6 +332,8 @@ proxmox_provider := Provider_Type {
 	build           = pve_build,
 	mark_template   = proc(p: ^Provider, node, id, tags: string, rejected: bool) -> string {return pve_set_tags(p, node, id, tags, "")},
 	remove_template = pve_provider_destroy,
+	check           = pve_check,
+	check_template  = pve_check_template,
 }
 
 Pve_Provider :: struct {
@@ -527,4 +529,203 @@ pve_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: s
 	api.body_max = 1 << 20 // a job may have put its own agent there
 	out, _, ran, eerr := pve_guest_exec(api, &b, node, vmid, machine_log_command(kind), MACHINE_LOG_TIMEOUT)
 	return machine_log_result(p, node, id, out, ran, eerr)
+}
+
+// ---- orcjo --check ----
+
+// What OrcJo's token needs, see docs/providers.md.
+@(private = "file", rodata)
+PVE_JOB_RIGHTS := [?]string{"VM.Allocate", "VM.Audit", "VM.Clone", "VM.Config.Options", "VM.PowerMgmt", "VM.GuestAgent.Audit", "VM.GuestAgent.FileWrite"}
+@(private = "file", rodata)
+PVE_BUILD_RIGHTS := [?]string{"VM.Config.Disk", "VM.Config.CDROM", "VM.Config.CPU", "VM.Config.Memory", "VM.Config.Network", "VM.Config.HWType", "VM.Config.Cloudinit", "VM.GuestAgent.Unrestricted"}
+
+// pve_missing lists the rights that the token does not have on a path.
+@(private = "file")
+pve_missing :: proc(p: Pve, path: string, rights: ..string) -> (missing: []string, err: string) {
+	have: map[string]map[string]int // path -> right -> 1
+	if err = pve_call(p, "GET", "access/permissions", &have, {"path", path}); err != "" {
+		return
+	}
+	out := make([dynamic]string, 0, len(rights), context.temp_allocator)
+	for r in rights {
+		if have[path][r] == 0 {
+			append(&out, r)
+		}
+	}
+	return out[:], ""
+}
+
+// pve_check_rights notes the rights that are missing on a path, with what they are for.
+@(private = "file")
+pve_check_rights :: proc(p: ^Provider, c: ^Checks, level: Check_Level, path, purpose: string, rights: ..string) -> (good: bool) {
+	missing, err := pve_missing(pve_of(p).api, path, ..rights)
+	what := fmt.tprintf("provider %s, rights", p.name)
+	switch {
+	case err != "":
+		check_note(c, .Warning, what, "the token's rights on %s can't be read: %s", path, err)
+	case len(missing) > 0:
+		check_note(c, level, what, "the token lacks %s on %s, %s", strings.join(missing, ", ", context.temp_allocator), path, purpose)
+	case:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+pve_check :: proc(p: ^Provider, defs: []Definition, c: ^Checks) {
+	pp := pve_of(p)
+	what := fmt.tprintf("provider %s", p.name)
+	pool := fmt.tprintf("/pool/%s", pp.pool)
+	Pool :: struct {
+		poolid: string,
+	}
+	have: Pool
+	if err := pve_call(pp.api, "GET", fmt.tprintf("pools/%s", url_escape_string(pp.pool)), &have); err != "" {
+		check_note(c, .Failed, what, "the resource pool %s can't be read: %s. Make it, or change `pool`", pp.pool, err)
+		return
+	}
+	good := pve_check_rights(p, c, .Failed, pool, "which every job needs", ..PVE_JOB_RIGHTS[:])
+	good &= pve_check_rights(p, c, .Failed, "/nodes", "to choose the node with the most free memory", "Sys.Audit")
+	if len(defs) == 0 {
+		good &= pve_check_rights(p, c, .Warning, pool, "to read what a machine that failed wrote last", "VM.GuestAgent.Unrestricted")
+	}
+	if good {
+		check_note(c, .Ok, fmt.tprintf("provider %s, rights", p.name), "the token has those that jobs need")
+	}
+	if len(defs) == 0 {
+		return
+	}
+
+	// Builds.
+	good = pve_check_rights(p, c, .Failed, pool, "to build templates", ..PVE_BUILD_RIGHTS[:])
+	good &= pve_check_rights(p, c, .Failed, fmt.tprintf("/storage/%s", pp.build_storage), "to build templates", "Datastore.AllocateTemplate", "Datastore.Audit", "Datastore.Allocate")
+	good &= pve_check_rights(p, c, .Failed, "/nodes", "to build templates", "Sys.AccessNetwork")
+	seen := make(map[string]bool, 8, context.temp_allocator)
+	for def in defs {
+		if def.base.windows && !seen["windows"] {
+			seen["windows"] = true
+			good &= pve_check_rights(p, c, .Failed, pool, "to build Windows templates", "VM.Console")
+		}
+		if path := fmt.tprintf("/storage/%s", def.storage); !seen[path] {
+			seen[path] = true
+			good &= pve_check_rights(p, c, .Failed, path, "where the templates' disks go", "Datastore.AllocateSpace")
+		}
+		for node in def.nodes {
+			good &= pve_check_storage(p, c, node, def, &seen)
+		}
+	}
+	if good {
+		check_note(c, .Ok, fmt.tprintf("provider %s, builds", p.name), "the token has the rights, and the storages are there")
+	}
+}
+
+// pve_check_storage: whether a node has what the build of a definition needs there.
+@(private = "file")
+pve_check_storage :: proc(p: ^Provider, c: ^Checks, node: string, def: Definition, seen: ^map[string]bool) -> (good: bool) {
+	pp := pve_of(p)
+	what := fmt.tprintf("provider %s, builds on %s", p.name, node)
+	Storage :: struct {
+		storage, content: string,
+		active:           int,
+	}
+	list: []Storage
+	if err := pve_call(pp.api, "GET", fmt.tprintf("nodes/%s/storage", url_escape_string(node)), &list); err != "" {
+		check_note(c, .Failed, what, "the node's storages can't be listed: %s", err)
+		return false
+	}
+	good = true
+	need :: proc(c: ^Checks, what: string, list: []Storage, name: string, contents: ..string) -> bool {
+		for s in list {
+			if s.storage != name {
+				continue
+			}
+			if s.active == 0 {
+				check_note(c, .Failed, what, "storage %s is not active", name)
+				return false
+			}
+			for content in contents {
+				allowed := false
+				for a in strings.split(s.content, ",", context.temp_allocator) {
+					allowed |= a == content
+				}
+				if !allowed {
+					check_note(c, .Failed, what, "storage %s does not allow the content type %q", name, content)
+					return false
+				}
+			}
+			return true
+		}
+		check_note(c, .Failed, what, "there is no storage %s, or the token can't see it", name)
+		return false
+	}
+	if key := fmt.tprintf("%s\n%s", node, pp.build_storage); !seen[key] {
+		seen[key] = true
+		good &= need(c, what, list, pp.build_storage, "iso", "import")
+	}
+	if key := fmt.tprintf("%s\n%s", node, def.storage); def.storage != pp.build_storage && !seen[key] {
+		seen[key] = true
+		good &= need(c, what, list, def.storage, "images")
+	}
+	if good && def.base.windows {
+		volumes: []Pve_Volume
+		iso := fmt.tprintf("%s:iso/%s", pp.build_storage, def.iso)
+		err := pve_call(pp.api, "GET", fmt.tprintf("nodes/%s/storage/%s/content", url_escape_string(node), url_escape_string(pp.build_storage)), &volumes, {"content", "iso"})
+		there := false
+		for v in volumes {
+			there |= v.volid == iso
+		}
+		if !there {
+			check_note(c, .Failed, what, "the Windows ISO %s is not on storage %s%s", def.iso, pp.build_storage, fmt.tprintf(": %s", err) if err != "" else "")
+			return false
+		}
+	}
+	return good
+}
+
+// pve_check_template: a clone's disks go where the template's are, and it uses the same network.
+@(private = "file")
+pve_check_template :: proc(p: ^Provider, t: Template, listed: bool, c: ^Checks) -> (good: bool) {
+	api := pve_of(p).api
+	what := fmt.tprintf("provider %s, template %s%s", p.name, t.id, on_node(t.node))
+	if !listed {
+		check_note(c, .Failed, what, "there is no such template, or the token can't see it. Build it, or change the pool's `templates`")
+		return false
+	}
+	config: json.Object
+	if err := pve_call(api, "GET", fmt.tprintf("nodes/%s/qemu/%s/config", url_escape_string(t.node), t.id), &config); err != "" {
+		check_note(c, .Failed, what, "its settings can't be read: %s", err)
+		return false
+	}
+	good = true
+	seen := make(map[string]bool, 4, context.temp_allocator)
+	for key, value in config {
+		text := value.(json.String) or_continue
+		if pve_is_disk(key) {
+			storage, colon, _ := strings.partition(text, ":")
+			if path := fmt.tprintf("/storage/%s", storage); colon != "" && !seen[path] {
+				seen[path] = true
+				good &= pve_check_rights(p, c, .Failed, path, fmt.tprintf("for the disks of template %s's clones", t.id), "Datastore.AllocateSpace")
+			}
+		}
+		if strings.has_prefix(key, "net") {
+			bridge := between(strings.concatenate({text, ","}, context.temp_allocator), "bridge=", ",")
+			// A bridge of the node's own. One of the SDN has a path with its zone in it.
+			if path := fmt.tprintf("/sdn/zones/localnetwork/%s", bridge); strings.has_prefix(bridge, "vmbr") && !seen[path] {
+				seen[path] = true
+				pve_check_rights(p, c, .Warning, path, fmt.tprintf("for the network of template %s's clones", t.id), "SDN.Use")
+			}
+		}
+	}
+	return good
+}
+
+// pve_is_disk: whether a VM's setting names a disk: scsi0, virtio1, efidisk0.
+@(private = "file")
+pve_is_disk :: proc(key: string) -> bool {
+	kind := strings.trim_right(key, "0123456789")
+	switch kind {
+	case "scsi", "virtio", "sata", "ide", "efidisk", "tpmstate":
+		return kind != key
+	}
+	return false
 }

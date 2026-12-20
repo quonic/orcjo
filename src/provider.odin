@@ -138,6 +138,16 @@ Provider_Type :: struct {
 	// mark_template sets a finished template aside (rejected), or takes that back: from then on list
 	// gives it with TAG_REJECTED, or without. tags is its tag string, changed so. With build.
 	mark_template:   proc(p: ^Provider, node, id, tags: string, rejected: bool) -> (err: string),
+
+	// For orcjo --check (check.odin), which has already listed the machines and the nodes. Neither may
+	// change anything. Optional.
+	//
+	// check notes what else is wrong with the provider's setup: rights, storages. defs are the
+	// definitions it builds templates for.
+	check:           proc(p: ^Provider, defs: []Definition, c: ^Checks),
+	// check_template says whether machines can be made from a template, and notes why not. listed:
+	// list has it. Without it, a template is good if it is listed.
+	check_template:  proc(p: ^Provider, t: Template, listed: bool, c: ^Checks) -> bool,
 }
 
 // provider_types: every provider type OrcJo knows. Add new ones here.
