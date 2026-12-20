@@ -32,13 +32,19 @@ Launch :: struct {
 	machine:   string, // machine key (heap); set from the start when the launch takes a warm VM
 }
 
+// Backoff: a job gets no new launch before `until`, since its last one failed.
+Backoff :: struct {
+	until: time.Time,
+	err:   string, // heap
+}
+
 Daemon :: struct {
 	cfg:       Config,
 	file:      Config_File, // where cfg came from
 	fj:        Forgejo,
 	mu:        sync.Mutex, // guards launching
 	launching: map[string]Launch, // job handle -> in-flight launch (keys heap-owned)
-	backoff:   map[string]time.Time, // job handle -> no new launch before this time (guarded by mu; keys heap-owned)
+	backoff:   map[string]Backoff, // job handle -> its last launch, which failed (guarded by mu; keys heap-owned)
 	idle_since: map[string]time.Time, // job VM key -> when its runner was first seen idle with its job gone (main thread only)
 	gone_since: map[string]time.Time, // job VM key -> when its runner was first seen to be gone (main thread only)
 	repo_names: map[i64]string, // repository ID -> "owner/name" (main thread only; values heap-owned)
@@ -259,7 +265,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.cfg = cfg
 	d.fj = forgejo_make(cfg.forgejo_url, cfg.forgejo_token)
 	d.launching = make(map[string]Launch)
-	d.backoff = make(map[string]time.Time)
+	d.backoff = make(map[string]Backoff)
 	d.idle_since = make(map[string]time.Time)
 	d.gone_since = make(map[string]time.Time)
 	d.repo_names = make(map[i64]string)
@@ -294,7 +300,7 @@ wait_for_launches :: proc(d: ^Daemon) {
 run_tick :: proc(d: ^Daemon) {
 	d.tick += 1
 	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
-	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator), paused = paused_now(d)}
+	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator), why = make(map[string]string, 8, context.temp_allocator), paused = paused_now(d)}
 	defer {
 		history_tick(d, &d.view)
 		publish(d, &d.view)
@@ -313,13 +319,14 @@ run_tick :: proc(d: ^Daemon) {
 	}
 	now := time.now()
 	expired := make([dynamic]string, 0, 4, context.temp_allocator)
-	for h, t in d.backoff {
-		if time.diff(now, t) <= 0 {
+	for h, b in d.backoff {
+		if time.diff(now, b.until) <= 0 {
 			append(&expired, h)
 		}
 	}
 	for h in expired {
-		delete_key(&d.backoff, h)
+		_, b := delete_key(&d.backoff, h)
+		delete(b.err)
 		delete(h)
 	}
 	backoff := make(map[string]bool, len(d.backoff), context.temp_allocator)
@@ -382,7 +389,8 @@ run_tick :: proc(d: ^Daemon) {
 
 	// Waiting jobs, per scope: needed both to spot VMs whose job was never taken and to schedule.
 	all_jobs := waiting_jobs(d)
-	jobs := merge_jobs(all_jobs)
+	jobs: []Scoped_Job
+	jobs, d.view.unserved_left_out = limit_unserved(d.cfg.pools, merge_jobs(all_jobs))
 	d.view.checked = true
 	d.view.scope_jobs = all_jobs
 	d.view.jobs = jobs
@@ -504,21 +512,15 @@ forget_gone :: proc(m: ^map[string]$V, live: map[string]bool) {
 	}
 }
 
-// waiting_jobs lists waiting jobs once per scope, with the union of that scope's pool labels.
+// waiting_jobs lists waiting jobs once per scope, also those that no pool can run.
 waiting_jobs :: proc(d: ^Daemon) -> []Scope_Jobs {
-	scopes := make(map[string][dynamic]string, 4, context.temp_allocator)
+	scopes := make(map[string]bool, 4, context.temp_allocator)
 	for p in d.cfg.pools {
-		if p.scope not_in scopes {
-			scopes[p.scope] = make([dynamic]string, 0, 8, context.temp_allocator)
-		}
-		list := &scopes[p.scope]
-		for l in p.labels {
-			append(list, l)
-		}
+		scopes[p.scope] = true
 	}
 	out := make([dynamic]Scope_Jobs, 0, len(scopes), context.temp_allocator)
-	for scope, labels in scopes {
-		jobs, err := fj_waiting_jobs(d.fj, scope, labels[:])
+	for scope in scopes {
+		jobs, err := fj_waiting_jobs(d.fj, scope)
 		if err != "" {
 			log.errorf("listing jobs (%s): %s", scope, err)
 		}
@@ -893,7 +895,8 @@ refill :: proc(a: ^Refill_Args) {
 
 // schedule starts a launch for each waiting job that has none. Of the pools that can run it, a
 // job takes the first with a warm VM, else the first with a slot free: so it overflows to the
-// next pool when one is full, its provider is down or no node has a template.
+// next pool when one is full, its provider is down or no node has a template. Why a job has to wait
+// goes to d.view.why, for the web interface.
 schedule :: proc(d: ^Daemon, jobs: []Scoped_Job, inflight: map[string]Launch, handles, backoff, failing: map[string]bool, in_use: ^map[string]int, warm: ^map[string][dynamic]Owned_Vm, tp: []Tick_Provider) {
 	for job in jobs {
 		if job.key in handles || job.key in inflight || job.key in backoff {
@@ -902,16 +905,24 @@ schedule :: proc(d: ^Daemon, jobs: []Scoped_Job, inflight: map[string]Launch, ha
 		repo: Job_Repo
 		pools := find_pools(d.cfg.pools, job.scopes[:], job.runs_on, failing)
 		if len(pools) == 0 {
-			log.debugf("job %d %v: no pool serves all its labels", job.id, job.runs_on)
+			log.debugf("job %d %v: %s", job.id, job.runs_on, no_pool_reason(d.cfg.pools, job.scopes[:], job.runs_on))
 			continue
 		}
-		if pools = not_paused(d.cfg.pools, pools, d.view.paused); len(pools) == 0 {
-			log.debugf("job %d %v: the pools that can run it are paused", job.id, job.runs_on)
+		open := not_paused(d.cfg.pools, pools, d.view.paused)
+		if take_warm(d, job, open, warm, &repo, tp) {
 			continue
 		}
-		if !take_warm(d, job, pools, warm, &repo, tp) && !take_slot(d, job, pools, in_use, &repo, tp) {
-			log.debugf("job %d %v: no free slot in the pools that can run it", job.id, job.runs_on)
+		why := make([dynamic]string, 0, len(pools), context.temp_allocator)
+		if take_slot(d, job, open, in_use, &repo, tp, &why) {
+			continue
 		}
+		for pi in pools {
+			if name := d.cfg.pools[pi].name; d.view.paused[name] {
+				append(&why, fmt.tprintf("%s: the pool is paused", name))
+			}
+		}
+		d.view.why[job.key] = strings.join(why[:], "; ", context.temp_allocator)
+		log.debugf("job %d %v: %s", job.id, job.runs_on, d.view.why[job.key])
 	}
 }
 
@@ -940,18 +951,35 @@ take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][
 	return false
 }
 
+// take_slot adds to why what is wrong with each pool it passes by.
 @(private = "file")
-take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string]int, repo: ^Job_Repo, tp: []Tick_Provider) -> bool {
+take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string]int, repo: ^Job_Repo, tp: []Tick_Provider, why: ^[dynamic]string) -> bool {
 	for pi in pools {
 		pool := pool_now(d, pi)
-		// If the provider could not be listed, in_use is unknown.
-		if !tp[pool.provider].ok || in_use[pool.name] >= pool.max || !job_allowed(d, pool, job, repo) {
-			continue
+		reason: string
+		switch {
+		case !tp[pool.provider].ok: // in_use is unknown then
+			reason = fmt.tprintf("provider %s does not answer", d.cfg.providers[pool.provider].name)
+		case pool.max == 0:
+			reason = "its max is 0"
+		case in_use[pool.name] >= pool.max:
+			reason = fmt.tprintf("all %d machines are in use", pool.max) if pool.max != 1 else "its machine is in use"
+			// Waiting for a slot does not help a job that the pool will never take. The name may be
+			// an old one, but here it decides nothing.
+			if name, known := d.repo_names[job.repo_id]; known && len(pool.repos) > 0 && !repo_allowed(pool.repos, name) {
+				reason = fmt.tprintf("the pool does not take jobs of %s", name)
+			}
+		case !job_allowed(d, pool, job, repo):
+			reason = fmt.tprintf("the pool does not take jobs of %s", repo.name) if repo.name != "" else "the job's repository could not be looked up"
+		case:
+			if tpl, ok := place(d, pool, tp); ok {
+				in_use[pool.name] += 1
+				start_launch(d, job, pi, tpl, "")
+				return true
+			}
+			reason = "there is no template for it on a node that is online" if tp[pool.provider].nodes.ok else "the provider's nodes could not be listed"
 		}
-		tpl := place(d, pool, tp) or_continue
-		in_use[pool.name] += 1
-		start_launch(d, job, pi, tpl, "")
-		return true
+		append(why, fmt.tprintf("%s: %s", pool.name, reason))
 	}
 	return false
 }
@@ -1077,7 +1105,7 @@ launch :: proc(a: ^Launch_Args) {
 			d.pool_failed[pool.name] = time.now()
 		}
 		if !ok && !retry_now && a.handle not_in d.backoff {
-			d.backoff[strings.clone(a.handle)] = time.time_add(time.now(), RETRY_BACKOFF)
+			d.backoff[strings.clone(a.handle)] = Backoff{until = time.time_add(time.now(), RETRY_BACKOFF), err = strings.clone(err)}
 		}
 		if a.handle in d.launching {
 			k, l := delete_key(&d.launching, a.handle)

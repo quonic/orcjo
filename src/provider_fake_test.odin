@@ -255,7 +255,7 @@ fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 	}
 	_, _, path := strings.partition(req.url, "/api/v1/admin/actions/runners")
 	switch {
-	case strings.has_prefix(path, "/jobs"):
+	case path == "/jobs": // without ?labels=..., which would hide the jobs no pool can run
 		return fj_fake_reply(200, fj_fake.jobs[:])
 	case path == "" && req.method == "POST":
 		Req :: struct {
@@ -618,7 +618,69 @@ test_daemon_publishes_snapshots :: proc(t: ^testing.T) {
 	tick(d)
 	s = d.shared.cur
 	testing.expect_value(t, s.jobs[0].state, Job_State.Retrying)
+	testing.expect(t, strings.contains(s.jobs[0].why, "fake: create failed"), s.jobs[0].why)
 	testing.expect(t, s.pools[0].failing)
+}
+
+// Why each job waits, for the Overview page.
+@(test)
+test_daemon_says_why_jobs_wait :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("why", 0) // pool lin: max 2
+	d.shared = shared_make(d.cfg)
+	repos := []string{"quonic/*"}
+	f2 := add_provider(d, repos) // pool more
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, handle = "w-1", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 2, repo_id = 5, handle = "w-2", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 3, repo_id = 6, handle = "w-3", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 4, repo_id = 5, handle = "w-4", runs_on = {"linux", "gpu", "<b>"}, status = "waiting"})
+	says :: proc(t: ^testing.T, d: ^Daemon, id: i64, state: Job_State, want: string, loc := #caller_location) {
+		for j in d.shared.cur.jobs {
+			if j.id == id {
+				testing.expectf(t, j.state == state && j.why == want, "job %d: want %v %q, got %v %q", id, state, want, j.state, j.why, loc = loc)
+				return
+			}
+		}
+		testing.expectf(t, false, "job %d is not there", id, loc = loc)
+	}
+	tick(d)
+	tick(d) // now the machines of the first tick are listed
+	testing.expect(t, f.creates == 2 && f2.creates == 0)
+	says(t, d, 1, .Starting, "")
+	says(t, d, 3, .Waiting, "lin: all 2 machines are in use; more: the pool does not take jobs of mallory/evil")
+	says(t, d, 4, .Unserved, "no pool for it has the labels gpu, <b>")
+	page := render_overview(d.shared, time.now())
+	testing.expect(t, strings.contains(page, "no pool for it has the labels gpu, &lt;b&gt;."), page)
+	testing.expect(t, strings.contains(page, "Jobs waiting</dt><dd>1"), page)
+
+	b := strings.builder_make(context.temp_allocator)
+	write_gauges(&b, d.shared)
+	testing.expect(t, strings.contains(strings.to_string(b), "orcjo_jobs_waiting{state=\"waiting\"} 1\n") && strings.contains(strings.to_string(b), "orcjo_jobs_waiting{state=\"unserved\"} 1\n"), strings.to_string(b))
+
+	// A job of a repository that can't be looked up.
+	append(&fj_fake.jobs, Fj_Job{id = 5, repo_id = 99, handle = "w-5", runs_on = {"linux"}, status = "waiting"})
+	level := context.logger.lowest_level
+	context.logger.lowest_level = .Error
+	tick(d)
+	context.logger.lowest_level = level
+	says(t, d, 5, .Waiting, "lin: all 2 machines are in use; more: the job's repository could not be looked up")
+	pop(&fj_fake.jobs)
+
+	// The second pool is full too: a job it would never take must not hear that it only has to wait.
+	append(&fj_fake.jobs, Fj_Job{id = 6, repo_id = 5, handle = "w-6", runs_on = {"linux"}, status = "waiting"})
+	d.cfg.pools[1].max = 1
+	for _ in 0 ..< 8 {
+		tick(d) // the names of the repositories are looked up one by one
+	}
+	says(t, d, 3, .Waiting, "lin: all 2 machines are in use; more: the pool does not take jobs of mallory/evil")
+
+	f.fail_list = true
+	d.shared.paused["more"] = Pause{user = "jo"}
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	says(t, d, 3, .Waiting, "lin: provider fk does not answer; more: the pool is paused")
 }
 
 // A pool paused in the web interface gets no jobs and keeps no warm machines.

@@ -291,6 +291,46 @@ find_pools :: proc(pools: []Pool, scopes, runs_on: []string, failing: map[string
 	return out[:]
 }
 
+UNSERVED_MAX :: 100 // jobs no pool can run that OrcJo looks at, at most
+
+// limit_unserved leaves out the jobs no pool can run beyond the first UNSERVED_MAX, and says how many
+// those are. They are only listed for people, and there may be thousands, for other runners.
+limit_unserved :: proc(pools: []Pool, jobs: []Scoped_Job) -> (kept: []Scoped_Job, left_out: int) {
+	out := make([dynamic]Scoped_Job, 0, len(jobs), context.temp_allocator)
+	unserved := 0
+	for j in jobs {
+		if len(find_pools(pools, j.scopes[:], j.runs_on, nil)) == 0 {
+			if unserved == UNSERVED_MAX {
+				left_out += 1
+				continue
+			}
+			unserved += 1
+		}
+		append(&out, j)
+	}
+	return out[:], left_out
+}
+
+// no_pool_reason says why find_pools finds no pool for a job.
+no_pool_reason :: proc(pools: []Pool, scopes, runs_on: []string) -> string {
+	if len(runs_on) == 0 {
+		return "it asks for no label"
+	}
+	missing := make([dynamic]string, 0, len(runs_on), context.temp_allocator)
+	labels: for l in runs_on {
+		for p in pools {
+			if slice.contains(scopes, p.scope) && slice.contains(p.labels, l) {
+				continue labels
+			}
+		}
+		append(&missing, l)
+	}
+	if len(missing) == 0 {
+		return "no pool has all its labels together"
+	}
+	return fmt.tprintf("no pool for it has the label%s %s", "s" if len(missing) > 1 else "", strings.join(missing[:], ", ", context.temp_allocator))
+}
+
 // not_paused leaves out the pools that are paused.
 not_paused :: proc(pools: []Pool, list: []int, paused: map[string]bool) -> []int {
 	out := make([dynamic]int, 0, len(list), context.temp_allocator)

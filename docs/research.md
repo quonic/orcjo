@@ -32,7 +32,7 @@ Identical endpoint sets exist in four scopes. `{scope}` is one of
 
 | Purpose | Method + path |
 |---|---|
-| List waiting/running jobs | `GET /api/v1/{scope}/actions/runners/jobs?labels=a,b,c` |
+| List waiting/running jobs | `GET /api/v1/{scope}/actions/runners/jobs?labels=a,b,c`, or without `labels` for all of them (Forgejo 15 to 17) |
 | Create runner | `POST /api/v1/{scope}/actions/runners` body `{"name","description","ephemeral":true}` → `{"id","uuid","token"}` |
 | Get runner | `GET /api/v1/{scope}/actions/runners/{runner_id}` |
 | Delete runner | `DELETE /api/v1/{scope}/actions/runners/{runner_id}` |
@@ -255,7 +255,7 @@ Nobody appears to have built a Proxmox/QEMU + Windows ephemeral orchestrator for
 
 **Reconcile loop** (every ~5 s, or immediately on webhook poke):
 
-1. For each configured scope: `GET {scope}/actions/runners/jobs?labels=<union of pool labels>`.
+1. For each configured scope: `GET {scope}/actions/runners/jobs` (first with `labels=<union of pool labels>`; without it since #41).
 2. For each `waiting` job whose `handle` is not yet assigned, pick the first pool with
    `runs_on ⊆ pool.labels` and free capacity.
 3. `POST {scope}/actions/runners {"name":"orcjo-<pool>-<short>","ephemeral":true}` → id/uuid/token.
@@ -585,7 +585,7 @@ about 830 KB.
 Each poll (default 5 s):
 
 1. List cluster VMs. VMs tagged `orcjo-job` are job VMs (state lives only in tags).
-2. List waiting jobs once per scope, with the union of that scope's pool labels.
+2. List waiting jobs once per scope, also those that no pool can run (for the Overview page).
 3. Reap job VMs that are stopped (job done), too old (`max_lifetime`), or past `assign_timeout`
    while their job is still waiting or their runner is offline or has been gone for 60 s
    (`GONE_GRACE`: a runner goes when its job ends, and the VM then needs time to power off). A VM

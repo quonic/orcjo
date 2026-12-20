@@ -2,8 +2,8 @@
 
 OrcJo can serve a small web interface for its administrators:
 
-- **Overview**: what needs attention, how full each pool is, waiting jobs, and whether Forgejo and
-  each provider answer. Pools can be [paused](#pausing-a-pool-and-removing-a-machine) here.
+- **Overview**: what needs attention, how full each pool is, which jobs wait and
+  [why](#why-a-job-waits), and whether Forgejo and each provider answer. Pools can be [paused](#pausing-a-pool-and-removing-a-machine) here.
 - **Machines**: every job machine and warm machine, what it is doing and for how long. Each can be
   [removed](#pausing-a-pool-and-removing-a-machine).
 - **Templates**: what the machines are made from: when each template was built and for which
@@ -66,6 +66,21 @@ Times are in the browser's time zone.
 
 OrcJo's own server has no TLS. If `listen` is not a loopback address, passwords cross the network
 in the clear, and OrcJo warns about it in its log.
+
+## Why a job waits
+
+The Overview page lists the jobs in the pools' scopes that no runner has taken, at most 100, with the
+reason for each pool that could run them: the pool is full or paused, its provider does not answer,
+it does not take jobs of that repository, or no node that is online has a template for it. After a
+failed launch it shows the error, and OrcJo tries again after a minute.
+
+**No pool** means that no pool in the job's scope has all the labels in its `runs-on`, and names the
+labels that are missing. Usually that is a typing mistake in the workflow, or a pool that lacks a
+label. Jobs for other runners of yours are listed this way too, if no pool has their labels, until
+one of those runners takes them. These jobs are not in the number of waiting jobs at the top.
+
+With a pool of global scope, that list has waiting jobs of every repository in Forgejo, private ones
+too, with their names. Everyone with an account in OrcJo sees them.
 
 ## Pausing a pool and removing a machine
 
@@ -187,7 +202,7 @@ scrape_configs:
 | `orcjo_machines` | `pool`, `state` | Machines now: `job`, `starting`, `warm`. Missing while the provider is down |
 | `orcjo_pool_slots` | `pool` | The pool's `max` |
 | `orcjo_pool_paused` | `pool` | 1 if someone paused it in the web interface |
-| `orcjo_jobs_waiting` | `state` | Jobs no runner has taken: `waiting`, `starting`, `retrying` |
+| `orcjo_jobs_waiting` | `state` | Jobs no runner has taken: `waiting`, `starting`, `retrying`, and `unserved` (no pool can run it; perhaps another runner does). Select by `state`: a sum over all of them has other runners' jobs in it |
 | `orcjo_provider_up` | `provider` | 1 if it answered in the last poll |
 | `orcjo_last_job_list_time_seconds` | | When Forgejo last listed the waiting jobs |
 | `orcjo_last_poll_time_seconds`, `orcjo_last_poll_duration_seconds` | | The last poll, whether it worked or not |

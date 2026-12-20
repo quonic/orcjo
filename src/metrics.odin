@@ -217,8 +217,9 @@ write_gauges :: proc(b: ^strings.Builder, s: ^Shared_Snapshot) {
 		for j in cur.jobs {
 			waiting[j.state] += 1
 		}
-		gauge(b, "orcjo_jobs_waiting", "Jobs no runner has taken yet. starting: a machine is on its way; retrying: the last launch failed.")
-		fmt.sbprintfln(b, "orcjo_jobs_waiting{{state=\"waiting\"}} %d\norcjo_jobs_waiting{{state=\"starting\"}} %d\norcjo_jobs_waiting{{state=\"retrying\"}} %d", waiting[.Waiting], waiting[.Starting], waiting[.Retrying])
+		waiting[.Unserved] += cur.jobs_left_out
+		gauge(b, "orcjo_jobs_waiting", "Jobs no runner has taken yet. starting: a machine is on its way; retrying: the last launch failed; unserved: no pool can run it.")
+		fmt.sbprintfln(b, "orcjo_jobs_waiting{{state=\"waiting\"}} %d\norcjo_jobs_waiting{{state=\"starting\"}} %d\norcjo_jobs_waiting{{state=\"retrying\"}} %d\norcjo_jobs_waiting{{state=\"unserved\"}} %d", waiting[.Waiting], waiting[.Starting], waiting[.Retrying], waiting[.Unserved])
 	}
 	gauge(b, "orcjo_pool_slots", "The pool's max.")
 	for p in cur.pools {

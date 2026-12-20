@@ -289,6 +289,22 @@ seconds_since :: proc(t, now: time.Time) -> i64 {
 	return i64(time.duration_seconds(time.diff(t, now)))
 }
 
+JOBS_SHOWN :: 100 // waiting jobs on the Overview page, at most
+
+// shown_jobs returns the places in jobs of those to show: first the ones a pool can run.
+@(private = "file")
+shown_jobs :: proc(jobs: []Job_View) -> []int {
+	out := make([dynamic]int, 0, len(jobs), context.temp_allocator)
+	for unserved in ([2]bool{false, true}) {
+		for j, i in jobs {
+			if (j.state == .Unserved) == unserved {
+				append(&out, i)
+			}
+		}
+	}
+	return out[:min(len(out), JOBS_SHOWN)]
+}
+
 render_no_poll_yet :: proc(b: ^strings.Builder, s: ^Shared_Snapshot, now: time.Time) -> string {
 	if late(s, now) {
 		html(b, `<p class="notice critical" role="alert">OrcJo started {} ago and has not finished its first poll. Its log may say why.</p>`, short_duration(seconds_since(s.started, now)))
@@ -357,7 +373,7 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 	// Headline numbers.
 	waiting, jobs, starting, warm, slots := 0, 0, 0, 0, 0
 	for j in cur.jobs {
-		waiting += int(j.state != .Starting)
+		waiting += int(j.state != .Starting && j.state != .Unserved)
 	}
 	for p in cur.pools {
 		jobs += p.jobs
@@ -419,9 +435,13 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		html(&b, `<p class="empty">No jobs are waiting.</p>`)
 	case:
 		html(&b, `<div class="scroll"><table><thead><tr><th>Job</th><th>Runs on</th><th>State</th></tr></thead><tbody>`)
-		for j in cur.jobs {
+		for i in shown_jobs(cur.jobs) {
+			j := cur.jobs[i]
 			html(&b, `<tr><td>`)
 			link(&b, j.url, j.name if j.name != "" else fmt.tprintf("Job %d", j.id))
+			if j.repo != "" {
+				html(&b, ` <small>{}</small>`, j.repo)
+			}
 			html(&b, `</td><td>`)
 			for l in j.labels {
 				html(&b, `<code>{}</code> `, l)
@@ -431,13 +451,26 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 			case .Waiting: state = badge(.Neutral, "Waiting")
 			case .Starting: state = badge(.Good, "Starting")
 			case .Retrying: state = badge(.Warning, "Launch failed, trying again")
+			case .Unserved: state = badge(.Neutral, "No pool")
 			}
 			if j.paused {
 				state = badge(.Neutral, "Waiting: its pool is paused")
 			}
-			html(&b, `</td><td>{}</td></tr>`, state)
+			html(&b, `</td><td>{}`, state)
+			switch {
+			case j.state == .Retrying && j.why != "":
+				html(&b, `<small class="error">{}</small>`, j.why)
+			case j.state == .Unserved:
+				html(&b, `<small class="why">{}. Only another runner could take it.</small>`, j.why)
+			case j.why != "" && !j.paused:
+				html(&b, `<small class="why">{}</small>`, j.why)
+			}
+			html(&b, `</td></tr>`)
 		}
 		html(&b, `</tbody></table></div>`)
+		if more := max(len(cur.jobs) - JOBS_SHOWN, 0) + cur.jobs_left_out; more > 0 {
+			html(&b, `<p class="empty">And {} more.</p>`, more)
+		}
 	}
 	html(&b, `</section>`)
 
