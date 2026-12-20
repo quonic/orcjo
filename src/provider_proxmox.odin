@@ -587,14 +587,6 @@ pve_check :: proc(p: ^Provider, defs: []Definition, c: ^Checks) {
 		return
 	}
 	good := pve_check_rights(p, c, .Failed, pool, "which every job needs", ..PVE_JOB_RIGHTS[:])
-	nodes, nerr := pve_nodes(pp.api)
-	if nerr != "" {
-		check_note(c, .Failed, what, "the nodes can't be listed: %s", nerr)
-		good = false
-	}
-	for n in nodes {
-		good &= pve_check_rights(p, c, .Failed, fmt.tprintf("/nodes/%s", n.node), "to choose the node with the most free memory", "Sys.Audit")
-	}
 	if len(defs) == 0 {
 		good &= pve_check_rights(p, c, .Warning, pool, "to read what a machine that failed wrote last", "VM.GuestAgent.Unrestricted")
 	}
@@ -606,6 +598,11 @@ pve_check :: proc(p: ^Provider, defs: []Definition, c: ^Checks) {
 	}
 
 	// Builds.
+	nodes, nerr := p.type.nodes(p)
+	if nerr != "" {
+		check_note(c, .Failed, what, "the nodes can't be listed: %s", nerr)
+		return
+	}
 	good = pve_check_rights(p, c, .Failed, pool, "to build templates", ..PVE_BUILD_RIGHTS[:])
 	good &= pve_check_rights(p, c, .Failed, fmt.tprintf("/storage/%s", pp.build_storage), "to build templates", "Datastore.AllocateTemplate", "Datastore.Audit", "Datastore.Allocate")
 	good &= pve_check_rights(p, c, .Failed, "/nodes", "to build templates", "Sys.AccessNetwork")
@@ -620,7 +617,16 @@ pve_check :: proc(p: ^Provider, defs: []Definition, c: ^Checks) {
 			good &= pve_check_rights(p, c, .Failed, path, "where the templates' disks go", "Datastore.AllocateSpace")
 		}
 		for node in def.nodes {
-			good &= pve_check_storage(p, c, node, def, &seen)
+			builds := fmt.tprintf("provider %s, builds on %s", p.name, node)
+			if known, online := node_state(nodes, node); !known {
+				check_note(c, .Failed, builds, "there is no such node. Change `nodes` of template.%s", def.name)
+				good = false
+			} else if !online {
+				check_note(c, .Warning, builds, "not checked: the node is not online")
+				good = false
+			} else {
+				good &= pve_check_storage(p, c, node, def, &seen)
+			}
 		}
 	}
 	if good {
@@ -705,6 +711,8 @@ pve_check_template :: proc(p: ^Provider, t: Template, listed: bool, c: ^Checks) 
 		check_note(c, .Failed, what, "its settings can't be read: %s", err)
 		return false
 	}
+	// Without it a job still gets a machine, but the node may be a full one.
+	pve_check_rights(p, c, .Warning, fmt.tprintf("/nodes/%s", t.node), "to choose the node with the most free memory", "Sys.Audit")
 	good = true
 	seen := make(map[string]bool, 4, context.temp_allocator)
 	for key, value in config {
