@@ -102,11 +102,13 @@ pod_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 		{"buildargs", fmt.tprintf(`{{"BASE":"%s"}}`, b.def.base.container)},
 		{"labels", fmt.tprintf(`{{"%s":"%s"}}`, POD_LABEL_TAGS, template_tags(b.def.name, time.time_to_unix(now)))},
 	})
-	// What a crash left in the middle of a test.
+	// What a crash left in the middle of a test, or of a removal: an image with no name but its marker.
+	// Only one build runs on a host, so they are nobody's.
 	if left, lerr := pod_images(p); lerr == "" {
 		for image in left {
 			for name in image.RepoTags {
-				if definition, _, ok := parse_template_tags(image.Labels[POD_LABEL_TAGS]); ok && definition == b.def.name && strings.has_suffix(name, POD_UNTESTED) {
+				marks_nothing := strings.has_suffix(name, POD_REJECTED) && !slice.contains(image.RepoTags, strings.trim_suffix(name, POD_REJECTED))
+				if has_template_tag(image.Labels[POD_LABEL_TAGS]) && (strings.has_suffix(name, POD_UNTESTED) || marks_nothing) {
 					pod_remove_name(p, name)
 				}
 			}
@@ -139,6 +141,10 @@ pod_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	case stream.err != "":
 		return "", fmt.tprintf("podman build: %s", stream.err)
 	}
+	// From here on there is an image. Its first name goes in any case, and with its last the image.
+	defer if derr := pod_remove_name(p, untested); derr != "" {
+		build_log(b, "the image's name %s stays: %s", untested, derr)
+	}
 	// Whatever the stream said: the image must be there, with its label.
 	images: []Pod_Image
 	if images, err = pod_images(p); err != "" {
@@ -152,9 +158,6 @@ pod_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 		return "", fmt.tprintf("podman build: it ended without an error, but there is no image %s", untested)
 	}
 	// Its name without the ending makes pools use it.
-	defer if derr := pod_remove_name(p, untested); derr != "" {
-		build_log(b, "the image's name %s stays: %s", untested, derr)
-	}
 	if err = build_trial(p, b, untested); err != "" {
 		return "", err
 	}
@@ -193,8 +196,14 @@ pod_mark_image :: proc(p: ^Provider, node, id, tags: string, rejected: bool) -> 
 
 // pod_remove_image removes an image by one of its names. An image that has other names keeps them.
 pod_remove_image :: proc(p: ^Provider, node, id: string) -> (err: string) {
-	if err = pod_remove_name(p, strings.concatenate({id, POD_REJECTED}, context.temp_allocator)); err != "" {
+	// Its own name first. If the image then can't go, it gets that back: without one it would be in no
+	// list any more, and without the marker pools would use it.
+	marker := strings.concatenate({id, POD_REJECTED}, context.temp_allocator)
+	if err = pod_remove_name(p, id); err != "" {
 		return
 	}
-	return pod_remove_name(p, id)
+	if err = pod_remove_name(p, marker); err != "" {
+		pod_add_name(p, marker, id)
+	}
+	return
 }

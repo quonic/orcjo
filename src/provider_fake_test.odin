@@ -1846,6 +1846,10 @@ test_memory_used :: proc(t: ^testing.T) {
 		{id = "7", node = "b", status = "stopped", tags = warm_tags("lin", "tpl"), mem = 1 * GIB}, // a refill has cloned it
 		{id = "tpl", node = "d", status = "stopped", tags = template_tags("lin", 1), template = true, mem = 5 * GIB},
 		{id = "8", node = "d", status = "stopped", tags = warm_tags("lin", "tpl")}, // started, but the list lags behind
+		{id = "9", node = "e", status = "stopped", mem = 4 * GIB}, // a clone that has no tags yet
+		{id = "10", node = "f", status = "stopped", tags = template_tags("lin", 1), mem = 4 * GIB}, // or still its template's
+		{id = "11", node = "g", status = "running", tags = kept_tags("lin", "h-4", 2, 3, "tpl", 99), mem = 4 * GIB}, // its job starts again
+		{id = "12", node = "h", status = "running", tags = build_tags("lin")}, // a build's, listed without its memory
 	}
 	making := []Making {
 		{node = "a", mem = 2 * GIB, handle = "h-2"},
@@ -1853,12 +1857,23 @@ test_memory_used :: proc(t: ^testing.T) {
 		{node = "b", mem = 4 * GIB, machine = "fk/6"},
 		{node = "c", mem = 3 * GIB, handle = "h-3"}, // not listed yet
 		{node = "c", mem = 3 * GIB},
+		{node = "e", mem = 4 * GIB, machine = "fk/9"},
+		{node = "f", mem = 4 * GIB, machine = "fk/10"},
+		{node = "g", mem = 4 * GIB, handle = "h-4"},
+		{node = "h", mem = 4 * GIB, machine = "fk/12"},
 	}
 	used := memory_used(d, {{ok = true, machines = machines}}, making)
 	testing.expect_value(t, used[{0, "a"}], 6 * GIB)
 	testing.expect_value(t, used[{0, "b"}], 5 * GIB)
 	testing.expect_value(t, used[{0, "c"}], 6 * GIB)
 	testing.expect_value(t, used[{0, "d"}], 5 * GIB)
+	testing.expect_value(t, used[{0, "e"}], 4 * GIB)
+	testing.expect_value(t, used[{0, "f"}], 4 * GIB)
+	testing.expect_value(t, used[{0, "g"}], 8 * GIB)
+	testing.expect_value(t, used[{0, "h"}], 4 * GIB)
+	for node in ([]string{"e", "f", "g", "h"}) {
+		delete_key(&used, Mem_Place{0, node})
+	}
 	d.view.memory = used
 	testing.expect_value(t, memory_text(d, 0), "6 GiB on a, 5 GiB on b, 6 GiB on c, 5 GiB on d of 16 GiB")
 	testing.expect(t, memory_fits(d, {0, "a"}, 10 * GIB) && !memory_fits(d, {0, "a"}, 10 * GIB + 1) && memory_fits(d, {0, "e"}, 16 * GIB))
@@ -2646,4 +2661,70 @@ test_daemon_goes_back :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, fake_ids(f), "a t2")
 	testing.expect_value(t, used(d), "t2")
+}
+
+// Removing a template and going back to it in the same tick, in any order of asking: the pool must
+// not be left without one.
+@(test)
+test_daemon_goes_back_and_removes :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	state :: proc(d: ^Daemon, id: string) -> Template_State {
+		for v in d.shared.cur.templates {
+			if v.id == id {
+				return v.state
+			}
+		}
+		return .Unused
+	}
+	setup :: proc(d: ^Daemon, f: ^Fake_Provider) {
+		define(d, Rebuild{every = 3600 * 24}, keep = 1)
+		now := time.time_to_unix(time.now())
+		for id, i in ([]string{"a", "c"}) {
+			append(&f.machines, Fake_Machine{id = strings.clone(id), tags = template_tags("lin", now - 3000 + i64(i) * 1000, context.allocator), status = "stopped"})
+		}
+		d.cfg.definitions[0].keep = 2
+		tick(d)
+	}
+
+	// Both asked for: a goes, and c stays in use.
+	d, f, _ := fake_daemon("back-remove", 0)
+	setup(d, f)
+	template_removal_ask(d.shared, "fk//a", "jo")
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "c")
+	// A list that still shows a a moment later: pools don't go back to it.
+	append(&f.machines, Fake_Machine{id = strings.clone("a"), tags = template_tags("lin", 1000, context.allocator), status = "stopped"})
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	tick(d)
+	testing.expect_value(t, state(d, "c"), Template_State.Used)
+	testing.expect_value(t, len(d.shared.template_marks) + len(d.shared.template_removals), 0)
+	// After a minute it is a template like any other.
+	key_put(&d.removed, "fk//a", time.time_add(time.now(), -2 * TEMPLATE_GONE_HOLD))
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(d.removed), 0)
+	testing.expect_value(t, state(d, "a"), Template_State.Used)
+
+	// keep = 0: the older one would go in this tick, but pools go back to it.
+	e, g, _ := fake_daemon("back-keep", 0)
+	setup(e, g)
+	e.cfg.definitions[0].keep = 0
+	template_mark_ask(e.shared, "fk//c", "jo", true)
+	tick(e)
+	testing.expect_value(t, fake_ids(g), "a c")
+	for _ in 0 ..< 3 {
+		tick(e)
+	}
+	testing.expect_value(t, fake_ids(g), "a c")
+	testing.expect_value(t, state(e, "a"), Template_State.Used)
+	testing.expect_value(t, state(e, "c"), Template_State.Rejected)
 }

@@ -105,19 +105,26 @@ memory_used :: proc(d: ^Daemon, tp: []Tick_Provider, making: []Making) -> map[Me
 			continue
 		}
 		for m in tp[pi].machines {
-			o, owned := parse_owned(m, pi)
+			o, owned := listed_owned(d, &d.view, m, pi)
+			// A clone has no tags for a moment, or still its template's: what makes it counts instead.
+			if m.template || !(owned || has_build_tag(m.tags)) {
+				continue
+			}
+			mem := machine_memory(&pr, m.mem) if m.mem > 0 || o.template == "" else template_memory(&pr, {node = m.node, id = o.template}, tp[pi].machines)
 			key := machine_key(d, pi, m.id)
 			// A list may lag: a warm machine that was started a moment ago can still be listed as
 			// stopped, and without its memory. One that did stop is replaced anyway.
 			active := m.status != "stopped" || o.warm
 			for mk, i in making {
-				if mk.provider == pi && (mk.machine == key || (owned && !o.warm && mk.handle != "" && mk.handle == o.handle)) {
+				// A kept machine has the handle of its job too, and is not the one that a new launch makes.
+				if mk.provider == pi && (mk.machine == key || (owned && !o.warm && !o.kept && mk.handle != "" && mk.handle == o.handle)) {
 					listed[i] = true
 					active = true // it is about to start
+					mem = mk.mem if mem == 0 else mem
 				}
 			}
-			if active && !m.template && (owned || has_build_tag(m.tags)) {
-				used[{pi, m.node}] += machine_memory(&pr, m.mem) if m.mem > 0 || o.template == "" else template_memory(&pr, {node = m.node, id = o.template}, tp[pi].machines)
+			if active {
+				used[{pi, m.node}] += mem
 			}
 		}
 		for mk, i in making {
