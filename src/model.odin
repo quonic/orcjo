@@ -15,7 +15,9 @@ import "core:time"
 // a- is set on a machine that was warm: when its job was assigned, since its uptime includes the
 // wait. A warm machine (cloned and booted, waiting at its mailbox for a job) has no job or runner:
 //   orcjo-warm;p-<pool>;t-<template id>
-// Assigning a job to a warm machine replaces its tags with job tags.
+// Assigning a job to a warm machine replaces its tags with job tags. A machine that failed at its job
+// may be kept for a while, without a runner, until the time in k- (keep.odin):
+//   orcjo-kept;p-<pool>;h-<job handle>;j-<job id>;rp-<repository id>;t-<template id>;k-<unix time>
 //
 // A template says the same way what it was built for and when:
 //   orcjo-template;d-<definition>;b-<unix time>
@@ -23,6 +25,7 @@ import "core:time"
 // so a new build replaces the old one without a change to the configuration.
 TAG_JOB :: "orcjo-job"
 TAG_WARM :: "orcjo-warm"
+TAG_KEPT :: "orcjo-kept"
 TAG_TEMPLATE :: "orcjo-template"
 
 Owned_Vm :: struct {
@@ -38,6 +41,8 @@ Owned_Vm :: struct {
 	repo_id:   i64,
 	assigned:  i64, // unix time the job was assigned to a formerly warm VM; 0 if cloned for its job
 	warm:      bool, // a warm VM: no handle, runner, job or repository yet
+	kept:      bool, // it failed at its job and is kept for a look: it has no runner, and its job may have another machine
+	until:     i64, // unix time a kept machine goes
 	template:  string, // the id of the template it was cloned from ("" on job VMs made before the tag existed)
 }
 
@@ -60,6 +65,10 @@ vm_tags :: proc(pool, handle: string, runner_id, job_id, repo_id: i64, template:
 		return fmt.aprintf("%s;a-%d", tags, assigned, allocator = allocator)
 	}
 	return strings.clone(tags, allocator)
+}
+
+kept_tags :: proc(pool, handle: string, job_id, repo_id: i64, template: string, until: i64, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("%s;p-%s;h-%s;j-%d;rp-%d;t-%s;k-%d", TAG_KEPT, pool, strings.to_lower(handle, context.temp_allocator), job_id, repo_id, template, until, allocator = allocator)
 }
 
 // template_tags: the tags of a template built for a definition.
@@ -178,14 +187,14 @@ job_age :: proc(o: Owned_Vm, now_unix: i64) -> i64 {
 	return o.uptime
 }
 
-// parse_owned returns ok=false for machines that are not OrcJo job or warm machines. One tagged
-// both ways (which OrcJo never does) counts as a job machine, the case that destroys nothing by
-// mistake. provider is the index of the provider that listed m.
+// parse_owned returns ok=false for machines that are not OrcJo's job, warm or kept machines. One
+// tagged in two ways (which OrcJo never does) counts as a job machine, the case that destroys nothing
+// by mistake. provider is the index of the provider that listed m.
 parse_owned :: proc(m: Machine, provider: int = 0) -> (o: Owned_Vm, ok: bool) {
 	if m.template {
 		return {}, false
 	}
-	is_job, is_warm := false, false
+	is_job, is_warm, is_kept := false, false, false
 	for tag in strings.split(m.tags, ";", context.temp_allocator) {
 		t := strings.trim_space(tag)
 		switch {
@@ -193,6 +202,12 @@ parse_owned :: proc(m: Machine, provider: int = 0) -> (o: Owned_Vm, ok: bool) {
 			is_job = true
 		case t == TAG_WARM:
 			is_warm = true
+		case t == TAG_KEPT:
+			is_kept = true
+		case strings.has_prefix(t, "k-"):
+			if v, iok := strconv.parse_i64(t[2:]); iok {
+				o.until = v
+			}
 		case strings.has_prefix(t, "a-"):
 			if v, iok := strconv.parse_i64(t[2:]); iok {
 				o.assigned = v
@@ -217,10 +232,11 @@ parse_owned :: proc(m: Machine, provider: int = 0) -> (o: Owned_Vm, ok: bool) {
 			}
 		}
 	}
-	if !is_job && !is_warm {
+	if !is_job && !is_warm && !is_kept {
 		return {}, false
 	}
-	o.warm = !is_job
+	o.kept = is_kept && !is_job
+	o.warm = !is_job && !is_kept
 	o.provider = provider
 	o.id = m.id
 	o.node = m.node

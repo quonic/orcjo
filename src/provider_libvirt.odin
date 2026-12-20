@@ -353,12 +353,18 @@ lv_destroy :: proc(p: ^Provider, node, id: string) -> (err: string) {
 
 lv_set_tags :: proc(p: ^Provider, node, id, tags, description: string) -> (err: string) {
 	element := fmt.tprintf("<tags>%s</tags>", xml_escape(tags))
-	if _, err = virsh(p, "metadata", id, LV_TAGS, "--live", "--config", "--key", "orcjo", "--set", element); err != "" {
+	running := true
+	if _, err = virsh(p, "metadata", id, LV_TAGS, "--live", "--config", "--key", "orcjo", "--set", element); strings.contains(err, "not running") {
+		running = false
+		_, err = virsh(p, "metadata", id, LV_TAGS, "--config", "--key", "orcjo", "--set", element)
+	}
+	if err != "" {
 		return
 	}
 	if description != "" {
 		// Only for people to read: not worth failing a job for.
-		if _, derr := virsh(p, "desc", id, "--live", "--config", "--new-desc", printable(description)); derr != "" {
+		args := []string{"desc", id, "--live", "--config", "--new-desc", printable(description)} if running else []string{"desc", id, "--config", "--new-desc", printable(description)}
+		if _, derr := virsh(p, ..args); derr != "" {
 			log.warnf("%s: %s", p.name, derr)
 		}
 	}

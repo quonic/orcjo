@@ -175,7 +175,7 @@ record :: proc(d: ^Daemon, what: Event_Kind) {
 	case Build_Ended:
 		copied = Build_Ended{strings.clone(v.handle, a), strings.clone(v.template, a), v.result, strings.clone(v.err, a)}
 	case Machine_Log:
-		copied = Machine_Log{strings.clone(v.handle, a), v.pool, strings.clone(v.machine, a), strings.clone(v.node, a), strings.clone(v.why, a), strings.clone(v.text, a), strings.clone(v.err, a)} // the pool is the config's
+		copied = Machine_Log{strings.clone(v.handle, a), v.pool, strings.clone(v.machine, a), strings.clone(v.node, a), strings.clone(v.why, a), strings.clone(v.text, a), strings.clone(v.err, a), v.kept} // the pool is the config's
 	}
 	if h.batch.events == nil {
 		h.batch.events = make([dynamic]Event, 0, 16, a)
@@ -296,7 +296,7 @@ write_event :: proc(db: Db, e: Event) -> (err: string) {
 	case Build_Ended:
 		_, err = db_run(db, "UPDATE builds SET ended = ?, result = ?, template = ?, error = ? WHERE handle = ?", e.at, build_result_names[v.result], v.template, v.err, v.handle)
 	case Machine_Log:
-		if _, err = db_run(db, "INSERT INTO machine_logs (at, handle, pool, machine, node, why, log, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", e.at, v.handle, v.pool, v.machine, v.node, v.why, v.text, v.err); err != "" {
+		if _, err = db_run(db, "INSERT INTO machine_logs (at, handle, pool, machine, node, why, log, error, kept) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", e.at, v.handle, v.pool, v.machine, v.node, v.why, v.text, v.err, v.kept); err != "" {
 			return
 		}
 		// A job that fails again and again must not fill the disk.
@@ -337,7 +337,7 @@ close_lost_jobs :: proc(d: ^Daemon, v: ^Tick_View, now: i64) -> (err: string) {
 			sync.mutex_lock(&d.mu)
 			launching := handle in d.launching
 			sync.mutex_unlock(&d.mu)
-			if launching || has_machine(v, handle) || handle in d.first_seen {
+			if launching || has_machine(d, v, handle) || handle in d.first_seen {
 				continue
 			}
 			append(&lost, Lost{id = db_col_int(rows, 0), delivered = db_col_int(rows, 2) != 0})

@@ -377,11 +377,12 @@ job_view :: proc(db: Db, id: i64, z: Zone, now: i64) -> (page: Page, found: bool
 	Last_Words :: struct {
 		at:                            i64,
 		machine, node, why, text, err: string,
+		kept:                          i64,
 	}
 	words := make([dynamic]Last_Words, 0, MACHINE_LOGS_PER_JOB, context.temp_allocator)
 	{
 		rows: Db_Rows
-		if rows, err = db_query(db, "SELECT at, machine, node, why, log, error FROM machine_logs WHERE handle = ? ORDER BY id DESC", j.handle); err != "" {
+		if rows, err = db_query(db, "SELECT at, machine, node, why, log, error, kept FROM machine_logs WHERE handle = ? ORDER BY id DESC", j.handle); err != "" {
 			return
 		}
 		defer db_done(&rows)
@@ -393,7 +394,7 @@ job_view :: proc(db: Db, id: i64, z: Zone, now: i64) -> (page: Page, found: bool
 			if !more {
 				break
 			}
-			append(&words, Last_Words{db_col_int(rows, 0), db_col_text(rows, 1), db_col_text(rows, 2), db_col_text(rows, 3), db_col_text(rows, 4), db_col_text(rows, 5)})
+			append(&words, Last_Words{db_col_int(rows, 0), db_col_text(rows, 1), db_col_text(rows, 2), db_col_text(rows, 3), db_col_text(rows, 4), db_col_text(rows, 5), db_col_int(rows, 6)})
 		}
 	}
 	// Forgejo's clock and OrcJo's may differ by a second or so; what belongs first stays first.
@@ -434,6 +435,9 @@ job_view :: proc(db: Db, id: i64, z: Zone, now: i64) -> (page: Page, found: bool
 		html(&b, `<p><small>The end of the log of OrcJo's script in the machine and of the runner. Long keys and hashes are replaced with “…”. The job may have written to it too.</small></p>`)
 		for w in words {
 			html(&b, `<p><b>{}{}</b>, {}<br><small class="error">{}</small></p>`, w.machine, fmt.tprintf(" on %s", w.node) if w.node != "" else "", when_text(z, w.at, true), w.why)
+			if w.kept > now {
+				html(&b, `<p>OrcJo keeps this machine until {} for you to look at, unless someone removes it on the <a href="/machines">Machines</a> page.</p>`, when_text(z, w.kept, true))
+			}
 			if w.text != "" {
 				html(&b, `<pre tabindex="0" aria-label="What {} wrote">{}</pre>`, w.machine, w.text)
 			}

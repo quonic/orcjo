@@ -69,7 +69,7 @@ Examples:
 - **Web interface.** Getting in without an account or without the setup code. Taking over a
   session. Getting past the limit on failed sign-ins. Making an administrator's browser do
   something from another web site (CSRF). Text from Forgejo, such as the name of a job, a
-  repository or a branch, that runs as script in a page (XSS). Reading `/metrics` without a token
+  repository or a branch, or from a job machine that runs as script in a page (XSS). Reading `/metrics` without a token
   or a session. A change that should ask for the password and does not.
 - **Input that OrcJo does not control.** Anything from a workflow, a repository, a job machine or
   an answer of Forgejo or a provider that makes OrcJo run a command, write a file, change its

@@ -31,6 +31,7 @@ Pool :: struct {
 	max_lifetime:   int, // seconds before a job VM is killed regardless
 	warm:           int, // VMs kept cloned, booted and waiting for a job (0 = none); counts against max
 	warm_max_age:   int, // seconds before a warm VM is replaced
+	keep_failed:    int, // seconds to keep a VM that failed at its job (0 = not at all), one at a time; counts against max
 }
 
 // Definition is a [template.NAME] section: a template OrcJo builds itself. NAME is what pools
@@ -301,6 +302,17 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 			p.warm = 0
 		}
 		if p.warm_max_age, e = get_int(m, section, "warm_max_age", 3600); e != "" {return {}, e}
+		if p.keep_failed, e = get_int(m, section, "keep_failed", 0); e != "" {return {}, e}
+		if p.keep_failed != 0 {
+			switch {
+			case p.keep_failed < KEEP_AT_LEAST:
+				return {}, fmt.tprintf("config: [%s] keep_failed is in seconds, and at least %d (0: keep none)", section, KEEP_AT_LEAST)
+			case p.max < 2:
+				return {}, fmt.tprintf("config: [%s] keep_failed needs max = 2 or more: a kept machine takes one of the pool's places", section)
+			case prov.type.set_tags == nil:
+				return {}, fmt.tprintf("config: [%s] keep_failed: provider %s (%s) can't keep a machine", section, prov.name, prov.type.name)
+			}
+		}
 		append(&pools, p)
 	}
 	if len(pools) == 0 {

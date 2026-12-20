@@ -60,6 +60,7 @@ Pool_View :: struct {
 	jobs:           int, // machines running a job
 	starting:       int, // machines being made, for a job or to keep warm
 	warm:           int, // machines ready and waiting
+	kept:           int, // machines that failed and are kept for a look
 	failing:        bool, // a launch failed in the last POOL_FAILED_HOLD
 	no_template:    bool, // its provider answers, but has nothing to clone: no template is built for what it names
 	definitions:    []string, // what it names, as written (@name, node:@name)
@@ -88,6 +89,7 @@ Machine_State :: enum {
 	Warm, // waiting for a job
 	Warming, // being made to wait for a job
 	Stopped, // done; the next poll removes it
+	Kept, // failed at its job, and kept for a look
 }
 
 Machine_View :: struct {
@@ -96,7 +98,7 @@ Machine_View :: struct {
 	node:     string,
 	pool:     string,
 	state:    Machine_State,
-	seconds:  i64, // on its job, or up if it has none
+	seconds:  i64, // on its job, or up if it has none; for a kept machine, until it goes
 	job_id:   i64, // 0 if unknown
 	handle:   string, // its job's, or "" if it has none
 	waiting:  bool, // its job has not started
@@ -133,6 +135,7 @@ Tick_View :: struct {
 	templates:  [][]Template, // per pool, in the order of Config.pools: what it clones from in this tick
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
 	leaving:    map[string]bool, // keys of the machines whose last words are read, before they go
+	kept:       map[string]Kept, // what was kept when the tick began, by machine key
 	paused:     map[string]bool, // pools that are paused
 	unserved_left_out: int, // jobs no pool can run that are not in jobs
 	why:        map[string]string, // waiting job -> why no pool took it in this tick
@@ -252,7 +255,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 			pr := d.cfg.providers[pi]
 			for m in tp.machines {
 				key := machine_key(d, pi, m.id)
-				o, ok := parse_owned(m, pi)
+				o, ok := listed_owned(d, v, m, pi)
 				if !ok || key in v.destroyed {
 					continue
 				}
@@ -265,11 +268,11 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 					seconds  = job_age(o, time.time_to_unix(now)),
 					job_id   = o.job_id,
 					handle   = strings.clone(o.handle, a),
-					waiting  = !o.warm && o.handle in waiting,
+					waiting  = !o.warm && !o.kept && o.handle in waiting,
 					repo     = strings.clone(d.repo_names[o.repo_id], a),
 				}
 				switch {
-				case !o.warm && o.handle in d.launching:
+				case !o.warm && !o.kept && o.handle in d.launching:
 					mv.state = .Starting
 					shown[o.handle] = true
 				case key in claimed: // a warm machine a job has just taken
@@ -282,6 +285,9 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 				case key in d.filling_vms:
 					mv.state = .Warming
 					warming[o.pool] += 1
+				case o.kept:
+					mv.state = .Kept
+					mv.seconds = max(0, o.until - time.time_to_unix(now))
 				case o.status != "running":
 					mv.state = .Stopped
 				case o.warm:
@@ -337,7 +343,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 			case j.key in d.backoff:
 				state = .Retrying
 				why = d.backoff[j.key].err
-			case has_machine(v, j.key):
+			case has_machine(d, v, j.key):
 				state = .Starting // delivered; its runner has yet to take the job
 			case len(could) == 0 && v.jobs_known: // else the list of a scope with such a pool may be missing
 				state = .Unserved
@@ -365,6 +371,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 		case .Running: p.jobs += 1
 		case .Starting, .Warming: p.starting += 1
 		case .Warm: p.warm += 1
+		case .Kept: p.kept += 1
 		case .Stopped:
 		}
 	}
@@ -480,11 +487,11 @@ making :: proc(d: ^Daemon, pool: string, state: Machine_State) -> Machine_View {
 	return m
 }
 
-// has_machine: whether a listed machine has this job.
-has_machine :: proc(v: ^Tick_View, handle: string) -> bool {
+// has_machine: whether a listed machine has this job. A kept one does not, once that is settled.
+has_machine :: proc(d: ^Daemon, v: ^Tick_View, handle: string) -> bool {
 	for tp, pi in v.providers {
 		for m in tp.machines {
-			if o, ok := parse_owned(m, pi); ok && !o.warm && o.handle == handle {
+			if o, ok := listed_owned(d, v, m, pi); ok && !o.warm && o.handle == handle && (!o.kept || owned_key(d, o) in v.leaving) {
 				return true
 			}
 		}

@@ -608,6 +608,33 @@ test_config_warm :: proc(t: ^testing.T) {
 
 	_, err = config_load(strings.concatenate({base, "[pool.a]\nlabels = a\ntemplates = pve:9100\nmax = 1\nwarm = 2\n"}, context.temp_allocator), getenv, context.temp_allocator)
 	testing.expect(t, strings.contains(err, "may not exceed max"), err)
+
+	testing.expect_value(t, cfg.pools[0].keep_failed, 0)
+	keep :: proc(t: ^testing.T, base, more: string, getenv: proc(key: string) -> string) -> (Config, string) {
+		return config_load(strings.concatenate({base, "[pool.a]\nlabels = a\ntemplates = pve:9100\n", more}, context.temp_allocator), getenv, context.temp_allocator)
+	}
+	cfg, err = keep(t, base, "max = 2\nkeep_failed = 1800\n", getenv)
+	testing.expect(t, err == "" && cfg.pools[0].keep_failed == 1800, err)
+	_, err = keep(t, base, "max = 1\nkeep_failed = 1800\n", getenv)
+	testing.expect(t, strings.contains(err, "max = 2 or more"), err)
+	_, err = keep(t, base, "max = 2\nkeep_failed = 30\n", getenv)
+	testing.expect(t, strings.contains(err, "at least 60"), err)
+	_, err = config_load(strings.concatenate({base, "[provider.pod]\ntype = podman\nurl = unix:///run/p.sock\n[pool.a]\nprovider = pod\nrepos = a/b\nlabels = a\ntemplates = localhost/x\nmax = 2\nkeep_failed = 1800\n"}, context.temp_allocator), getenv, context.temp_allocator)
+	testing.expect(t, strings.contains(err, "can't keep a machine"), err)
+}
+
+@(test)
+test_kept_tags :: proc(t: ^testing.T) {
+	m := Machine{id = "121", node = "pve1", status = "running", tags = kept_tags("lin", "ABC-1", 11, 5, "9100", 1_797_475_076)}
+	testing.expect_value(t, m.tags, "orcjo-kept;p-lin;h-abc-1;j-11;rp-5;t-9100;k-1797475076")
+	o, ok := parse_owned(m)
+	testing.expect(t, ok && o.kept && !o.warm && o.pool == "lin" && o.handle == "abc-1" && o.until == 1_797_475_076 && o.runner_id == 0 && o.job_id == 11 && o.repo_id == 5 && o.template == "9100")
+	m.tags = "orcjo-job;orcjo-kept;p-lin;h-a"
+	o, ok = parse_owned(m)
+	testing.expect(t, ok && !o.kept && !o.warm)
+	m.tags = "orcjo-warm;p-lin;t-9100"
+	o, ok = parse_owned(m)
+	testing.expect(t, ok && !o.kept && o.warm)
 }
 
 @(test)

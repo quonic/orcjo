@@ -83,6 +83,7 @@ pool_fields := []Config_Field {
 	{key = "assign_timeout", title = "Pick-up timeout", default = "600", help = "Seconds the runner may take to pick up its job."},
 	{key = "max_lifetime", title = "Longest job", default = "10800", help = "Seconds after which a machine is removed, whatever it is doing."},
 	{key = "warm_max_age", title = "Warm machine age", default = "3600", help = "Seconds before an unused warm machine is replaced."},
+	{key = "keep_failed", title = "Keep a failed machine", default = "0", help = "Seconds a machine that failed at its job stays, for you to look at; 0: not at all. One at a time, never past the longest job. It takes one of the places, so the most at once must be 2 or more. Not on Podman."},
 }
 
 // base's choices are the distros OrcJo can build (form_fields).

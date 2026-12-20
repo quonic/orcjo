@@ -235,7 +235,7 @@ problems_now :: proc(d: ^Daemon, v: ^Tick_View) -> []Problem {
 		now := time.now()
 		for j in v.jobs {
 			since, seen := d.first_seen[j.key]
-			if !seen || time.diff(since, now) < limit || launching[j.key] || has_machine(v, j.key) {
+			if !seen || time.diff(since, now) < limit || launching[j.key] || has_machine(d, v, j.key) {
 				continue
 			}
 			if len(find_pools(d.cfg.pools, j.scopes[:], j.runs_on, nil)) == 0 {

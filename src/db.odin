@@ -155,6 +155,8 @@ migrations := [?]cstring {
 	) STRICT;
 	CREATE INDEX machine_logs_handle ON machine_logs(handle);
 	CREATE INDEX machine_logs_at ON machine_logs(at);`,
+	// Until when the machine is kept (keep.odin); 0: it went at once.
+	`ALTER TABLE machine_logs ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date: the web interface's, or

@@ -28,6 +28,7 @@ Machine_Log :: struct {
 	why:                         string, // what was wrong with the machine
 	text:                        string,
 	err:                         string,
+	kept:                        i64, // until when the machine is kept (unix time), or 0 (keep.odin)
 }
 
 // What the logs procedure of a provider with VMs runs in them. The output must stay small (see
@@ -48,14 +49,17 @@ machine_log_command :: proc(kind: Os_Kind) -> []string {
 // machine_log_result puts what a guest agent's command came to into the result of a logs procedure.
 machine_log_result :: proc(p: ^Provider, node, id, output: string, ran: bool, err: string) -> (text, failed: string) {
 	out := output
-	st, serr := p.type.status(p, node, id)
-	switch {
-	case err != "": return "", err
-	case ran:
+	if err != "" {
+		return "", err
+	}
+	if ran {
 		if len(out) > MACHINE_LOG_CUT {
 			_, _, out = strings.partition(out, "\n") // half a line may be half a key
 		}
 		return out, ""
+	}
+	st, serr := p.type.status(p, node, id)
+	switch {
 	case serr == "" && st.status == "stopped": return "", "it is off"
 	case p.type.agent_ping(p, node, id): return "", "the guest agent answers, but did not take the command (on Proxmox, OrcJo's token needs VM.GuestAgent.Unrestricted for it)"
 	}
@@ -89,7 +93,7 @@ machine_log_clean :: proc(text: string, secret := "", allocator := context.temp_
 		case:
 			r, n := utf8.decode_rune(text[i:])
 			// Not the controls that Unicode adds, nor what turns the direction of a line around.
-			if r != utf8.RUNE_ERROR && r > 0x9f && !(r >= 0x200b && r <= 0x200f) && !(r >= 0x2028 && r <= 0x202e) && !(r >= 0x2060 && r <= 0x206f) && r != 0xfeff {
+			if r != utf8.RUNE_ERROR && r > 0x9f && r != 0x061c && r < 0xe0000 && !(r >= 0x200b && r <= 0x200f) && !(r >= 0x2028 && r <= 0x202e) && !(r >= 0x2060 && r <= 0x206f) && r != 0xfeff {
 				strings.write_rune(&b, r)
 			}
 			i += n
@@ -133,25 +137,33 @@ hex_digit :: proc(c: u8) -> bool {
 	return false
 }
 
-// machine_log_take reads the last words of a machine into the history. Any thread but the main one:
-// it may take a while. silent: the machine is known not to answer, so that there is no log says nothing.
-machine_log_take :: proc(d: ^Daemon, pool: Pool, node, id, handle, why: string, secret := "", silent := false) {
+// machine_log_read asks a machine for its last words. Any thread but the main one: it may take a while.
+// The result is temp-allocated. why: what is wrong with the machine.
+machine_log_read :: proc(d: ^Daemon, pool: Pool, node, id, handle, why: string, secret := "") -> Machine_Log {
 	pr := &d.cfg.providers[pool.provider]
+	m := Machine_Log{handle = handle, pool = pool.name, machine = fmt.tprintf("%s/%s", pr.name, id), node = node, why = why}
 	if d.history == nil || pr.type.logs == nil {
-		return
+		return m
 	}
 	text, err := pr.type.logs(pr, node, id, pool.os)
-	text = machine_log_clean(text, secret)
-	if err != "" {
-		log.debugf("vm %s/%s: what it wrote: %s", pr.name, id, err)
+	m.text, m.err = machine_log_clean(text, secret), machine_log_clean(err, secret)
+	if m.err != "" {
+		log.debugf("vm %s: what it wrote: %s", m.machine, m.err)
 	}
-	if text == "" && silent {
-		return
+	if m.text == "" && m.err == "" {
+		m.err = "it wrote nothing"
 	}
-	if text == "" && err == "" {
-		err = "it wrote nothing"
+	return m
+}
+
+// machine_log_keep puts last words into the history. silent: the machine is known not to answer, so
+// that there is no log says nothing. kept: until when the machine is kept, or 0 (keep.odin).
+machine_log_keep :: proc(d: ^Daemon, words: Machine_Log, silent := false, kept: i64 = 0) {
+	m := words
+	m.kept = kept
+	if kept != 0 || m.text != "" || (m.err != "" && !silent) {
+		record(d, m)
 	}
-	record(d, Machine_Log{handle = handle, pool = pool.name, machine = fmt.tprintf("%s/%s", pr.name, id), node = node, why = why, text = text, err = machine_log_clean(err, secret)})
 }
 
 // ---- machines that the main loop gives up on ----
@@ -173,45 +185,88 @@ Farewell :: struct {
 	kind:   End_Kind,
 	reason: string, // heap
 	scope:  string, // the config's
+	at:     time.Time, // when the main loop gave up on it
 }
 
-// machine_farewell reads a machine's last words and then removes it, in a thread of its own. Until
-// that is done, the machine's key is in d.leaving.
-machine_farewell :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope: string) {
+// machine_farewell reads a machine's last words and then removes it, or keeps it for a look, in a
+// thread of its own. Until that is done, the machine's key is in d.leaving. Returns false if there is
+// no thread to be had: then nothing has happened.
+machine_farewell :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope: string) -> bool {
 	{
 		sync.guard(&d.mu)
 		key_put(&d.leaving, owned_key(d, o), true)
 	}
 	a := new(Farewell)
-	a^ = {d = d, vm = o, kind = kind, reason = strings.clone(reason), scope = scope}
+	a^ = {d = d, vm = o, kind = kind, reason = strings.clone(reason), scope = scope, at = time.now()}
 	a.vm.id, a.vm.node, a.vm.pool = strings.clone(o.id), strings.clone(o.node), strings.clone(o.pool)
 	a.vm.handle, a.vm.status, a.vm.template = strings.clone(o.handle), strings.clone(o.status), strings.clone(o.template)
-	thread.create_and_start_with_poly_data(a, proc(a: ^Farewell) {
+	t := thread.create_and_start_with_poly_data(a, proc(a: ^Farewell) {
 		context.logger = g_logger
-		d, o := a.d, a.vm
-		if p, known := pool_by_name(d.cfg.pools, o.pool); known && p.provider == o.provider {
-			machine_log_take(d, p^, o.node, o.id, o.handle, a.reason)
-		}
-		remove_job_vm(d, o, a.kind, a.reason, a.scope)
-		{
-			sync.guard(&d.mu)
-			key_drop(&d.leaving, owned_key(d, o))
-		}
-		for s in ([?]string{o.id, o.node, o.pool, o.handle, o.status, o.template, a.reason}) {
-			delete(s)
-		}
-		free(a)
+		farewell(a)
+		farewell_done(a)
 		free_all(context.temp_allocator)
 	}, self_cleanup = true)
+	if t == nil {
+		farewell_done(a)
+		return false
+	}
+	return true
 }
 
-// remove_job_vm destroys a job's machine and deletes its runner. Any thread.
-remove_job_vm :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope: string) {
+@(private = "file")
+farewell :: proc(a: ^Farewell) {
+	d, o := a.d, a.vm
+	p, known := pool_by_name(d.cfg.pools, o.pool)
+	if !known || p.provider != o.provider {
+		remove_job_vm(d, o, a.kind, a.reason, a.scope)
+		return
+	}
+	words := machine_log_read(d, p^, o.node, o.id, o.handle, a.reason)
+	// That may have taken a while, in which its runner may have taken the job after all.
+	if o.status == "running" && o.runner_id != 0 {
+		if r, found, err := fj_get_runner(d.fj, a.scope, o.runner_id); err == "" && found && r.status == "active" {
+			log.infof("vm %s: its runner works now, so it stays", owned_key(d, o))
+			return
+		}
+	}
+	// How old it is at least: what the list said, and the time since. One that is off says nothing, but
+	// while its job waited for its runner it was no older than assign_timeout.
+	age := job_age(o, time.time_to_unix(a.at))
+	if o.status != "running" && o.assigned == 0 {
+		age = i64(p.assign_timeout)
+	}
+	kept := machine_keep(d, p^, o, age + i64(time.duration_seconds(time.since(a.at))))
+	machine_log_keep(d, words, kept = kept)
+	if kept != 0 {
+		record(d, Ended{vm = o, kind = a.kind, reason = a.reason})
+	} else if !remove_job_vm(d, o, a.kind, a.reason, a.scope) {
+		// The main loop tries again, but has heard its last words.
+		sync.guard(&d.mu)
+		key_put(&d.heard, owned_key(d, o), o.runner_id)
+	}
+}
+
+@(private = "file")
+farewell_done :: proc(a: ^Farewell) {
+	{
+		sync.guard(&a.d.mu)
+		key_drop(&a.d.leaving, owned_key(a.d, a.vm))
+	}
+	for s in ([?]string{a.vm.id, a.vm.node, a.vm.pool, a.vm.handle, a.vm.status, a.vm.template, a.reason}) {
+		delete(s)
+	}
+	free(a)
+}
+
+// remove_job_vm destroys a job's machine and deletes its runner. Any thread. Returns false if the
+// machine is still there.
+remove_job_vm :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope: string) -> (gone: bool) {
 	record(d, Ended{vm = o, kind = kind, reason = reason})
-	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
+	gone = destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
 	if o.runner_id != 0 {
 		if err := fj_delete_runner(d.fj, scope, o.runner_id); err != "" {
 			log.warnf("deleting runner %d: %s", o.runner_id, err)
 		}
 	}
+	return
 }

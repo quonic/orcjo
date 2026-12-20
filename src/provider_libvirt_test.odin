@@ -274,6 +274,21 @@ test_run_command :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_libvirt_set_tags :: proc(t: ^testing.T) {
+	p := lv_test_provider({}, {})
+	testing.expect_value(t, lv_set_tags(&p, "", "a", "x;y", "why"), "")
+	testing.expect(t, strings.contains(lv_seen[0], "--live --config") && strings.contains(lv_seen[1], "desc a --live --config"))
+	// One that is off has no live definition.
+	off := Lv_Reply{errors = "error: Requested operation is not valid: domain is not running", code = 1}
+	p = lv_test_provider(off, {}, {})
+	testing.expect_value(t, lv_set_tags(&p, "", "a", "x;y", "why"), "")
+	testing.expect_value(t, len(lv_seen), 3)
+	testing.expect(t, strings.contains(lv_seen[1], "x;y") && !strings.contains(lv_seen[1], "--live") && !strings.contains(lv_seen[2], "--live"), lv_seen[1])
+	p = lv_test_provider({errors = "error: no domain", code = 1})
+	testing.expect(t, strings.contains(lv_set_tags(&p, "", "a", "x", "why"), "no domain"))
+}
+
+@(test)
 test_libvirt_logs :: proc(t: ^testing.T) {
 	running, off := Lv_Reply{out = "<domain type='kvm' id='3'>\n  <name>a</name>\n</domain>\n"}, Lv_Reply{out = "<domain type='kvm'>\n  <name>a</name>\n</domain>\n"}
 	p := lv_test_provider({out = `{"return":{"pid":7}}`}, {out = `{"return":{"exited":true,"exitcode":0,"out-data":"b25lCnR3bwo="}}`}, running)
