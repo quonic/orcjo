@@ -1287,7 +1287,16 @@ test_daemon_writes_builds :: proc(t: ^testing.T) {
 		sync.guard(&d.shared.mu)
 		build_ask(d.shared, "lin", "fk", "", "jo <i>")
 	}
-	tick(d)
+	// The build's thread writes its output when it gets to it, and the tick after that stores it.
+	for since := time.now(); time.since(since) < 10 * time.Second; {
+		tick(d)
+		if list, _ := builds_recent(db, 1); len(list) == 1 {
+			if _, output, _, _ := build_find(db, list[0].handle); strings.contains(output, "output <b>") {
+				break
+			}
+		}
+		time.sleep(time.Millisecond)
+	}
 	tick(d)
 	list, lerr := builds_recent(db, 10)
 	testing.expect_value(t, lerr, "")
