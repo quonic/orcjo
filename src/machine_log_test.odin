@@ -13,7 +13,7 @@ test_machine_log_clean :: proc(t: ^testing.T) {
 		{"\x1b[31", ""},
 		{"a\x00b\x07c\x7f", "abc"},
 		{"caf\u00e9 \u2713", "caf\u00e9 \u2713"},
-		{"a\u202eb\u200bc\ufeffd\u0085e\u2066f", "abcdef"},
+		{"a\u202eb\u200bc\ufeffd\u0085e\u2066\u061c\U000e0041f", "abcdef"},
 		{"a\xffb\xc3", "ab"},
 		{"deadbeef 1234", "deadbeef 1234"},
 		{"token 0123456789abcdef0123456789abcdef.", "token \u2026."},

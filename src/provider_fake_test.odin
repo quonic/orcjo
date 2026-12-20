@@ -22,7 +22,7 @@ fake_provider_type := Provider_Type {
 	list            = fake_list,
 	new_id          = fake_new_id,
 	create          = fake_create,
-	start           = proc(p: ^Provider, node, id: string) -> string {return fake_set_status(p, id, "running")},
+	start           = proc(p: ^Provider, node, id: string) -> string {return "fake: start failed" if fake_of(p).fail_start else fake_set_status(p, id, "running")},
 	stop            = proc(p: ^Provider, node, id: string) -> string {return fake_set_status(p, id, "stopped")},
 	destroy         = fake_destroy,
 	status          = fake_status,
@@ -51,7 +51,7 @@ Fake_Provider :: struct {
 	next:     int,
 	machines: [dynamic]Fake_Machine,
 	creates:  int,
-	fail_list, fail_create: bool,
+	fail_list, fail_create, fail_start: bool,
 	builds:     int,
 	fail_build: bool,
 	hold_build: bool, // a build waits while this is set (atomic)
@@ -61,6 +61,8 @@ Fake_Provider :: struct {
 	fail_write:  string, // the path of a file that can't be written
 	last_words:  string, // what every machine wrote
 	fail_tags:   bool,
+	fail_destroy: bool,
+	logs_err:    string,
 	old_tags:    string, // of the first machine, if the list lags behind
 	hold_logs:   bool, // reading that waits while this is set (atomic)
 	logs_read:   int,
@@ -142,7 +144,7 @@ fake_destroy :: proc(p: ^Provider, node, id: string) -> string {
 	f := fake_of(p)
 	sync.guard(&f.mu)
 	i := fake_find(f, id)
-	if i < 0 {
+	if i < 0 || f.fail_destroy {
 		return "fake: no such machine"
 	}
 	ordered_remove(&f.machines, i)
@@ -197,7 +199,7 @@ fake_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (string, str
 	if fake_find(f, id) < 0 {
 		return "", "fake: no such machine" // too late
 	}
-	return strings.clone(f.last_words, context.temp_allocator), "" if f.last_words != "" else "fake: no answer"
+	return strings.clone(f.last_words, context.temp_allocator), "" if f.last_words != "" else f.logs_err if f.logs_err != "" else "fake: no answer"
 }
 
 // fake_build makes a machine with the build's tags, and a template of it when the test lets it.
@@ -1264,6 +1266,7 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 	tick(d)
 	testing.expect_value(t, len(f.machines), 1)
 	d.cfg.pools[0].assign_timeout = 0 // the fake's machines are 1 second old
+	append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "ABC-2", runs_on = {"linux"}, status = "waiting"}) // it would like the place
 	sync.atomic_store(&f.hold_logs, true)
 	for _ in 0 ..< 3 {
 		run_tick(d)
@@ -1272,15 +1275,54 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.leaving), 1)
 	testing.expect_value(t, len(f.machines), 1)
 	testing.expect_value(t, f.creates, 2)
-	testing.expect(t, !restart_due(d))
+	pop(&fj_fake.jobs)
+	d.shared = shared_make(d.cfg)
+	d.shared.restart_at = time.time_add(time.now(), -2 * time.Second)
+	testing.expect(t, !restart_due(d), "a restart waits for it")
+	f.logs_err = "no: 0123456789abcdef0123456789abcdef"
 	sync.atomic_store(&f.hold_logs, false)
 	wait_for_launches(d)
+	testing.expect(t, restart_due(d))
+	d.shared.restart_at = {}
 	testing.expect_value(t, len(d.leaving), 0)
 	testing.expect_value(t, len(f.machines), 0)
 	testing.expect_value(t, f.logs_read, 2)
 	tick(d) // launches it again
 	why, text, failed = kept(t, db, 2)
-	testing.expect(t, strings.contains(why, "not taken") && text == "" && failed == "fake: no answer", failed)
+	testing.expect(t, strings.contains(why, "not taken") && text == "" && failed == "no: …", failed)
+
+	// Its runner takes the job while its words are read: it stays.
+	sync.atomic_store(&f.hold_logs, true)
+	run_tick(d)
+	free_all(context.temp_allocator)
+	testing.expect_value(t, len(d.leaving), 1)
+	testing.expect_value(t, len(fj_fake.runners), 1)
+	sync.mutex_lock(&fj_fake.mu)
+	fj_fake.runners[0].status = "active"
+	sync.mutex_unlock(&fj_fake.mu)
+	d.cfg.pools[0].assign_timeout = 600
+	sync.atomic_store(&f.hold_logs, false)
+	wait_for_launches(d)
+	testing.expect(t, len(f.machines) == 1 && len(d.leaving) == 0 && len(fj_fake.runners) == 1)
+	tick(d)
+	kept(t, db, 2)
+
+	// It can't be destroyed at first: that is tried again, but its words are heard once.
+	d.cfg.pools[0].assign_timeout = 0
+	fj_fake.runners[0].status = "idle"
+	f.fail_destroy = true
+	read := f.logs_read
+	for _ in 0 ..< 3 {
+		quiet_tick(d)
+	}
+	testing.expect(t, len(f.machines) == 1 && f.logs_read == read + 1)
+	kept(t, db, 3)
+	f.fail_destroy = false
+	d.cfg.pools[0].assign_timeout = 600
+	f.machines[0].status = "stopped"
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(d.heard), 0)
 
 	// One that switches itself off without its job. Only the newest logs of a job stay.
 	d.cfg.pools[0].assign_timeout = 600
@@ -1299,12 +1341,37 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 	clear(&fj_fake.jobs)
 	fj_fake.done[11] = Fj_Job{id = 11, status = "success"}
 	f.machines[0].status = "stopped"
-	read := f.logs_read
+	read = f.logs_read
 	tick(d)
 	tick(d)
 	testing.expect_value(t, len(f.machines), 0)
 	testing.expect_value(t, f.logs_read, read)
 	kept(t, db, MACHINE_LOGS_PER_JOB)
+
+	// Nor has one that never ran, and that an agent did not answer is said already.
+	_, err = db_run(db, "DELETE FROM machine_logs")
+	testing.expect_value(t, err, "")
+	append(&fj_fake.jobs, Fj_Job{id = 13, repo_id = 5, handle = "ABC-3", runs_on = {"linux"}, status = "waiting"})
+	f.fail_start = true
+	quiet_tick(d)
+	testing.expect_value(t, f.logs_read, read)
+	f.fail_start, f.last_words, f.mute = false, "", true
+	d.cfg.pools[0].boot_timeout = 0
+	{
+		k, b := delete_key(&d.backoff, "abc-3")
+		delete(k)
+		delete(b.err)
+	}
+	quiet_tick(d)
+	testing.expect_value(t, f.logs_read, read + 1)
+	clear(&fj_fake.jobs)
+	tick(d)
+	kept(t, db, 0)
+	f.last_words = "a container has a log all the same"
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
+	quiet_tick(d)
+	tick(d)
+	kept(t, db, 1)
 
 	testing.expect_value(t, history_prune(db, time.time_to_unix(time.now()) + 10), "")
 	kept(t, db, 0)

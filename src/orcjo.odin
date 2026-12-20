@@ -67,6 +67,7 @@ Daemon :: struct {
 	notifier:      ^Notifier, // tells people what needs attention; nil if it is off
 	pool_failures: map[string]int, // pool -> launches and warm machines that failed since the last one that worked (guarded by mu; keys are pool names)
 	leaving:       map[string]bool, // keys of job VMs whose last words are read before they go (guarded by mu; keys heap-owned); see machine_farewell
+	heard:         map[string]bool, // keys of job VMs whose last words were read, but that could not be destroyed (guarded by mu; keys heap-owned)
 	kept:          map[string]Kept, // by machine key: failed machines that are kept for a look (guarded by mu; keys heap-owned); see keep.odin
 	// Template builds (builds.odin).
 	builds:          [dynamic]^Build, // the ones that run (guarded by mu)
@@ -324,6 +325,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.pool_failed = make(map[string]time.Time)
 	d.pool_failures = make(map[string]int)
 	d.leaving = make(map[string]bool)
+	d.heard = make(map[string]bool)
 	d.kept = make(map[string]Kept)
 	d.build_failed = make(map[string]Build_Failure)
 	d.build_leftovers = make(map[string]bool)
@@ -497,6 +499,10 @@ run_tick :: proc(d: ^Daemon) {
 		forget_gone(&d.gone_since, live)
 		forget_gone(&d.warm_ready, live)
 		forget_kept(d, live)
+		{
+			sync.guard(&d.mu)
+			forget_gone(&d.heard, live)
+		}
 		gone := make([dynamic]string, 0, 4, context.temp_allocator)
 		for k, t in d.handed_out {
 			if k not_in live || time.since(t) >= HANDED_OUT_HOLD {
@@ -648,8 +654,12 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 	key_drop(&d.idle_since, key)
 	key_drop(&d.gone_since, key)
 	if known && machine_log_wanted(kind, listed[o.handle] == "waiting") && (p.keep_failed > 0 || (d.history != nil && d.cfg.providers[o.provider].type.logs != nil)) {
-		machine_farewell(d, o, kind, reason, scope)
-		return false
+		sync.mutex_lock(&d.mu)
+		heard := d.heard[key]
+		sync.mutex_unlock(&d.mu)
+		if !heard && machine_farewell(d, o, kind, reason, scope) {
+			return false
+		}
 	}
 	remove_job_vm(d, o, kind, reason, scope)
 	d.view.destroyed[key] = true
@@ -701,7 +711,7 @@ repo_name :: proc(d: ^Daemon, id: i64) -> (name: string, err: string) {
 	return
 }
 
-destroy_vm :: proc(d: ^Daemon, provider: int, node, id: string, running: bool) {
+destroy_vm :: proc(d: ^Daemon, provider: int, node, id: string, running: bool) -> (gone: bool) {
 	pr := &d.cfg.providers[provider]
 	if running {
 		if err := pr.type.stop(pr, node, id); err != "" {
@@ -710,7 +720,9 @@ destroy_vm :: proc(d: ^Daemon, provider: int, node, id: string, running: bool) {
 	}
 	if err := pr.type.destroy(pr, node, id); err != "" {
 		log.errorf("vm %s/%s: destroy: %s", pr.name, id, err)
+		return false
 	}
+	return true
 }
 
 // tend_warm destroys warm VMs that are stopped, stale, unhealthy or above their pool's warm
@@ -1208,8 +1220,9 @@ launch :: proc(a: ^Launch_Args) {
 				#partial switch stage {
 				case .Agent, .Token, .Job:
 					o := Owned_Vm{provider = pool.provider, id = id, node = a.tpl.node, pool = pool.name, handle = a.handle, runner_id = runner.id, job_id = a.job_id, repo_id = a.repo_id, template = a.tpl.id}
+					words := machine_log_read(d, pool, a.tpl.node, id, a.handle, err, runner.token)
 					kept = machine_keep(d, pool, o, i64(elapsed(t0)))
-					machine_log_take(d, pool, a.tpl.node, id, a.handle, err, runner.token, silent = stage == .Agent, kept = kept)
+					machine_log_keep(d, words, silent = stage == .Agent, kept = kept)
 				}
 				if kept == 0 {
 					destroy_vm(d, pool.provider, a.tpl.node, id, true)
