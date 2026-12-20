@@ -137,9 +137,10 @@ tend_kept :: proc(d: ^Daemon, machines: []Owned_Vm, claimed, filling_vms: map[st
 			continue
 		}
 		log.infof("kept vm %s (pool %s): %s; destroying", key, o.pool, reason)
-		destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
+		if destroy_vm(d, o.provider, o.node, o.id, o.status == "running") {
+			key_put(&d.kept_gone, key, time.now())
+		}
 		d.view.destroyed[key] = true
-		key_put(&d.kept_gone, key, time.now())
 		sync.guard(&d.mu)
 		kept_drop(d, key)
 	}

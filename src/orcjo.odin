@@ -839,8 +839,12 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 				destroy_warm(d, pop(&list), "the pool is paused")
 			}
 		}
+		off := false // the pool has a warm count, but not at this hour
+		for q, i in d.cfg.pools {
+			off |= q.name == pool && q.warm > 0 && i < len(d.view.warm_off) && d.view.warm_off[i]
+		}
 		for len(list) > p.warm {
-			destroy_warm(d, pop(&list), fmt.tprintf("above the pool's warm count (%d)", p.warm) if p.warm > 0 || len(p.warm_hours) == 0 else "outside the pool's warm_hours")
+			destroy_warm(d, pop(&list), "outside the pool's warm_hours" if off else fmt.tprintf("above the pool's warm count (%d)", p.warm))
 		}
 		in_use[pool] += len(list)
 	}

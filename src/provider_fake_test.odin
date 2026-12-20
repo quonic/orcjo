@@ -1277,15 +1277,21 @@ test_daemon_repo_max :: proc(t: ^testing.T) {
 	tick(d)
 	testing.expect_value(t, handles(f), "q-1 q-2 q-3 q-9")
 
-	// A launch in flight counts too.
+	// Launches in flight count too: this repository has no machine yet, but two on the way.
 	d.view.repo_use = nil
 	d.cfg.pools[0].max, d.cfg.pools[0].warm = 10, 0
-	d.launching[strings.clone("q-8")] = Launch{pool = "lin", repo_id = 6}
-	append(&fj_fake.jobs, Fj_Job{id = 31, repo_id = 6, handle = "q-7", runs_on = {"linux"}, status = "waiting"})
+	for handle in ([]string{"q-7", "q-8"}) {
+		d.launching[strings.clone(handle)] = Launch{pool = "lin", repo_id = 7}
+	}
+	append(&fj_fake.jobs, Fj_Job{id = 31, repo_id = 7, handle = "q-6", runs_on = {"linux"}, status = "waiting"})
 	run_tick(d)
 	free_all(context.temp_allocator)
-	testing.expect_value(t, handles(f), "q-1 q-2 q-3 q-9")
+	delete_key(&d.launching, "q-7")
 	delete_key(&d.launching, "q-8")
+	wait_for_launches(d)
+	testing.expect_value(t, handles(f), "q-1 q-2 q-3 q-9")
+	tick(d)
+	testing.expect_value(t, handles(f), "q-1 q-2 q-3 q-6 q-9")
 }
 
 // What a machine that failed wrote last goes into the history before the machine goes.
@@ -2014,7 +2020,10 @@ test_daemon_kept_while_leaving :: proc(t: ^testing.T) {
 	key_put(&d.leaving, "fk/m1", true)
 	run_tick(d)
 	free_all(context.temp_allocator)
-	testing.expect_value(t, f.creates, 0) // no place
+	{
+		sync.guard(&d.mu)
+		testing.expect_value(t, f.creates + len(d.launching), 0) // no place
+	}
 	d.cfg.pools[0].max = 3
 	run_tick(d)
 	key_drop(&d.leaving, "fk/m1")

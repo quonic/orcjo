@@ -28,6 +28,7 @@ Win_Fake :: struct {
 	keys_refused:    bool,
 	missed_starts:   int, // how often the VM starts and no key press meets the prompt
 	resets:          int,
+	no_disk_stats:   bool, // the provider does not say what a VM has written
 	update_restarts: int, // rounds of Windows Update that end with a restart
 	sysprep_fails:   bool,
 	setup_asks:      int,
@@ -108,7 +109,6 @@ cut_prefix :: proc(s, prefix: string) -> (rest: string, ok: bool) {
 	return s, false
 }
 
-@(private = "file")
 unescape :: proc(s: string) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	for i := 0; i < len(s); i += 1 {
@@ -348,7 +348,8 @@ win_pve :: proc(req: Http_Request) -> (Http_Response, string) {
 		answer, _ := json.marshal(Status{{1, wf.results[pid].code, wf.results[pid].out}}, allocator = context.temp_allocator)
 		return reply(string(answer))
 	case strings.has_suffix(path, "/status/current"):
-		return reply(fmt.tprintf(`{{"data":{{"status":"%s","diskwrite":%d}}}}`, "stopped" if wf.off else "running", win_written()))
+		written := "" if wf.no_disk_stats else fmt.tprintf(`,"diskwrite":%d`, win_written())
+		return reply(fmt.tprintf(`{{"data":{{"status":"%s"%s}}}}`, "stopped" if wf.off else "running", written))
 	case strings.has_suffix(path, "/status/reset"):
 		wf.resets += 1
 		return reply(`{"data":"UPID:pve3:0001:qmreset"}`)
@@ -491,6 +492,13 @@ test_pve_windows_build_fails :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(err, "the Windows installer did not start in 3 tries"), err)
 	testing.expect(t, presses() == 3 * WIN_KEY_PRESSES && wf.resets == 2)
 	win_call(t, "DELETE nodes/pve3/qemu/9301?")
+
+	// Where nobody says what is written, the build goes on as if all were well.
+	p, b = win_pve_make()
+	wf.missed_starts, wf.no_disk_stats = 100, true
+	_, err = pve_build(&p, &b)
+	testing.expect_value(t, err, "")
+	testing.expect(t, presses() == WIN_KEY_PRESSES && wf.resets == 0)
 
 	// Sysprep that comes back has failed: no template, and the log has what it said.
 	p, b = win_pve_make()

@@ -58,7 +58,7 @@ Pve_Task_Status :: struct {
 Pve_Vm_Status :: struct {
 	status:    string,
 	uptime:    i64,
-	diskwrite: i64, // bytes since it started
+	diskwrite: Maybe(i64), // bytes since it started
 }
 
 pve_make :: proc(urls: []string, token_id, token_secret: string, resolve: []string, allocator := context.allocator) -> Pve {
@@ -535,9 +535,9 @@ pve_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: s
 // ---- orcjo --check ----
 
 // What OrcJo's token needs, see docs/providers.md.
-@(private = "file", rodata)
+@(rodata)
 PVE_JOB_RIGHTS := [?]string{"VM.Allocate", "VM.Audit", "VM.Clone", "VM.Config.Options", "VM.PowerMgmt", "VM.GuestAgent.Audit", "VM.GuestAgent.FileWrite"}
-@(private = "file", rodata)
+@(rodata)
 PVE_BUILD_RIGHTS := [?]string{"VM.Config.Disk", "VM.Config.CDROM", "VM.Config.CPU", "VM.Config.Memory", "VM.Config.Network", "VM.Config.HWType", "VM.Config.Cloudinit", "VM.GuestAgent.Unrestricted"}
 
 // pve_missing lists the rights that the token does not have on a path.
@@ -581,7 +581,8 @@ pve_check :: proc(p: ^Provider, defs: []Definition, c: ^Checks) {
 		poolid: string,
 	}
 	have: Pool
-	if err := pve_call(pp.api, "GET", fmt.tprintf("pools/%s", url_escape_string(pp.pool)), &have); err != "" {
+	// HTTP 403: the token may not read it (Pool.Audit), which no job needs. Its rights there say enough.
+	if err := pve_call(pp.api, "GET", fmt.tprintf("pools/%s", url_escape_string(pp.pool)), &have); err != "" && !strings.contains(err, "HTTP 403") {
 		check_note(c, .Failed, what, "the resource pool %s can't be read: %s. Make it, or change `pool`", pp.pool, err)
 		return
 	}

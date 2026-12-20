@@ -274,7 +274,10 @@ builds_running :: proc(d: ^Daemon) -> int {
 server_offset :: proc(d: ^Daemon, at: i64) -> i64 {
 	if !d.zone_loaded {
 		d.zone_loaded = true
-		d.zone.region, _ = timezone.region_load("local")
+		loaded: bool
+		if d.zone.region, loaded = timezone.region_load("local"); !loaded {
+			log.warnf("the server's time zone can't be read: warm_hours and the schedules of templates go by UTC")
+		}
 	}
 	return local(d.zone, at) - at
 }

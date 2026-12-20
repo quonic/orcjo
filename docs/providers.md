@@ -488,6 +488,8 @@ whose `data` field holds the state that `open` returned.
 | `build_check(definition)` | Optional. Say what is wrong with a definition for this provider, when the configuration is read. |
 | `remove_template(node, id)` | Optional. Remove a template with its disks. Without it, OrcJo removes no old templates there. |
 | `mark_template(node, id, tags, rejected)` | Optional. Replace the tags of a template, so that `list` returns `tags` for it. They are its old ones with `orcjo-rejected` added or taken away; `rejected` says which, for a platform that can't change tags. Without it, nobody can go back to the template before. |
+| `check(definitions, checks)` | Optional. For `orcjo --check`: note what is wrong with the provider's setup that `list` and `nodes` don't show, such as rights or storages. It must not change anything. |
+| `check_template(template, listed, checks)` | Optional. For `orcjo --check`: say whether machines can be made from a template, and note why not. Without it, a template is good if `list` has it. |
 
 If machines of this type share the host's kernel, set `shared_kernel`. The config then refuses
 pools that don't name the repositories they trust.

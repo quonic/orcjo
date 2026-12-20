@@ -21,8 +21,8 @@ when you run OrcJo, and what is the project's.
 
 A [release](https://git.spyingwind.com/quonic/orcjo/releases) has a binary for Linux on x86-64, with
 its checksum. It needs the system's libcurl and SQLite (Debian and Ubuntu: `libcurl4` and
-`libsqlite3-0`) and glibc 2.34 or newer: RHEL 9, Ubuntu 22.04, Debian 12 or later. To install or
-update OrcJo on a server over SSH, from a checkout of the same version:
+`libsqlite3-0`) and glibc 2.34 or newer: RHEL 9, Ubuntu 22.04, Debian 12 or later. On Fedora and RHEL it prints one line about libcurl's "version information"
+when it starts, which means nothing. To install or update OrcJo on a server over SSH, from a checkout of the same version:
 
 ```sh
 RELEASE=v0.1.0 deploy/install.sh USER@HOST orcjo.ini .env
@@ -53,6 +53,17 @@ odin test src            # unit tests
 cp orcjo.example.ini orcjo.ini   # then edit
 ./build/orcjo -c orcjo.ini --env-file .env          # daemon
 ./build/orcjo -c orcjo.ini --env-file .env --once   # one poll, wait for its launches, exit
+```
+
+`--check` goes through the setup and changes nothing, so it can run while OrcJo works. It says what
+is wrong before the first job finds out: the Forgejo token's rights, providers that don't answer,
+templates and storages that are not there, rights the Proxmox token lacks. It ends with exit code 1
+if something is:
+
+```sh
+./build/orcjo -c orcjo.ini --env-file .env --check
+# on a server that deploy/install.sh set up:
+sudo CREDENTIALS_DIRECTORY=/etc/orcjo orcjo -c /var/lib/orcjo/orcjo.ini --env-file /etc/orcjo/orcjo.env --check
 ```
 
 Secrets come from environment variables or files named in the config, never from the config

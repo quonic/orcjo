@@ -561,7 +561,8 @@ pve_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) 
 		written = proc(g: ^Win_Guest) -> (bytes: i64, ok: bool) {
 			vmid, _ := strconv.parse_int(g.id, 10)
 			st, serr := pve_vm_status(pve_of(g.p).api, g.node, vmid)
-			return st.diskwrite, serr == ""
+			bytes, ok = st.diskwrite.?
+			return bytes, ok && serr == ""
 		},
 		reset = proc(g: ^Win_Guest) -> string {
 			return pve_task(pve_of(g.p).api, g.b, g.node, "POST", fmt.tprintf("nodes/%s/qemu/%s/status/reset", g.node, g.id), 2 * time.Minute)
