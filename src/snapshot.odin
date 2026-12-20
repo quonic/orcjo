@@ -415,7 +415,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 }
 
 // template_views lists every template: those the providers list, and those a pool names by id that
-// no provider lists (one without template tags, on a provider that only lists tagged ones).
+// no provider lists as one (on libvirt and Podman, one without template tags).
 @(private = "file")
 template_views :: proc(d: ^Daemon, v: ^Tick_View, a: runtime.Allocator) -> []Template_View {
 	out := make([dynamic]Template_View, 0, 16, a)
@@ -429,7 +429,7 @@ template_views :: proc(d: ^Daemon, v: ^Tick_View, a: runtime.Allocator) -> []Tem
 	}
 	for tp, pi in v.providers {
 		for m in tp.machines {
-			if !m.template {
+			if !m.template || (has_build_tag(m.tags) && !has_template_tag(m.tags)) { // not finished, or still in its test
 				continue
 			}
 			definition, built, _ := parse_template_tags(m.tags)

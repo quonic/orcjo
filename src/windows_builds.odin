@@ -23,6 +23,9 @@ WIN_BUILD_DISK :: 120 // GiB
 WIN_UPDATE_ROUNDS :: 6 // Windows Update is asked again after each restart, at most this often
 WIN_STAGES :: `C:\orcjo-build\orcjo-build.ps1` // build.ps1, where setup.ps1 puts it
 WIN_KEY_PRESSES :: 25 // one a second, at the "Press any key to boot from CD or DVD" prompt
+WIN_BOOT_TRIES :: 3 // how often the VM is started to meet that prompt
+WIN_BOOT_CHECKS :: 48 // one every five seconds: has the installer begun to write to the disk?
+WIN_BOOT_WRITTEN :: 16 << 20 // bytes; the firmware alone writes next to nothing
 
 // Win_Guest: how a Windows build reaches its VM.
 Win_Guest :: struct {
@@ -35,6 +38,11 @@ Win_Guest :: struct {
 	exec:    proc(g: ^Win_Guest, argv: []string, timeout: time.Duration) -> (out: string, code: int, ran: bool, err: string),
 	// stopped: whether the VM is powered off.
 	stopped: proc(g: ^Win_Guest) -> bool,
+	// press presses Enter, written says how much the VM has written to its disks since it started
+	// (ok is false if that is not known now), and reset starts it again at once.
+	press:   proc(g: ^Win_Guest) -> (err: string),
+	written: proc(g: ^Win_Guest) -> (bytes: i64, ok: bool),
+	reset:   proc(g: ^Win_Guest) -> (err: string),
 }
 
 // windows_password makes the Administrator password of a template and of the VMs made from it.
@@ -144,6 +152,51 @@ windows_restart :: proc(g: ^Win_Guest, limit: time.Duration) -> string {
 		}
 		if time.since(asked) > limit {
 			return "Windows did not come back from a restart"
+		}
+	}
+}
+
+// windows_boot_installer gets a VM that was just started past the prompt of the ISO's loader, "Press
+// any key to boot from CD or DVD". It is there for five seconds, at a time that depends on the
+// firmware, and once it is missed the VM stays where it is. So this looks whether the installer
+// writes to the disk, and starts the VM again if it does not.
+windows_boot_installer :: proc(g: ^Win_Guest) -> (err: string) {
+	for try := 1;; try += 1 {
+		pressed := false
+		key_err: string
+		for _ in 0 ..< WIN_KEY_PRESSES {
+			if perr := g.press(g); perr == "" {
+				pressed = true
+			} else {
+				key_err = perr
+			}
+			if !build_wait(g.b, time.Second) {
+				return BUILD_STOPPED
+			}
+		}
+		if !pressed {
+			return fmt.tprintf("could not press a key at the installer's prompt: %s", key_err)
+		}
+		known := false
+		for _ in 0 ..< WIN_BOOT_CHECKS {
+			bytes, ok := g.written(g)
+			if ok && bytes >= WIN_BOOT_WRITTEN {
+				return ""
+			}
+			known |= ok
+			if !build_wait(g.b, 5 * time.Second) {
+				return BUILD_STOPPED
+			}
+		}
+		if !known {
+			return "" // the provider can't say: go on, and wait for Windows
+		}
+		if try == WIN_BOOT_TRIES {
+			return fmt.tprintf("the Windows installer did not start in %d tries: nothing is written to the disk. Is the ISO one to install Windows from?", WIN_BOOT_TRIES)
+		}
+		build_log(g.b, "the installer did not start: it waits for a key for five seconds only. Starting the VM again")
+		if err = g.reset(g); err != "" {
+			return fmt.tprintf("starting the VM again: %s", err)
 		}
 	}
 }
