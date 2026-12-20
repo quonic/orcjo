@@ -81,7 +81,8 @@ time. Nobody can change their own account there, so there is always an administr
 **What a viewer sees** is not limited to what they can see in Forgejo. It is the name of every
 repository and job that OrcJo runs or that waits for its pools, private ones too, who asked for a
 build or paused a pool, the log of each template build, and the last lines that a machine wrote when
-it failed. Give an account only to people who may know all that.
+it failed. Also the names of pools, providers, nodes and templates, and the error messages of Forgejo
+and the providers, which can name hosts of yours. Give an account only to people who may know all that.
 
 If nobody knows an administrator's password any more, see [Lost password](#lost-password).
 

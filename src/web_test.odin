@@ -495,7 +495,8 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, r, "/accounts/edit?name=dev")
 	has(t, request(t, &s, "GET", "/accounts/edit?name=dev", cookie), "Remove this account")
 	has(t, request(t, &s, "GET", "/accounts/edit?name=admin", cookie), "HTTP/1.1 303") // not one's own
-	has(t, post(t, &s, cookie, "/accounts/edit", "name=admin&role=viewer&own=a+long+enough!"), "/accounts") // nor this way
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=admin&role=viewer&own=a+long+enough!"), "change your own account here") // nor this way
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=gone&role=viewer&own=a+long+enough!"), "There is no account gone any more")
 	sign_in :: proc(t: ^testing.T, s: ^Test_Server, name, password: string, loc := #caller_location) -> string {
 		r := request(t, s, "POST", "/login", FORM, fmt.tprintf("name=%s&password=%s", name, password), loc)
 		_, _, rest := strings.partition(r, "orcjo=")
@@ -533,6 +534,21 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, request(t, &s, "GET", "/config", dev), "HTTP/1.1 403")
 	has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&role=admin&own=a+long+enough!"), "HTTP/1.1 303")
 	has(t, request(t, &s, "GET", "/config", dev), "HTTP/1.1 200")
+	// Also for a request whose body arrives after the change: an administrator's when it began.
+	{
+		body := "name=later&role=admin&password=viewers+only+3&repeated=viewers+only+3&own=viewers+only+1"
+		socket, derr := net.dial_tcp(s.w.server.endpoint)
+		testing.expect(t, derr == nil)
+		defer net.close(socket)
+		net.send_tcp(socket, transmute([]u8)fmt.tprintf("POST /accounts HTTP/1.1\r\nHost: orcjo.test\r\nConnection: close\r\nContent-Length: %d\r\n%s%s\r\n", len(body), FORM, dev))
+		time.sleep(100 * time.Millisecond)
+		has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&role=viewer&own=a+long+enough!"), "HTTP/1.1 303")
+		net.send_tcp(socket, transmute([]u8)body)
+		buf: [4096]u8
+		n, _ := net.recv_tcp(socket, buf[:])
+		has(t, string(buf[:n]), "HTTP/1.1 403")
+		testing.expect(t, !strings.contains(request(t, &s, "GET", "/accounts", cookie), "later"))
+	}
 	has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&role=viewer&password=viewers+only+2&repeated=viewers+only+2&own=a+long+enough!"), "HTTP/1.1 303")
 	has(t, request(t, &s, "GET", "/", dev), "/login")
 	dev = sign_in(t, &s, "dev", "viewers+only+2")

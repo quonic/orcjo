@@ -37,7 +37,8 @@ To judge a report it helps to know what is at stake:
 - An account of the web interface is an administrator's or a viewer's. An administrator can change
   the whole configuration, which decides where OrcJo sends its tokens and what its machines are made
   from. A viewer can change nothing, but sees the names of all repositories and jobs OrcJo runs,
-  private ones too, and the logs of builds and of machines that failed.
+  private ones too, the logs of builds and of machines that failed, the names of pools, providers
+  and nodes, and the providers' error messages.
 - Whoever is root on OrcJo's host, or can read its environment file, its data directory or its
   log, has everything OrcJo has.
 
