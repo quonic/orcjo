@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:log"
 import "core:net"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -116,10 +117,10 @@ save :: proc(t: ^testing.T, s: ^Cache_Store, who: Cache_Pass, key: string, size:
 	testing.expect(t, refusal == .None && err == "", err, loc = loc)
 	u := cache_upload(s, who, id)
 	testing.expect(t, u != nil, loc = loc)
-	testing.expect(t, cache_upload_room(s, u, size), loc = loc)
+	testing.expect(t, cache_piece_begin(s, u, size) == .None && cache_piece_begin(s, u, size / 2) == .None, loc = loc)
 	os.write_at(u.file, make([]u8, int(size), context.temp_allocator), 0)
-	testing.expect_value(t, cache_piece_done(u, size / 2, size), "")
-	testing.expect_value(t, cache_piece_done(u, 0, size / 2), "")
+	testing.expect_value(t, cache_piece_done(u, size / 2, size, time.unix(at, 0)), "")
+	testing.expect_value(t, cache_piece_done(u, 0, size / 2, time.unix(at, 0)), "")
 	n: i64
 	n, refusal, err = cache_commit(s, u, at)
 	testing.expect(t, n == size && refusal == .None && err == "", err, loc = loc)
@@ -234,22 +235,24 @@ test_cache_store_room :: proc(t: ^testing.T) {
 	testing.expect_value(t, refusal, Cache_Refusal.Too_Big)
 	id, _, _ := cache_reserve(&s, main, "big", "v", 0, at)
 	u := cache_upload(&s, main, id)
-	testing.expect(t, !cache_upload_room(&s, u, 61) && cache_upload_room(&s, u, 40))
-	id2, _, _ := cache_reserve(&s, pr, "big", "v", 30, at)
-	u2 := cache_upload(&s, pr, id2)
-	testing.expect(t, !cache_upload_room(&s, u2, 21) && cache_upload_room(&s, u2, 20)) // before the first is in
-	testing.expect(t, !cache_upload_room(&s, u2, 31)) // more than announced
+	testing.expect(t, cache_piece_begin(&s, u, 61) == .Too_Big && cache_piece_begin(&s, u, 40) == .None)
+	id2, _, _ := cache_reserve(&s, other, "big", "v", 30, at)
+	u2 := cache_upload(&s, other, id2)
+	testing.expect(t, cache_piece_begin(&s, u2, 21) == .Too_Big && cache_piece_begin(&s, u2, 20) == .None) // before the first is in
+	testing.expect(t, cache_piece_begin(&s, u2, 31) == .Too_Big) // more than announced
 	// Bad ones.
-	for bad in ([][2]string{{"", "v"}, {"k", ""}, {"a,b", "v"}, {strings.repeat("k", 513, context.temp_allocator), "v"}}) {
+	for bad in ([][2]string{{"", "v"}, {"k", ""}, {"a,b", "v"}, {strings.repeat("k", 513, context.temp_allocator), "v"}, {"a\x00b", "v"}, {"a\nb", "v"}}) {
 		_, refusal, _ = cache_reserve(&s, main, bad[0], bad[1], 1, at)
 		testing.expect_value(t, refusal, Cache_Refusal.Bad_Request)
 	}
 	// Pieces with a gap, and fewer than announced.
-	cache_piece_done(u, 0, 10)
-	cache_piece_done(u, 11, 40)
+	_, refusal, _ = cache_commit(&s, u, 200)
+	testing.expect(t, refusal == .Unfinished && cache_upload(&s, main, id) != nil) // the piece still comes in
+	cache_piece_done(u, 0, 10, at)
+	cache_piece_done(u, 11, 40, at)
 	_, refusal, _ = cache_commit(&s, u, 200)
 	testing.expect(t, refusal == .Bad_Request && cache_upload(&s, main, id) == nil)
-	cache_piece_done(u2, 0, 20)
+	cache_piece_done(u2, 0, 20, at)
 	_, refusal, _ = cache_commit(&s, u2, 200)
 	testing.expect_value(t, refusal, Cache_Refusal.Bad_Request)
 	testing.expect_value(t, files_of(&s, "uploads"), 0)
@@ -259,12 +262,120 @@ test_cache_store_room :: proc(t: ^testing.T) {
 		_, refusal, _ = cache_reserve(&s, main, "n", "v", 0, at)
 		testing.expect_value(t, refusal, Cache_Refusal.None)
 	}
-	_, refusal, _ = cache_reserve(&s, pr, "n", "v", 0, at)
+	_, refusal, _ = cache_reserve(&s, main, "n", "v", 0, at)
 	testing.expect_value(t, refusal, Cache_Refusal.Busy)
-	_, refusal, _ = cache_reserve(&s, other, "n", "v", 0, at)
-	testing.expect_value(t, refusal, Cache_Refusal.None)
+	for who in ([]Cache_Pass{pr, other}) {
+		_, refusal, _ = cache_reserve(&s, who, "n", "v", 0, at)
+		testing.expect_value(t, refusal, Cache_Refusal.None)
+	}
 	_, refusal, _ = cache_reserve(&s, main, "n", "v", 0, time.time_add(at, CACHE_UPLOAD_IDLE + time.Second))
 	testing.expect(t, refusal == .None && len(s.uploads) == 1)
+}
+
+// What the jobs of pull requests can't take from the branches: their entries, their places, the disk.
+@(test)
+test_cache_store_pull_requests :: proc(t: ^testing.T) {
+	s: Cache_Store
+	cfg := Cache_Server_Config{data_dir = temp_dir(t), max_size = 100, repo_size = 60, unused_days = 14}
+	defer os.remove_all(cfg.data_dir)
+	testing.expect_value(t, cache_open(&s, cfg, 0), "")
+	defer cache_close(&s)
+	main := Cache_Pass{repo = 5}
+	pr := Cache_Pass{repo = 5, pr = 7}
+	other := Cache_Pass{repo = 6}
+	at := time.unix(100, 0)
+
+	a := save(t, &s, main, "a", 40, 100)
+	p := save(t, &s, pr, "p", 10, 101)
+	_, refusal, _ := cache_reserve(&s, pr, "q", "v", 22, at) // even without p there is no room
+	testing.expect_value(t, refusal, Cache_Refusal.Too_Big)
+	id, _, _ := cache_reserve(&s, pr, "q", "v", 0, at) // it did not say how big it is
+	u := cache_upload(&s, pr, id)
+	testing.expect_value(t, cache_piece_begin(&s, u, 22), Cache_Refusal.None)
+	cache_piece_done(u, 0, 22, at)
+	_, refusal, _ = cache_commit(&s, u, 102)
+	testing.expect(t, refusal == .Too_Big && len(s.uploads) == 0 && files_of(&s, "uploads") == 0)
+	expect_find(t, &s, pr, {"p"}, 103, p)
+	q := save(t, &s, pr, "q", 20, 104)
+	expect_find(t, &s, pr, {"p"}, 104, 0)
+	expect_find(t, &s, pr, {"q"}, 104, q)
+	expect_find(t, &s, main, {"a"}, 104, a)
+	// Nor what the branches of other repositories saved.
+	b := save(t, &s, other, "b", 50, 105)
+	_, refusal, _ = cache_reserve(&s, {repo = 7, pr = 1}, "x", "v", 12, at)
+	testing.expect_value(t, refusal, Cache_Refusal.Too_Big)
+	save(t, &s, {repo = 7, pr = 1}, "x", 10, 106)
+	expect_find(t, &s, main, {"a"}, 107, a)
+	expect_find(t, &s, other, {"b"}, 107, b)
+
+	// The same key again needs no room besides its own.
+	a = save(t, &s, main, "a", 50, 108)
+	testing.expect_value(t, files_of(&s, "entries"), 2)
+	expect_find(t, &s, other, {"b"}, 108, b)
+
+	// Uploads: all pull requests together get half.
+	id, _, _ = cache_reserve(&s, {repo = 8, pr = 1}, "y", "v", 0, at)
+	u = cache_upload(&s, {repo = 8, pr = 1}, id)
+	testing.expect(t, cache_piece_begin(&s, u, 31) == .Too_Big && cache_piece_begin(&s, u, 30) == .None)
+	id2, _, _ := cache_reserve(&s, {repo = 9, pr = 1}, "y", "v", 0, at)
+	u2 := cache_upload(&s, {repo = 9, pr = 1}, id2)
+	testing.expect_value(t, cache_piece_begin(&s, u2, 1), Cache_Refusal.Too_Big)
+	id3, _, _ := cache_reserve(&s, main, "y", "v", 0, at)
+	u3 := cache_upload(&s, main, id3)
+	testing.expect(t, cache_piece_begin(&s, u3, 31) == .Too_Big && cache_piece_begin(&s, u3, 30) == .None)
+	// A piece that breaks off counts with what it wrote.
+	cache_piece_failed(u, 5, 30)
+	testing.expect(t, cache_piece_begin(&s, u2, 26) == .Too_Big && cache_piece_begin(&s, u2, 25) == .None)
+
+	// And half of the places.
+	n := 2
+	for r in i64(20) ..< 40 {
+		for _ in 0 ..< 4 {
+			_, refusal, _ = cache_reserve(&s, {repo = r, pr = 1}, "n", "v", 0, at)
+			n += 1 if refusal == .None else 0
+		}
+	}
+	testing.expect_value(t, n, CACHE_UPLOADS_MAX / 2)
+	_, refusal, _ = cache_reserve(&s, other, "n", "v", 0, at)
+	testing.expect_value(t, refusal, Cache_Refusal.None)
+}
+
+@(test)
+test_cache_pieces :: proc(t: ^testing.T) {
+	s: Cache_Store
+	cfg := Cache_Server_Config{data_dir = temp_dir(t), max_size = 1000, repo_size = 1000, unused_days = 14}
+	defer os.remove_all(cfg.data_dir)
+	testing.expect_value(t, cache_open(&s, cfg, 0), "")
+	defer cache_close(&s)
+	main := Cache_Pass{repo = 5}
+	at := time.unix(100, 0)
+	id, _, _ := cache_reserve(&s, main, "k", "v", 0, at)
+	u := cache_upload(&s, main, id)
+	for step in ([]struct {
+		piece: [2]i64,
+		want:  [][2]i64,
+	} {
+		{{20, 30}, {{20, 30}}},
+		{{20, 30}, {{20, 30}}}, // once more
+		{{50, 60}, {{20, 30}, {50, 60}}},
+		{{0, 10}, {{0, 10}, {20, 30}, {50, 60}}},
+		{{30, 35}, {{0, 10}, {20, 35}, {50, 60}}},
+		{{9, 20}, {{0, 35}, {50, 60}}},
+		{{5, 7}, {{0, 35}, {50, 60}}},
+		{{70, 80}, {{0, 35}, {50, 60}, {70, 80}}},
+		{{34, 71}, {{0, 80}}},
+	}) {
+		cache_piece_done(u, step.piece[0], step.piece[1], at)
+		testing.expectf(t, slice.equal(u.got[:], step.want), "after %v: %v", step.piece, u.got[:])
+	}
+	for _ in 0 ..< CACHE_UPLOAD_PIECES_MAX {
+		testing.expect_value(t, cache_piece_begin(&s, u, 90), Cache_Refusal.None)
+	}
+	testing.expect_value(t, cache_piece_begin(&s, u, 90), Cache_Refusal.Busy)
+	// One that stands still goes with any request, and only whole pieces keep it.
+	cache_piece_failed(u, 85, 90)
+	testing.expect(t, cache_sweep(&s, time.time_add(at, CACHE_UPLOAD_IDLE)) == "" && len(s.uploads) == 1)
+	testing.expect(t, cache_sweep(&s, time.time_add(at, CACHE_UPLOAD_IDLE + time.Second)) == "" && len(s.uploads) == 0)
 }
 
 // A restart: entries stay, and what was half done goes.
@@ -430,6 +541,30 @@ test_cache_http :: proc(t: ^testing.T) {
 	}{{"bytes 0-1000/*", 413}, {"bytes 0-4/*", 400}, {"bytes 0-98/*", 400}, {"bytes 5-4/*", 400}, {"0-99", 400}, {"bytes -1-99/*", 400}}) {
 		status, _ = ask(t, "PATCH", fmt.tprintf("%s/caches/%d", pr, id), archive[:100], fmt.tprintf("Content-Range: %s", bad.range))
 		testing.expectf(t, status == bad.want, "%s: %d", bad.range, status)
+	}
+	// A piece that breaks off leaves nothing behind that blocks the commit, or the space of others.
+	{
+		socket, derr := net.dial_tcp(net.Endpoint{net.IP4_Loopback, s.c.server.endpoint.port})
+		testing.expect(t, derr == nil)
+		path := fmt.tprintf("%s/caches/%d", pr, id)[len(s.base):]
+		net.send_tcp(socket, transmute([]u8)fmt.tprintf("PATCH %s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Range: bytes 0-999/*\r\nContent-Length: 1000\r\n\r\n", path))
+		reply: [64]u8
+		n, _ := net.recv_tcp(socket, reply[:]) // the server has begun with the piece
+		testing.expect(t, strings.has_prefix(string(reply[:n]), "HTTP/1.1 100"), string(reply[:n]))
+		net.send_tcp(socket, transmute([]u8)string("abc"))
+		commit := fmt.tprintf("%s/caches/%d", pr, id)
+		status, _ = ask(t, "POST", commit, transmute([]u8)string("{}"))
+		testing.expect_value(t, status, 409)
+		net.close(socket)
+		for status = 409; status == 409; {
+			status, _ = ask(t, "POST", commit, transmute([]u8)string("{}"))
+		}
+		testing.expect_value(t, status, 200)
+	}
+	// Only a PATCH may be big, whether it says so or not.
+	for header in ([]string{"X-A: b", "Transfer-Encoding: chunked"}) {
+		status, _ = ask(t, "POST", fmt.tprintf("%s/caches", pr), archive[:CACHE_JSON_MAX + 1], header)
+		testing.expect_value(t, status, 413)
 	}
 	// 20 keys are too many.
 	status, _ = ask(t, "GET", fmt.tprintf("%s/cache?keys=%s&version=v", pr, strings.repeat("a,", 20, context.temp_allocator)))

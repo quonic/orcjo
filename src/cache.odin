@@ -21,9 +21,11 @@ import "core:time"
 
 CACHE_KEY_MIN :: 32 // characters
 CACHE_GB :: 1_000_000_000
-CACHE_UPLOADS_MAX :: 64 // at once
-CACHE_REPO_UPLOADS_MAX :: 16 // at once, of one repository
-CACHE_UPLOAD_IDLE :: 10 * time.Minute // an upload without news for this long is given up
+CACHE_UPLOADS_MAX :: 64 // at once; pull requests get half of them
+CACHE_REPO_UPLOADS_MAX :: 16 // at once, of one repository's branches, and as many of its pull requests
+CACHE_UPLOAD_IDLE :: 10 * time.Minute // an upload that got no whole piece for this long is given up
+CACHE_UPLOAD_PIECES_MAX :: 8 // of one upload that come in at once; actions/cache sends 4
+CACHE_UPLOAD_PARTS_MAX :: 10_000 // of one upload that don't touch each other
 CACHE_TEXT_MAX :: 512 // characters of a key or version, as with GitHub
 CACHE_KEYS_MAX :: 10 // of one lookup, as with GitHub
 CACHE_PASS_SLACK :: 10 * time.Minute // a pass outlives its machine's max_lifetime by this
@@ -212,9 +214,10 @@ Cache_Upload :: struct {
 	version: string, // heap
 	size:    i64, // as announced; 0 if it was not
 	file:    ^os.File,
-	got:     [dynamic][2]i64, // the pieces that are in: start, end (exclusive)
-	reach:   i64, // where the furthest piece ends, also of those that still come in
-	last:    time.Time, // when the last bytes came
+	got:     [dynamic][2]i64, // what is in: start, end (exclusive); in order, with gaps between them
+	coming:  [dynamic]i64, // the pieces that come in now: where they end
+	reach:   i64, // where the furthest byte is that was written, also of pieces that failed
+	last:    time.Time, // when the last whole piece came
 }
 
 @(private = "file")
@@ -355,22 +358,44 @@ cache_remove_all :: proc(s: ^Cache_Store, query: cstring, args: ..Db_Value) -> (
 	return
 }
 
-// cache_shrink removes entries until there is room: of one repository, or (repo = 0) of all. What
-// pull requests saved goes first, so that a pull request can't push out what the branches use; then
-// what was not used for the longest time.
+// cache_fits: whether there is, or can be made, room for an entry. What a pull request saves takes
+// only room that the branches leave, so that it can't push out what they use.
 @(private = "file")
-cache_shrink :: proc(s: ^Cache_Store, repo, room: i64) -> (err: string) {
-	limit := (s.cfg.max_size if repo == 0 else s.cfg.repo_size) - room
-	entries: []Cache_Row
-	if entries, err = cache_rows(s, "SELECT id, size FROM entries WHERE ?1 = 0 OR repo = ?1 ORDER BY pr = 0, used, id", repo); err != "" {
+cache_fits :: proc(s: ^Cache_Store, who: Cache_Pass, size: i64) -> (ok: bool, err: string) {
+	// cache_piece_begin lets no more of it come in.
+	if size > (s.cfg.repo_size if who.pr == 0 else s.cfg.repo_size / 2) {
+		return false, ""
+	}
+	if who.pr == 0 {
+		return true, ""
+	}
+	of_repo, all: i64
+	if of_repo, err = db_int(s.db, "SELECT coalesce(sum(size), 0) FROM entries WHERE pr = 0 AND repo = ?", who.repo); err != "" {
 		return
 	}
-	used: i64
+	if all, err = db_int(s.db, "SELECT coalesce(sum(size), 0) FROM entries WHERE pr = 0"); err != "" {
+		return
+	}
+	return of_repo + size <= s.cfg.repo_size && all + size <= s.cfg.max_size, ""
+}
+
+// cache_shrink removes entries until an upload has room (cache_fits has said that it can): those of
+// its repository, or of all. What pull requests saved goes first, then what was not used for the
+// longest time. The entry that the upload replaces is left out: it goes anyway.
+@(private = "file")
+cache_shrink :: proc(s: ^Cache_Store, u: ^Cache_Upload, size: i64, all: bool) -> (err: string) {
+	entries: []Cache_Row
+	if entries, err = cache_rows(s, `SELECT id, size FROM entries
+		WHERE (?1 OR repo = ?2) AND NOT (repo = ?2 AND pr = ?3 AND key = ?4 AND version = ?5)
+		ORDER BY pr = 0, used, id`, i64(all), u.who.repo, u.who.pr, u.key, u.version); err != "" {
+		return
+	}
+	used := size
 	for e in entries {
 		used += e.size
 	}
 	for e in entries {
-		if used <= limit {
+		if used <= (s.cfg.max_size if all else s.cfg.repo_size) {
 			break
 		}
 		if err = cache_remove(s, e.id); err != "" {
@@ -424,21 +449,30 @@ cache_may_read :: proc(s: ^Cache_Store, who: Cache_Pass, id: i64) -> (ok: bool, 
 	return n == 1, err
 }
 
-// Cache_Refusal: why a job can't save. Too_Big is the job's, Busy passes, and Failed is in the log.
+// Cache_Refusal: why a job can't save. There may be room or a free place later (Too_Big, Busy), and
+// Failed is in the log.
 Cache_Refusal :: enum {
 	None,
 	Bad_Request,
 	Not_Found,
 	Too_Big,
 	Busy,
+	Unfinished, // pieces still come in
 	Failed,
 }
 
-// cache_reserve starts an upload. size is what the job says the archive has, or 0.
-cache_reserve :: proc(s: ^Cache_Store, who: Cache_Pass, key, version: string, size: i64, now: time.Time) -> (id: i64, refusal: Cache_Refusal, err: string) {
-	if key == "" || len(key) > CACHE_TEXT_MAX || strings.contains(key, ",") || version == "" || len(version) > CACHE_TEXT_MAX || size < 0 {
-		return 0, .Bad_Request, ""
+// cache_text_ok: a key or version that can be stored.
+cache_text_ok :: proc(text: string) -> bool {
+	for c in transmute([]u8)text {
+		if c < ' ' || c == 0x7f {
+			return false
+		}
 	}
+	return text != "" && len(text) <= CACHE_TEXT_MAX
+}
+
+// cache_sweep gives up uploads that stand still, and removes what no job has used for a while.
+cache_sweep :: proc(s: ^Cache_Store, now: time.Time) -> (err: string) {
 	idle := make([dynamic]^Cache_Upload, 0, 4, context.temp_allocator)
 	for _, u in s.uploads {
 		if time.diff(u.last, now) > CACHE_UPLOAD_IDLE {
@@ -449,18 +483,32 @@ cache_reserve :: proc(s: ^Cache_Store, who: Cache_Pass, key, version: string, si
 		cache_upload_drop(s, u)
 	}
 	if time.time_to_unix(now) - s.tidied >= 3600 {
-		if err = cache_tidy(s, time.time_to_unix(now)); err != "" {
-			return 0, .Failed, err
-		}
+		err = cache_tidy(s, time.time_to_unix(now))
 	}
-	if size > s.cfg.repo_size {
+	return
+}
+
+// cache_reserve starts an upload. size is what the job says the archive has, or 0.
+cache_reserve :: proc(s: ^Cache_Store, who: Cache_Pass, key, version: string, size: i64, now: time.Time) -> (id: i64, refusal: Cache_Refusal, err: string) {
+	if !cache_text_ok(key) || strings.contains(key, ",") || !cache_text_ok(version) || size < 0 {
+		return 0, .Bad_Request, ""
+	}
+	if err = cache_sweep(s, now); err != "" {
+		return 0, .Failed, err
+	}
+	fits: bool
+	if fits, err = cache_fits(s, who, size); err != "" {
+		return 0, .Failed, err
+	}
+	if !fits {
 		return 0, .Too_Big, ""
 	}
-	of_repo := 0
+	of_side, of_prs := 0, 0
 	for _, u in s.uploads {
-		of_repo += 1 if u.who.repo == who.repo else 0
+		of_side += 1 if cache_same_side(u.who, who) else 0
+		of_prs += 1 if u.who.pr != 0 else 0
 	}
-	if len(s.uploads) >= CACHE_UPLOADS_MAX || of_repo >= CACHE_REPO_UPLOADS_MAX {
+	if len(s.uploads) >= CACHE_UPLOADS_MAX || of_side >= CACHE_REPO_UPLOADS_MAX || (who.pr != 0 && of_prs >= CACHE_UPLOADS_MAX / 2) {
 		return 0, .Busy, ""
 	}
 	u := new(Cache_Upload)
@@ -474,6 +522,12 @@ cache_reserve :: proc(s: ^Cache_Store, who: Cache_Pass, key, version: string, si
 	}
 	s.uploads[u.id] = u
 	return u.id, .None, ""
+}
+
+// cache_same_side: both of the repository's branches, or both of its pull requests.
+@(private = "file")
+cache_same_side :: proc(a, b: Cache_Pass) -> bool {
+	return a.repo == b.repo && (a.pr == 0) == (b.pr == 0)
 }
 
 // cache_upload finds an upload of this job's side of the cache.
@@ -492,6 +546,7 @@ cache_upload_free :: proc(u: ^Cache_Upload) {
 	delete(u.key)
 	delete(u.version)
 	delete(u.got)
+	delete(u.coming)
 	free(u)
 }
 
@@ -501,54 +556,84 @@ cache_upload_drop :: proc(s: ^Cache_Store, u: ^Cache_Upload) {
 	cache_upload_free(u)
 }
 
-// cache_upload_room makes room for a piece that ends at `end`, or says that it may not come: the uploads of a repository
-// together stay below what it may keep, so that they can't fill the disk.
-cache_upload_room :: proc(s: ^Cache_Store, u: ^Cache_Upload, end: i64) -> bool {
+// cache_piece_begin lets a piece that ends at `end` come in, or says why it may not. All uploads
+// together stay below repo_size, and those of pull requests below half of it, so that they can't
+// fill the disk. After it comes cache_piece_done or cache_piece_failed.
+cache_piece_begin :: proc(s: ^Cache_Store, u: ^Cache_Upload, end: i64) -> Cache_Refusal {
 	if u.size > 0 && end > u.size {
-		return false
+		return .Too_Big
 	}
-	total := max(end, u.reach)
+	if len(u.coming) >= CACHE_UPLOAD_PIECES_MAX || len(u.got) >= CACHE_UPLOAD_PARTS_MAX {
+		return .Busy
+	}
+	before := cache_upload_takes(u)
+	all := max(end, before) - before
+	of_prs := all
 	for _, other in s.uploads {
-		if other.who.repo == u.who.repo && other != u {
-			total += other.reach
-		}
+		takes := cache_upload_takes(other)
+		all += takes
+		of_prs += takes if other.who.pr != 0 else 0
 	}
-	if total > s.cfg.repo_size {
-		return false
+	if all > s.cfg.repo_size || (u.who.pr != 0 && of_prs > s.cfg.repo_size / 2) {
+		return .Too_Big
 	}
-	u.reach = max(end, u.reach)
-	return true
+	append(&u.coming, end)
+	return .None
+}
+
+// cache_upload_takes: the space on the disk that an upload has, or will have with what comes in now.
+@(private = "file")
+cache_upload_takes :: proc(u: ^Cache_Upload) -> (bytes: i64) {
+	bytes = u.reach
+	for end in u.coming {
+		bytes = max(bytes, end)
+	}
+	return
+}
+
+// cache_piece_failed: a piece that should have come up to `end` stopped at `at`.
+cache_piece_failed :: proc(u: ^Cache_Upload, at, end: i64) {
+	u.reach = max(u.reach, at)
+	if i, found := slice.linear_search(u.coming[:], end); found {
+		unordered_remove(&u.coming, i)
+	}
 }
 
 // cache_upload_whole: the size of the archive if its pieces cover it from the start without a gap.
 @(private = "file")
 cache_upload_whole :: proc(u: ^Cache_Upload) -> (size: i64, ok: bool) {
-	slice.sort_by(u.got[:], proc(a, b: [2]i64) -> bool {return a[0] < b[0]})
-	for piece in u.got {
-		if piece[0] > size {
-			return 0, false
-		}
-		size = max(size, piece[1])
+	if len(u.got) != 1 || u.got[0][0] != 0 {
+		return 0, false
 	}
-	return size, size > 0 && (u.size == 0 || u.size == size)
+	size = u.got[0][1]
+	return size, u.size == 0 || u.size == size
 }
 
 // cache_commit ends an upload: its archive becomes an entry, in place of the one with the same key.
+// The upload is gone afterwards, unless it is Unfinished. With a size and an err, it is saved but
+// something else went wrong.
 cache_commit :: proc(s: ^Cache_Store, u: ^Cache_Upload, now: i64) -> (size: i64, refusal: Cache_Refusal, err: string) {
+	if len(u.coming) > 0 {
+		return 0, .Unfinished, ""
+	}
+	defer cache_upload_drop(s, u) // after a rename only the memory
 	whole: bool
 	if size, whole = cache_upload_whole(u); !whole {
-		cache_upload_drop(s, u)
 		return 0, .Bad_Request, ""
-	}
-	defer if refusal != .None && cache_upload(s, u.who, u.id) != nil {
-		cache_upload_drop(s, u)
 	}
 	// What was written is on the disk by now for the most part (cache_piece_done).
 	if serr := os.sync(u.file); serr != nil {
 		return 0, .Failed, fmt.tprintf("writing %s: %v", cache_upload_path(s, u.id), serr)
 	}
-	if err = cache_shrink(s, u.who.repo, size); err == "" {
-		err = cache_shrink(s, 0, size)
+	fits: bool
+	if fits, err = cache_fits(s, u.who, size); err != "" {
+		return 0, .Failed, err
+	}
+	if !fits {
+		return size, .Too_Big, ""
+	}
+	if err = cache_shrink(s, u, size, all = false); err == "" {
+		err = cache_shrink(s, u, size, all = true)
 	}
 	if err != "" {
 		return 0, .Failed, err
@@ -561,18 +646,29 @@ cache_commit :: proc(s: ^Cache_Store, u: ^Cache_Upload, now: i64) -> (size: i64,
 		return 0, .Failed, err
 	}
 	err = cache_remove_all(s, "SELECT id, size FROM entries WHERE repo = ? AND pr = ? AND key = ? AND version = ? AND id <> ?", u.who.repo, u.who.pr, u.key, u.version, u.id)
-	delete_key(&s.uploads, u.id)
-	cache_upload_free(u)
-	return size, .Failed if err != "" else .None, err
+	return size, .None, err
 }
 
 // cache_piece_done notes that bytes start..<end of an upload are in. They go to the disk now, so
 // that the commit has little left to wait for.
-cache_piece_done :: proc(u: ^Cache_Upload, start, end: i64) -> (err: string) {
+cache_piece_done :: proc(u: ^Cache_Upload, start, end: i64, now: time.Time) -> (err: string) {
+	cache_piece_failed(u, end, end) // it doesn't come in any more
 	if serr := os.sync(u.file); serr != nil {
 		return fmt.tprintf("writing an upload: %v", serr)
 	}
-	append(&u.got, [2]i64{start, end})
+	u.last = now
+	// With the parts that it touches it becomes one.
+	from, to := start, end
+	i := 0
+	for i < len(u.got) && u.got[i][1] < start {
+		i += 1
+	}
+	j := i
+	for ; j < len(u.got) && u.got[j][0] <= end; j += 1 {
+		from, to = min(from, u.got[j][0]), max(to, u.got[j][1])
+	}
+	remove_range(&u.got, i, j)
+	inject_at(&u.got, i, [2]i64{from, to})
 	return ""
 }
 

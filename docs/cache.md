@@ -15,7 +15,7 @@ If the cache server does not answer, jobs run without it.
    ```
 
 2. Install the cache server on a machine that the job machines can reach. It needs libcurl and
-   SQLite, like OrcJo. Write `orcjo-cache.ini`:
+   SQLite, like OrcJo. On Proxmox, `deploy/create-vm.sh` makes a VM for it. Write `orcjo-cache.ini`:
 
    ```ini
    [cache-server]
@@ -51,12 +51,14 @@ If the cache server does not answer, jobs run without it.
 |---|---|---|
 | `listen` | | `ADDRESS:PORT` |
 | `key_env`, `key_file` | | The same key as OrcJo's |
-| `max_size` | | The most it keeps, in GB. Leave a fifth of the disk free for uploads that are not finished |
-| `repo_size` | a quarter of `max_size` | The most one repository may keep, in GB. It is also the limit for one entry |
+| `max_size` | | The most it keeps, in GB. The disk needs `repo_size` on top of it, for uploads that are not finished |
+| `repo_size` | a quarter of `max_size` | The most one repository may keep, in GB. It is also the limit for one entry, and for all unfinished uploads together |
 | `unused_days` | `14` | An entry that no job has used for so long is removed |
 | `data_dir` | | Where it keeps them. The systemd unit sets it to `/var/lib/orcjo-cache` |
 
 When there is no room, entries of pull requests go first, then those not used for the longest time.
+What a pull request saves never pushes out what branches saved: if they use all the room, it is not
+saved. Unfinished uploads of pull requests get at most half of `repo_size`.
 
 ## Who can read and write what
 

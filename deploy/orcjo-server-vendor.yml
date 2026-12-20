@@ -1,11 +1,12 @@
 #cloud-config
-# Vendor data for the VM that runs the OrcJo service (deploy/create-vm.sh). Users and SSH keys
-# come from PVE's own cloud-init settings (ciuser, sshkeys).
+# Vendor data for the VM that runs the OrcJo service or its cache server (deploy/create-vm.sh).
+# Users and SSH keys come from PVE's own cloud-init settings (ciuser, sshkeys).
 package_update: true
 package_upgrade: true
 packages:
   - qemu-guest-agent
   - libcurl4t64
+  - libsqlite3-0
   - ca-certificates
   - unattended-upgrades
 runcmd:

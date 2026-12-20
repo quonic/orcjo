@@ -26,13 +26,15 @@ install -d -o runner -g runner -m 0700 /home/runner/.orcjo
 install -o runner -g runner -m 0600 "$MB/token" /home/runner/.orcjo/token
 rm -f "$MB/token"
 # The job's own address at OrcJo's cache server. The runner's own cache would end with the container.
-config=/home/runner/.orcjo/config.yml
-: >"$config"
+config=()
 ok='^https?://[][A-Za-z0-9.:/_-]+$'
-[[ $cache =~ $ok ]] && printf 'cache:\n  enabled: false\nrunner:\n  envs:\n    ACTIONS_CACHE_URL: "%s"\n' "$cache" >"$config"
+if [[ $cache =~ $ok ]]; then
+	config=(--config /home/runner/.orcjo/config.yml)
+	printf 'cache:\n  enabled: false\nrunner:\n  envs:\n    ACTIONS_CACHE_URL: "%s"\n' "$cache" >/home/runner/.orcjo/config.yml
+fi
 echo "job $handle labels ${labels[*]}: starting forgejo-runner one-job"
 cd /home/runner/work || exit 1
 export HOME=/home/runner USER=runner LOGNAME=runner
-runuser -u runner -- /usr/local/bin/forgejo-runner --config "$config" one-job --url "$url" --uuid "$uuid" \
+runuser -u runner -- /usr/local/bin/forgejo-runner "${config[@]}" one-job --url "$url" --uuid "$uuid" \
 	--token-url file:/home/runner/.orcjo/token "${args[@]}" --handle "$handle" --wait
 echo "forgejo-runner exited with $?"

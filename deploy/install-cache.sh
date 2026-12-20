@@ -10,6 +10,7 @@ HOST=${1:?user@host} CONF=${2:?config} ENVF=${3:?env file}
 mkdir -p build
 "${ODIN:-odin}" build src -o:speed -out:build/orcjo
 tmp=$(ssh "$HOST" mktemp -d)
+trap 'ssh "$HOST" rm -rf "$tmp"' EXIT
 scp -q build/orcjo deploy/orcjo-cache.service "$HOST:$tmp/"
 scp -q "$CONF" "$HOST:$tmp/orcjo-cache.ini"
 scp -q "$ENVF" "$HOST:$tmp/orcjo-cache.env"
@@ -19,7 +20,6 @@ sudo install -d -m 0755 /etc/orcjo
 sudo install -m 0600 orcjo-cache.env /etc/orcjo/orcjo-cache.env
 sudo install -m 0644 orcjo-cache.ini /etc/orcjo/orcjo-cache.ini
 sudo install -m 0644 orcjo-cache.service /etc/systemd/system/orcjo-cache.service
-cd / && rm -rf $tmp
 sudo systemctl daemon-reload
 sudo systemctl enable orcjo-cache >/dev/null 2>&1
 sudo systemctl restart orcjo-cache

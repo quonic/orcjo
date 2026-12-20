@@ -10,6 +10,9 @@ EnvironmentFile=/etc/orcjo/orcjo-cache.env
 Restart=on-failure
 RestartSec=3s
 DynamicUser=yes
+# Jobs may open many connections. It needs some 20 MB.
+LimitNOFILE=16384
+MemoryMax=1G
 # /var/lib/orcjo-cache: the entries, and the database that says what they are.
 StateDirectory=orcjo-cache
 StateDirectoryMode=0700

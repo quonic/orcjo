@@ -22,7 +22,8 @@ import "core:strings"
 import "core:time"
 import http "core:http/server"
 
-CACHE_PIECE_MAX :: 256 * 1024 * 1024 // bytes of one PATCH; actions/cache sends 32 MB
+CACHE_PIECE_MAX :: 64 * 1024 * 1024 // bytes of one PATCH; actions/cache sends 32 MB
+CACHE_JSON_MAX :: 16 * 1024 // bytes of the other requests' bodies
 
 Cache_Server :: struct {
 	store:  Cache_Store,
@@ -36,7 +37,9 @@ Cache_Request :: struct {
 	c:     ^Cache_Server,
 	who:   Cache_Pass,
 	pass:  string, // as in the URL
+	json:  [dynamic]u8, // the body, on the request's arena
 	// A PATCH that comes in.
+	open:  bool, // between cache_piece_begin and its end
 	id:    i64,
 	start: i64,
 	at:    i64, // where the next bytes go
@@ -79,9 +82,9 @@ cache_server_make :: proc(c: ^Cache_Server) {
 	BASE :: "/:pass/_apis/artifactcache"
 	http.route_get(r, "/", proc(ctx: ^http.Ctx) {http.respond_plain(ctx, "OrcJo cache server\n")}) // OrcJo asks whether it is there
 	http.route_get(r, BASE + "/cache", cache_auth, cache_get_lookup)
-	http.route_post(r, BASE + "/caches", cache_auth, http.body_parser, cache_post_reserve)
+	http.route_post(r, BASE + "/caches", cache_auth, cache_post_reserve)
 	http.route_patch(r, BASE + "/caches/:id", cache_auth, cache_patch_piece)
-	http.route_post(r, BASE + "/caches/:id", cache_auth, http.body_parser, cache_post_commit)
+	http.route_post(r, BASE + "/caches/:id", cache_auth, cache_post_commit)
 	http.route_get(r, BASE + "/artifacts/:id", cache_auth, cache_get_archive)
 	http.route_head(r, BASE + "/artifacts/:id", cache_auth, cache_get_archive)
 	handlers := make([]http.Handler, 2)
@@ -140,6 +143,7 @@ cache_trouble :: proc(ctx: ^http.Ctx, refusal: Cache_Refusal, err: string) {
 	case .Not_Found: cache_refuse(ctx, .Not_Found)
 	case .Too_Big: cache_refuse(ctx, .Payload_Too_Large)
 	case .Busy: cache_refuse(ctx, .Too_Many_Requests)
+	case .Unfinished: cache_refuse(ctx, .Conflict)
 	}
 }
 
@@ -158,12 +162,16 @@ cache_get_lookup :: proc(ctx: ^http.Ctx) {
 		return
 	}
 	for key in keys {
-		if key == "" || len(key) > CACHE_TEXT_MAX {
+		if !cache_text_ok(key) {
 			cache_refuse(ctx, .Bad_Request)
 			return
 		}
 	}
-	e, err := cache_find(&rq.c.store, rq.who, keys, version, time.time_to_unix(time.now()))
+	now := time.now()
+	if err := cache_sweep(&rq.c.store, now); err != "" {
+		log.errorf("cache: %s", err)
+	}
+	e, err := cache_find(&rq.c.store, rq.who, keys, version, time.time_to_unix(now))
 	if err != "" {
 		cache_trouble(ctx, .Failed, err)
 		return
@@ -183,8 +191,42 @@ cache_get_lookup :: proc(ctx: ^http.Ctx) {
 	}{"hit", fmt.tprintf("%s://%s/%s/_apis/artifactcache/artifacts/%d", scheme, http.get_header(ctx, "Host"), rq.pass, e.id), e.key})
 }
 
+// cache_small_body reads a request's body into Cache_Request.json, if it is small, and then calls
+// done. (http.body_parser would keep all that the limit for a PATCH allows.)
+@(private = "file")
+cache_small_body :: proc(ctx: ^http.Ctx, $done: proc(ctx: ^http.Ctx)) {
+	rq := http.context_get(ctx, Cache_Request)
+	rq.json.allocator = http.transaction_allocator(ctx)
+	if n, ok := strconv.parse_i64(http.get_header(ctx, "Content-Length"), 10); ok && n > CACHE_JSON_MAX {
+		cache_refuse(ctx, .Payload_Too_Large)
+		return
+	}
+	http.body(ctx, proc(ctx: ^http.Ctx, body: []byte, is_partial: bool) {
+		rq := http.context_get(ctx, Cache_Request)
+		if is_partial {
+			if rq.fault == .OK && len(rq.json) + len(body) > CACHE_JSON_MAX {
+				rq.fault = .Payload_Too_Large
+			}
+			if rq.fault == .OK { // else read on, for the connection's sake
+				append(&rq.json, ..body)
+			}
+			return
+		}
+		if rq.fault != .OK {
+			cache_refuse(ctx, rq.fault)
+			return
+		}
+		done(ctx)
+	})
+}
+
 @(private = "file")
 cache_post_reserve :: proc(ctx: ^http.Ctx) {
+	cache_small_body(ctx, cache_reserve_now)
+}
+
+@(private = "file")
+cache_reserve_now :: proc(ctx: ^http.Ctx) {
 	rq := http.context_get(ctx, Cache_Request)
 	Ask :: struct {
 		key:       string,
@@ -192,22 +234,27 @@ cache_post_reserve :: proc(ctx: ^http.Ctx) {
 		cacheSize: i64,
 	}
 	ask: Ask
-	body, ok := http.body_parser_collect(ctx)
-	if !ok || len(body) > 16 * 1024 || json.unmarshal(body, &ask, allocator = context.temp_allocator) != nil {
+	if json.unmarshal(rq.json[:], &ask, allocator = context.temp_allocator) != nil {
 		cache_refuse(ctx, .Bad_Request)
 		return
 	}
 	id, refusal, err := cache_reserve(&rq.c.store, rq.who, ask.key, ask.version, ask.cacheSize, time.now())
 	if refusal != .None {
-		if refusal == .Too_Big || refusal == .Busy {
-			log.warnf("cache: %s: %q not saved: %s", cache_side(rq.who), ask.key, fmt.tprintf("it has %s, more than repo_size", size_text(ask.cacheSize)) if refusal == .Too_Big else "too many uploads at once")
-		}
+		cache_log_refusal(rq.who, ask.key, ask.cacheSize, refusal)
 		cache_trouble(ctx, refusal, err)
 		return
 	}
 	cache_json(ctx, struct {
 		cacheId: i64,
 	}{id})
+}
+
+@(private = "file")
+cache_log_refusal :: proc(who: Cache_Pass, key: string, size: i64, refusal: Cache_Refusal) {
+	#partial switch refusal {
+	case .Too_Big: log.warnf("cache: %s: %q not saved: no room for %s", cache_side(who), key, size_text(size))
+	case .Busy: log.warnf("cache: %s: %q not saved: too many uploads at once", cache_side(who), key)
+	}
 }
 
 @(private = "file")
@@ -225,11 +272,18 @@ cache_patch_piece :: proc(ctx: ^http.Ctx) {
 		cache_refuse(ctx, .Bad_Request)
 		return
 	}
-	if !cache_upload_room(s, u, last + 1) {
-		cache_refuse(ctx, .Payload_Too_Large)
+	if refusal := cache_piece_begin(s, u, last + 1); refusal != .None {
+		cache_log_refusal(rq.who, u.key, last + 1, refusal)
+		cache_trouble(ctx, refusal, "")
 		return
 	}
-	rq.id, rq.start, rq.at, rq.end = id, start, start, last + 1
+	rq.open, rq.id, rq.start, rq.at, rq.end = true, id, start, start, last + 1
+	// Also when the connection breaks.
+	if err := http.response_defer(ctx, cache_patch_end); err != nil {
+		cache_patch_end(ctx)
+		cache_refuse(ctx, .Internal_Server_Error)
+		return
+	}
 	http.body(ctx, proc(ctx: ^http.Ctx, body: []byte, is_partial: bool) {
 		rq := http.context_get(ctx, Cache_Request)
 		// Other requests ran since the last piece: the upload may be gone.
@@ -245,7 +299,6 @@ cache_patch_piece :: proc(ctx: ^http.Ctx) {
 					rq.fault = .Internal_Server_Error
 				}
 				rq.at += i64(len(body))
-				u.last = time.now()
 			}
 			return
 		}
@@ -254,11 +307,15 @@ cache_patch_piece :: proc(ctx: ^http.Ctx) {
 				rq.fault = .Not_Found
 			} else if rq.at != rq.end {
 				rq.fault = .Bad_Request
-			} else if err := cache_piece_done(u, rq.start, rq.end); err != "" {
-				log.errorf("cache: %s", err)
-				rq.fault = .Internal_Server_Error
+			} else {
+				rq.open = false
+				if err := cache_piece_done(u, rq.start, rq.end, time.now()); err != "" {
+					log.errorf("cache: %s", err)
+					rq.fault = .Internal_Server_Error
+				}
 			}
 		}
+		cache_patch_end(ctx)
 		if rq.fault != .OK {
 			cache_refuse(ctx, rq.fault)
 			return
@@ -267,8 +324,26 @@ cache_patch_piece :: proc(ctx: ^http.Ctx) {
 	})
 }
 
+// cache_patch_end ends a piece that did not come in whole.
+@(private = "file")
+cache_patch_end :: proc(ctx: ^http.Ctx) {
+	rq := http.context_get(ctx, Cache_Request)
+	if !rq.open {
+		return
+	}
+	rq.open = false
+	if u := cache_upload(&rq.c.store, rq.who, rq.id); u != nil {
+		cache_piece_failed(u, rq.at, rq.end)
+	}
+}
+
 @(private = "file")
 cache_post_commit :: proc(ctx: ^http.Ctx) {
+	cache_small_body(ctx, cache_commit_now) // what it says is known already
+}
+
+@(private = "file")
+cache_commit_now :: proc(ctx: ^http.Ctx) {
 	rq := http.context_get(ctx, Cache_Request)
 	s := &rq.c.store
 	id, _ := strconv.parse_i64(http.route_param(ctx, "id"), 10)
@@ -280,8 +355,12 @@ cache_post_commit :: proc(ctx: ^http.Ctx) {
 	key := strings.clone(u.key, context.temp_allocator)
 	size, refusal, err := cache_commit(s, u, time.time_to_unix(time.now()))
 	if refusal != .None {
+		cache_log_refusal(rq.who, key, size, refusal)
 		cache_trouble(ctx, refusal, err)
 		return
+	}
+	if err != "" {
+		log.errorf("cache: %s", err)
 	}
 	log.infof("cache: %s: saved %q, %s", cache_side(rq.who), key, size_text(size))
 	cache_json(ctx, struct {}{})
