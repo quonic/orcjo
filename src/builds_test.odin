@@ -233,6 +233,8 @@ pve_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 			return reply(`{"data":[{"volid":"local:import/orcjo-fedora-45-50bdc5e70f6a24f5.qcow2"}]}`)
 		}
 		return reply(`{"data":[{"volid":"local:import/orcjo-fedora-45-0000000000000000.qcow2"},{"volid":"local:import/orcjo-arch-1111111111111111.qcow2"},{"volid":"local:import/mine.qcow2"}]}`)
+	case strings.contains(path, "/tasks/") && !strings.contains(path, "nodes/pve3/tasks/UPID:pve3:") && !strings.contains(path, "nodes/pve1/tasks/UPID:pve1:"):
+		return {status = 400, sent = true, body = transmute([]u8)string(`{"errors":{"upid":"no such task"}}`)}, "" // another node's
 	case strings.contains(path, "/tasks/"):
 		return reply(`{"data":{"status":"stopped","exitstatus":"OK"}}`)
 	case strings.has_prefix(path, "cluster/resources"):
@@ -261,6 +263,9 @@ pve_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 		return reply(`{"data":{"exited":1,"exitcode":0}}`)
 	case req.method == "PUT" && strings.has_suffix(path, "/resize"), strings.contains(body, "tags="):
 		return reply(`{"data":null}`)
+	}
+	if strings.contains(path, "/upload") {
+		return reply(`{"data":"UPID:pve1:0001:imgcopy"}`) // of the node that took the file
 	}
 	return reply(`{"data":"UPID:pve3:0001:task"}`)
 }
