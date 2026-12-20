@@ -132,7 +132,7 @@ test_check_setup :: proc(t: ^testing.T) {
 	// All is well, but the Windows template is not built yet.
 	c: Checks
 	text := check_run(&c, &cfg)
-	testing.expect_value(t, text, "Warning pool win: no template is built for @win yet. OrcJo builds it once it runs\nFailed pool win: it has no template to make machines from now, so its jobs would wait")
+	testing.expect_value(t, text, "Warning pool win: no template is built for @win yet. OrcJo builds it once it runs\nWarning pool win: it has no template to make machines from yet, so its jobs wait until one is built")
 	ok := make([dynamic]string, context.temp_allocator)
 	for l in c.lines {
 		append(&ok, l.text)
@@ -174,7 +174,7 @@ test_check_setup :: proc(t: ^testing.T) {
 		{"/pool/orcjo VM.Clone", "the token lacks VM.Clone on /pool/orcjo, which every job needs"},
 		{"/pool/orcjo VM.Config.Disk", "the token lacks VM.Config.Disk on /pool/orcjo, to build templates"},
 		{"/pool/orcjo VM.Console", "the token lacks VM.Console on /pool/orcjo, to build Windows templates"},
-		{"/nodes/pve1 Sys.Audit", "the token lacks Sys.Audit on /nodes/pve1"},
+		{"/nodes/pve1 Sys.Audit", "Warning provider pve, rights: the token lacks Sys.Audit on /nodes/pve1"},
 		{"/nodes Sys.AccessNetwork", "the token lacks Sys.AccessNetwork on /nodes, to build templates"},
 		{"/storage/local-zfs Datastore.AllocateSpace", "the token lacks Datastore.AllocateSpace on /storage/local-zfs, for the disks of template 9131's clones"},
 		{"/storage/ci Datastore.AllocateSpace", "Failed provider pve, rights: the token lacks Datastore.AllocateSpace on /storage/ci"},
@@ -193,6 +193,23 @@ test_check_setup :: proc(t: ^testing.T) {
 	cf = good
 	cf.node_off = true
 	testing.expect_value(t, check_run(&c, &cfg), "Warning pool lin: template 9132 on pve1 is of no use now: the node is not online")
+	cf = good
+	cf.lacks = "/nodes/pve1 Sys.Audit" // a node that nothing uses
+	lin := pools[0].templates
+	pools[0].templates = lin[:1]
+	testing.expect_value(t, check_run(&c, &cfg), "")
+	// Builds on a node that is off, and nodes that don't exist.
+	cf = good
+	cf.node_off = true
+	cfg.definitions[0].nodes = {"pve3", "pve1"}
+	testing.expect_value(t, check_run(&c, &cfg), "Warning provider pve, builds on pve1: not checked: the node is not online")
+	cf = good
+	cfg.definitions[0].nodes = {"pve8"}
+	testing.expect_value(t, check_run(&c, &cfg), "Failed provider pve, builds on pve8: there is no such node. Change `nodes` of template.win")
+	cfg.definitions[0].nodes = {"pve3"}
+	pools[0].templates = {{id = "9131", node = "pve3"}, {id = "9131", node = "pve9"}}
+	testing.expect_value(t, check_run(&c, &cfg), "Failed pool lin: template 9131 on pve9: there is no such node. Change `templates`")
+	pools[0].templates = lin
 	cf = good
 	cf.lacks = "/storage/isos Datastore.AllocateSpace" // an image that was left in a CD drive
 	testing.expect_value(t, check_run(&c, &cfg), "")

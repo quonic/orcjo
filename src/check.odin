@@ -27,7 +27,13 @@ Checks :: struct {
 }
 
 check_note :: proc(c: ^Checks, level: Check_Level, what: string, format: string, args: ..any) {
-	append(&c.lines, Check_Line{level, what, fmt.tprintf(format, ..args)})
+	line := Check_Line{level, what, fmt.tprintf(format, ..args)}
+	for l in c.lines { // two templates on one node
+		if l == line {
+			return
+		}
+	}
+	append(&c.lines, line)
 }
 
 // check_print writes the lines, and says whether none of them failed.
@@ -212,9 +218,10 @@ check_pool :: proc(c: ^Checks, cfg: ^Config, pool: Pool, machines: []Machine, no
 			listed |= m.id == t.id && m.node == t.node && (m.template || pr.type.nodes == nil)
 		}
 		if pr.type.nodes != nil {
-			online := false
-			for n in nodes {
-				online |= n.name == t.node && n.online
+			known, online := node_state(nodes, t.node)
+			if !known {
+				check_note(c, .Failed, what, "template %s: there is no such node. Change `templates`", name)
+				continue
 			}
 			if !online {
 				check_note(c, .Warning, what, "template %s is of no use now: the node is not online", name)
@@ -230,21 +237,35 @@ check_pool :: proc(c: ^Checks, cfg: ^Config, pool: Pool, machines: []Machine, no
 			append(&places, name)
 		}
 	}
+	coming := false // a template that OrcJo will build by itself
 	for ref in pool.named {
 		if _, _, found := check_newest(machines, ref); !found {
 			planned := false
 			for def in cfg.definitions {
 				planned |= def.name == ref.name && def.rebuild != {} && slice.contains(def.providers, pool.provider) && (ref.node == "" || slice.contains(def.nodes, ref.node))
 			}
+			coming |= planned
 			// With another template the pool runs all the same.
 			check_note(c, .Warning if planned || len(places) > 0 else .Failed, what, "no template is built for @%s%s%s", ref.name, on_node(ref.node), " yet. OrcJo builds it once it runs" if planned else ". Build it on the Templates page or with the scripts in templates/")
 		}
 	}
 	if len(places) > 0 {
 		check_note(c, .Ok, what, "%d at most, for %s, from %s", pool.max, strings.join(pool.labels, ", ", context.temp_allocator), strings.join(places[:], ", ", context.temp_allocator))
+	} else if coming {
+		check_note(c, .Warning, what, "it has no template to make machines from yet, so its jobs wait until one is built")
 	} else {
 		check_note(c, .Failed, what, "it has no template to make machines from now, so its jobs would wait")
 	}
+}
+
+// node_state: whether the platform has a node of this name, and whether it is online.
+node_state :: proc(nodes: []Node, name: string) -> (known, online: bool) {
+	for n in nodes {
+		if n.name == name {
+			return true, n.online
+		}
+	}
+	return
 }
 
 // check_newest finds the template that a pool's @NAME or @NAME:node stands for.
