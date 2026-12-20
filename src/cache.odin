@@ -290,6 +290,8 @@ cache_open :: proc(s: ^Cache_Store, cfg: Cache_Server_Config, now: i64) -> (err:
 		s.next_id = max(s.next_id, id)
 		os.remove(cache_entry_path(s, id))
 	}
+	// Jobs from before may still name their uploads, which are gone. No new one gets such an id.
+	s.next_id = max(s.next_id, now * 1000)
 	s.uploads = make(map[i64]^Cache_Upload)
 	return cache_tidy(s, now)
 }

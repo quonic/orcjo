@@ -285,9 +285,11 @@ test_cache_store_pull_requests :: proc(t: ^testing.T) {
 	other := Cache_Pass{repo = 6}
 	at := time.unix(100, 0)
 
+	_, refusal, _ := cache_reserve(&s, pr, "q", "v", 31, at) // more than half of repo_size
+	testing.expect_value(t, refusal, Cache_Refusal.Too_Big)
 	a := save(t, &s, main, "a", 40, 100)
 	p := save(t, &s, pr, "p", 10, 101)
-	_, refusal, _ := cache_reserve(&s, pr, "q", "v", 22, at) // even without p there is no room
+	_, refusal, _ = cache_reserve(&s, pr, "q", "v", 22, at) // even without p there is no room
 	testing.expect_value(t, refusal, Cache_Refusal.Too_Big)
 	id, _, _ := cache_reserve(&s, pr, "q", "v", 0, at) // it did not say how big it is
 	u := cache_upload(&s, pr, id)
@@ -309,9 +311,12 @@ test_cache_store_pull_requests :: proc(t: ^testing.T) {
 	expect_find(t, &s, other, {"b"}, 107, b)
 
 	// The same key again needs no room besides its own.
-	a = save(t, &s, main, "a", 50, 108)
-	testing.expect_value(t, files_of(&s, "entries"), 2)
-	expect_find(t, &s, other, {"b"}, 108, b)
+	c := save(t, &s, main, "c", 10, 108) // 40 + 10 + 50: all is full, and x had to go
+	expect_find(t, &s, main, {"a"}, 109, a) // so c would go first
+	a = save(t, &s, main, "a", 40, 110)
+	expect_find(t, &s, main, {"a"}, 110, a)
+	expect_find(t, &s, main, {"c"}, 110, c)
+	expect_find(t, &s, other, {"b"}, 110, b)
 
 	// Uploads: all pull requests together get half.
 	id, _, _ = cache_reserve(&s, {repo = 8, pr = 1}, "y", "v", 0, at)
@@ -403,7 +408,8 @@ test_cache_store_restart :: proc(t: ^testing.T) {
 	expect_find(t, &s, main, {"a"}, 100, a)
 	expect_find(t, &s, main, {"b", "c"}, 100, 0)
 	testing.expect(t, files_of(&s, "entries") == 1 && files_of(&s, "uploads") == 0)
-	testing.expect(t, save(t, &s, main, "d", 10, 100) > 50) // no id again
+	d := save(t, &s, main, "d", 10, 100)
+	testing.expect(t, d > 50 && d > 100 * 1000) // no id again, also not of an upload that was never finished
 }
 
 // ---- over HTTP ----
@@ -535,31 +541,40 @@ test_cache_http :: proc(t: ^testing.T) {
 
 	// Bad pieces.
 	id = put(t, pr, archive[:1000])
+	junk := make([]u8, 100, context.temp_allocator)
 	for bad in ([]struct {
 		range: string,
 		want:  int,
 	}{{"bytes 0-1000/*", 413}, {"bytes 0-4/*", 400}, {"bytes 0-98/*", 400}, {"bytes 5-4/*", 400}, {"0-99", 400}, {"bytes -1-99/*", 400}}) {
-		status, _ = ask(t, "PATCH", fmt.tprintf("%s/caches/%d", pr, id), archive[:100], fmt.tprintf("Content-Range: %s", bad.range))
+		status, _ = ask(t, "PATCH", fmt.tprintf("%s/caches/%d", pr, id), junk, fmt.tprintf("Content-Range: %s", bad.range))
 		testing.expectf(t, status == bad.want, "%s: %d", bad.range, status)
 	}
+	// Less than it said.
+	status, _ = ask(t, "PATCH", fmt.tprintf("%s/caches/%d", pr, id), archive[200:300], "Content-Range: bytes 200-999/*")
+	testing.expect_value(t, status, 400)
 	// A piece that breaks off leaves nothing behind that blocks the commit, or the space of others.
 	{
 		socket, derr := net.dial_tcp(net.Endpoint{net.IP4_Loopback, s.c.server.endpoint.port})
 		testing.expect(t, derr == nil)
 		path := fmt.tprintf("%s/caches/%d", pr, id)[len(s.base):]
-		net.send_tcp(socket, transmute([]u8)fmt.tprintf("PATCH %s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Range: bytes 0-999/*\r\nContent-Length: 1000\r\n\r\n", path))
-		reply: [64]u8
-		n, _ := net.recv_tcp(socket, reply[:]) // the server has begun with the piece
-		testing.expect(t, strings.has_prefix(string(reply[:n]), "HTTP/1.1 100"), string(reply[:n]))
-		net.send_tcp(socket, transmute([]u8)string("abc"))
+		net.send_tcp(socket, transmute([]u8)fmt.tprintf("PATCH %s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Range: bytes 900-999/*\r\nContent-Length: 100\r\n\r\n", path))
+		line: [64]u8
+		n, _ := net.recv_tcp(socket, line[:]) // the server has begun with the piece
+		testing.expect(t, strings.has_prefix(string(line[:n]), "HTTP/1.1 100"), string(line[:n]))
+		net.send_tcp(socket, archive[900:903])
 		commit := fmt.tprintf("%s/caches/%d", pr, id)
+		// Another one with the same bytes does not end it.
+		status, _ = ask(t, "PATCH", commit, archive[900:1000], "Content-Range: bytes 900-999/*")
+		testing.expect_value(t, status, 200)
 		status, _ = ask(t, "POST", commit, transmute([]u8)string("{}"))
 		testing.expect_value(t, status, 409)
 		net.close(socket)
-		for status = 409; status == 409; {
+		for since := time.now(); status == 409 && time.since(since) < 15 * time.Second; {
 			status, _ = ask(t, "POST", commit, transmute([]u8)string("{}"))
 		}
 		testing.expect_value(t, status, 200)
+		status, reply = ask(t, "GET", fmt.tprintf("%s/artifacts/%d", pr, id))
+		testing.expect(t, status == 200 && string(reply) == string(archive[:1000]), "a bad piece was written")
 	}
 	// Only a PATCH may be big, whether it says so or not.
 	for header in ([]string{"X-A: b", "Transfer-Encoding: chunked"}) {
