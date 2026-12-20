@@ -359,13 +359,18 @@ lv_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	}
 
 	// The template's definition takes the build's place (the same UUID): no seed, the serial
-	// number that job VMs need, and the tags that make pools use it.
+	// number that job VMs need. The tags that make pools use it come last, after the test.
 	domain.description = fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)
-	domain.tags = template_tags(def.name, time.time_to_unix(time.now()))
 	domain.serial = LV_TEMPLATE_SERIAL
 	domain.seed = ""
 	if _, err = virsh(p, "define", "/dev/stdin", stdin = lv_build_xml(domain)); err != "" {
 		return "", fmt.tprintf("turning the VM into a template: %s", err)
+	}
+	if err = build_trial(p, b, name); err != "" {
+		return
+	}
+	if err = lv_set_tags(p, "", name, template_tags(def.name, time.time_to_unix(time.now())), ""); err != "" {
+		return "", fmt.tprintf("giving the template its tags: %s", err)
 	}
 	done = true
 	return name, ""
@@ -644,11 +649,16 @@ lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	}
 
 	// The template's definition takes the build's place: the same UUID, so the firmware's
-	// variables stay, no CDs, and the tags that make pools use it.
+	// variables stay, and no CDs. The tags that make pools use it come last, after the test.
 	domain.description = fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)
-	domain.tags = template_tags(def.name, time.time_to_unix(time.now()))
 	if _, err = virsh(p, "define", "/dev/stdin", stdin = lv_windows_xml(domain, nil)); err != "" {
 		return "", fmt.tprintf("turning the VM into a template: %s", err)
+	}
+	if err = build_trial(p, b, name); err != "" {
+		return
+	}
+	if err = lv_set_tags(p, "", name, template_tags(def.name, time.time_to_unix(time.now())), ""); err != "" {
+		return "", fmt.tprintf("giving the template its tags: %s", err)
 	}
 	done = true
 	return name, ""

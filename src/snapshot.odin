@@ -20,6 +20,7 @@ Shared_Snapshot :: struct {
 	build_asks:    [dynamic]Build_Ask, // builds asked for since the last tick (builds.odin)
 	build_stops:   map[string]string, // build handle -> the user who stops it (both heap-owned)
 	template_removals: map[string]Template_Removal, // template key -> (keys heap-owned)
+	template_marks: map[string]Template_Mark, // template key -> (keys heap-owned); template_trial.odin
 	started:       time.Time,
 	poll_interval: int, // seconds
 	forgejo_url:   string, // without a / at the end
@@ -72,6 +73,7 @@ Template_State :: enum {
 	Used, // a pool clones from it
 	Replaced, // no pool does, since a newer template of its definition is on the same node
 	Unused, // no pool names it or its definition
+	Rejected, // someone set it aside, and no pool names it by its id
 }
 
 Template_View :: struct {
@@ -83,6 +85,8 @@ Template_View :: struct {
 	state:      Template_State,
 	pools:      [dynamic]string, // the pools that clone from it
 	machines:   int, // OrcJo's machines made from it
+	rejected:   bool, // someone set it aside
+	before:     string, // the template pools go back to if this one is set aside, or ""
 }
 
 Machine_State :: enum {
@@ -157,6 +161,7 @@ shared_make :: proc(cfg: Config) -> ^Shared_Snapshot {
 	s.removals = make(map[string]Removal)
 	s.build_stops = make(map[string]string)
 	s.template_removals = make(map[string]Template_Removal)
+	s.template_marks = make(map[string]Template_Mark)
 	return s
 }
 
@@ -428,7 +433,7 @@ template_views :: proc(d: ^Daemon, v: ^Tick_View, a: runtime.Allocator) -> []Tem
 				continue
 			}
 			definition, built, _ := parse_template_tags(m.tags)
-			append(&out, Template_View{id = strings.clone(m.id, a), provider = d.cfg.providers[pi].name, node = strings.clone(m.node, a), definition = strings.clone(definition, a), built = built})
+			append(&out, Template_View{id = strings.clone(m.id, a), provider = d.cfg.providers[pi].name, node = strings.clone(m.node, a), definition = strings.clone(definition, a), built = built, rejected = template_rejected(m.tags), before = strings.clone(template_before(tp.machines, m) or_else "", a)})
 		}
 	}
 	for p, i in d.cfg.pools {
@@ -462,8 +467,12 @@ template_views :: proc(d: ^Daemon, v: ^Tick_View, a: runtime.Allocator) -> []Tem
 		if t.state == .Used || t.definition == "" {
 			continue
 		}
+		if t.rejected {
+			t.state = .Rejected
+			continue
+		}
 		for other in out {
-			if other.provider == t.provider && other.node == t.node && other.definition == t.definition && other.built > t.built {
+			if other.provider == t.provider && other.node == t.node && other.definition == t.definition && !other.rejected && other.built > t.built {
 				t.state = .Replaced
 			}
 		}

@@ -49,6 +49,7 @@ Definition :: struct {
 	vga:       string, // Proxmox: the display
 	iso:       string, // Windows: the file name of the installation ISO on the provider
 	updates:   bool, // Windows: install Windows' updates in the build
+	test:      bool, // make a machine from a new template before pools use it (template_trial.odin)
 	provision: string, // Windows: a script of the site's own, on OrcJo's host, run after OrcJo's ("" = none)
 	rebuild:   Rebuild,
 	keep:      int, // templates a newer one has replaced that stay, on each provider and node
@@ -362,6 +363,13 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		def.vga = strings.clone(get(m, section, "vga", "std" if def.base.windows else "serial0"))
 		def.iso = strings.clone(get(m, section, "iso", def.base.iso))
 		def.provision = strings.clone(get(m, section, "provision"))
+		switch get(m, section, "test", "on") {
+		case "on", "true", "yes", "1":
+			def.test = true
+		case "off", "false", "no", "0":
+		case:
+			return {}, fmt.tprintf("config: [%s] test must be on or off", section)
+		}
 		switch get(m, section, "updates", "on") {
 		case "on", "true", "yes", "1":
 			def.updates = true

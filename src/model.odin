@@ -27,6 +27,7 @@ TAG_JOB :: "orcjo-job"
 TAG_WARM :: "orcjo-warm"
 TAG_KEPT :: "orcjo-kept"
 TAG_TEMPLATE :: "orcjo-template"
+TAG_REJECTED :: "orcjo-rejected" // with TAG_TEMPLATE: someone set it aside, pools don't use it (template_trial.odin)
 
 Owned_Vm :: struct {
 	provider:  int, // index in Config.providers
@@ -132,7 +133,7 @@ parse_template_ref :: proc(s: string) -> (ref: Template_Ref, is_ref: bool, ok: b
 }
 
 // pool_templates is what a pool clones from right now: the templates it names by id, and for each
-// definition it names the newest template on each node. machines is the provider's list. The
+// definition it names the newest template on each node that nobody set aside. machines is the provider's list. The
 // result's strings are the pool's and the list's.
 pool_templates :: proc(p: Pool, machines: []Machine) -> []Template {
 	out := make([dynamic]Template, 0, len(p.templates) + len(p.named), context.temp_allocator)
@@ -149,7 +150,7 @@ pool_templates :: proc(p: Pool, machines: []Machine) -> []Template {
 		newest := make(map[string]int, 4, context.temp_allocator) // node -> index in machines
 		for m, i in machines {
 			name, built := template_of(m) or_continue
-			if name != ref.name || (ref.node != "" && ref.node != m.node) {
+			if template_rejected(m.tags) || name != ref.name || (ref.node != "" && ref.node != m.node) {
 				continue
 			}
 			if j, found := newest[m.node]; found {

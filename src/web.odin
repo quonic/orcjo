@@ -163,6 +163,8 @@ web_routes :: proc(w: ^Web) {
 	user_form(r, "/templates/builds/stop", build_stop_submit)
 	user_page(r, "/templates/remove", template_remove_page)
 	user_form(r, "/templates/remove", template_remove_submit)
+	user_page(r, "/templates/back", template_back_page)
+	user_form(r, "/templates/back", template_back_submit)
 	user_page(r, "/machines/remove", machine_remove_page)
 	user_form(r, "/machines/remove", machine_remove_submit)
 	user_form(r, "/pools/pause", pool_pause_submit)
@@ -522,6 +524,38 @@ template_remove_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 		return
 	}
 	send_page(ctx, rq, page)
+}
+
+@(private = "file")
+template_back_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	zone := request_zone(ctx, rq.w)
+	page: Page
+	found: bool
+	{
+		sync.guard(&rq.w.shared.mu)
+		page, found = template_back_view(rq.w.shared, http.query_get(ctx, "template"), zone)
+	}
+	if !found { // set aside already, or there is none to go back to
+		redirect(ctx, "/templates")
+		return
+	}
+	send_page(ctx, rq, page)
+}
+
+// template_back_submit sets a template aside, or with again=1 takes that back.
+@(private = "file")
+template_back_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	s := rq.w.shared
+	key := rq.form["template"]
+	reject := rq.form["again"] == ""
+	{
+		sync.guard(&s.mu)
+		if t, found := template_find(s, key); found && (t.rejected if !reject else t.before != "") {
+			log.infof("web: %q %s template %s from %s", rq.session.user, "sets aside" if reject else "uses again", key, client_address(ctx))
+			template_mark_ask(s, key, rq.session.user, reject)
+		}
+	}
+	redirect(ctx, "/templates")
 }
 
 @(private = "file")

@@ -330,6 +330,7 @@ proxmox_provider := Provider_Type {
 	logs            = pve_logs,
 	build_check     = pve_build_check,
 	build           = pve_build,
+	mark_template   = proc(p: ^Provider, node, id, tags: string, rejected: bool) -> string {return pve_set_tags(p, node, id, tags, "")},
 	remove_template = pve_provider_destroy,
 }
 
