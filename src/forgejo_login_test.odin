@@ -227,7 +227,9 @@ test_web_forgejo_login :: proc(t: ^testing.T) {
 		has(t, r, "https://git.example.com/login/oauth/authorize?client_id=app&redirect_uri=http%3A%2F%2Forcjo.test%2Flogin%2Fforgejo%2Fcallback&response_type=code&scope=openid%20profile%20groups&state=", loc)
 		has(t, r, "&code_challenge_method=S256", loc)
 		v := value(r, "orcjo-login")
-		testing.expect(t, len(v) == 32 + 1 + 64 && strings.contains(r, fmt.tprintf("&state=%s&", v[:32])) && !strings.contains(r[strings.index(r, "/authorize"):][:300], v[33:]), r, loc = loc)
+		_, _, address := strings.partition(r, "/authorize?")
+		address, _, _ = strings.partition(address, "\r\n")
+		testing.expect(t, len(v) == 32 + 1 + 64 && strings.contains(r, fmt.tprintf("&state=%s&", v[:32])) && !strings.contains(address, v[33:]), r, loc = loc)
 		testing.expect(t, strings.contains(r, "HttpOnly") && strings.contains(r, "SameSite=Lax") && strings.contains(r, "Max-Age=600"), r, loc = loc)
 		return fmt.tprintf("orcjo-login=%s", v), v[:32]
 	}
