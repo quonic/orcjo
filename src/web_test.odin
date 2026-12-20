@@ -564,7 +564,7 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, post(t, &s, cookie, "/config/save", save("another", three)), "changed in the meantime")
 	has(t, post(t, &s, cookie, "/config/save", save(WEB_TEST_INI, ini_set(WEB_TEST_INI, "pool.a", "max", "-1"))), "HTTP/1.1 422")
 	evil := ini_set(WEB_TEST_INI, "forgejo", "url", "https://evil.test/")
-	has(t, post(t, &s, cookie, "/config/review", fmt.tprintf("text=%s", url_escape_string(evil))), "Your password")
+	has(t, post(t, &s, cookie, "/config/review", fmt.tprintf("text=%s", url_escape_string(evil))), "Your own password")
 	has(t, post(t, &s, cookie, "/config/save", save(WEB_TEST_INI, evil)), "HTTP/1.1 422")
 	has(t, post(t, &s, cookie, "/config/save", save(WEB_TEST_INI, evil, "wrong")), "HTTP/1.1 422")
 	has(t, request(t, &s, "POST", "/config/save", strings.concatenate({cookie, FORM, "Origin: https://evil.test\r\n"}, context.temp_allocator), save(WEB_TEST_INI, three)), "HTTP/1.1 403")

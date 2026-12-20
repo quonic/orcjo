@@ -109,7 +109,7 @@ progress::-moz-progress-bar { background: var(--meter); border-radius: 4px; }
 form { display: grid; gap: 14px; }
 label { display: grid; gap: 4px; font-size: 14px; font-weight: 550; }
 input { font: inherit; padding: 8px 10px; color: var(--ink); background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; width: 100%; }
-button.primary { font: inherit; font-weight: 600; padding: 9px 16px; border: 0; border-radius: 6px; background: var(--accent); color: var(--accent-ink); cursor: pointer; justify-self: start; }
+button.primary, a.primary { font: inherit; font-weight: 600; padding: 9px 16px; border: 0; border-radius: 6px; background: var(--accent); color: var(--accent-ink); cursor: pointer; justify-self: start; }
 .narrow .notice { margin-bottom: 14px; }
 
 button { cursor: pointer; }
@@ -182,7 +182,8 @@ textarea { width: 100%; font: 13px/1.5 ui-monospace, "Cascadia Mono", Menlo, mon
 /* Sign-in and setup. */
 .front { display: grid; place-items: center; min-height: 100vh; padding: 24px 16px; }
 .front main { width: 100%; max-width: 400px; padding: 28px; display: grid; gap: 16px; }
-.front button.primary { justify-self: stretch; }
+.front .primary { justify-self: stretch; }
+a.primary { text-align: center; text-decoration: none; }
 
 @media (max-width: 720px) {
   .shell { grid-template: "side" auto "top" auto "main" 1fr / minmax(0, 1fr); }

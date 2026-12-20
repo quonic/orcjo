@@ -161,6 +161,11 @@ render_page :: proc(s: Session, page: Page) -> string {
 render_account :: proc(s: Session, problem: string, changed: bool) -> string {
 	b := page_builder()
 	shell_start(&b, s, .None, "Account settings")
+	if s.forgejo {
+		html(&b, `<section class="card narrow"><h2>{}</h2><p>You sign in with Forgejo: your password is there. OrcJo's configuration says what you may do here, and OrcJo looks at that and at your teams in Forgejo each time you sign in, at least once a day.</p></section>`, s.user)
+		shell_end(&b)
+		return strings.to_string(b)
+	}
 	html(&b, `<section class="card narrow"><h2>Change password</h2>`)
 	if changed {
 		html(&b, `<p class="notice good" role="status">Your password is changed. Any other sessions you had are signed out.</p>`)
@@ -202,10 +207,15 @@ front_start :: proc(b: ^strings.Builder, title: string) {
 `, asset_version, title)
 }
 
-render_login :: proc(name, problem: string) -> string {
+render_login :: proc(name, problem: string, forgejo := false) -> string {
 	b := page_builder()
 	front_start(&b, "Sign in to OrcJo")
 	form_problem(&b, problem)
+	if forgejo {
+		html(&b, `<a class="primary" href="/login/forgejo">Sign in with Forgejo</a>
+<p class="foot">Or with an account of OrcJo's own:</p>
+`)
+	}
 	html(
 		&b,
 		`<form method="post" action="/login">

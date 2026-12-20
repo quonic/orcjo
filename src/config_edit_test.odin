@@ -307,11 +307,11 @@ test_config_template_forms :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(list[0], "when someone asks for it on the Templates page"), list[0])
 
 	// While a template is being built the review has no button to save, but one to stop the build.
-	review := review_view(c, {text = text, title = "Review the change"}, &s, env)
+	review := review_view(c, {text = text, title = "Review the change"}, {}, &s, env)
 	testing.expect(t, strings.contains(review.live, `action="/config/save"`) && strings.contains(review.live, `name="password"`), review.live)
 	cur := Snapshot{}
 	cur.targets = {{definition = "fedora-45", provider = "p", node = "n", building = "ab12cd34"}}
 	s.cur = &cur
-	review = review_view(c, {text = text, title = "Review the change"}, &s, env)
+	review = review_view(c, {text = text, title = "Review the change"}, {}, &s, env)
 	testing.expect(t, !strings.contains(review.live, `action="/config/save"`) && strings.contains(review.live, `action="/templates/builds/stop"`) && strings.contains(review.live, "Template fedora-45 is being built on p, n."), review.live)
 }

@@ -12,6 +12,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v4
+        with:
+          persist-credentials: false # the build needs none
       - uses: https://data.forgejo.org/actions/cache@v4
         with:
           path: .cache/odin
@@ -28,10 +30,12 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          call() { curl -fsS -H "Authorization: token $TOKEN" "$@"; }
+          call() { curl -fsS -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") "$@"; }
           notes="Linux on x86-64 with glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, Debian 12 or later) and the system's libcurl and SQLite. See deploy/install.sh."
           id=$(jq -n --arg tag "$TAG" --arg body "$notes" '{tag_name: $tag, name: $tag, body: $body, draft: true, prerelease: ($tag | contains("-"))}' |
             call -H 'Content-Type: application/json' -d @- "$API" | jq -e .id)
+          # Half a release is of no use, and it would be in the way of the next try.
+          trap 'call -X DELETE "$API/$id"' ERR
           for file in dist/*; do
             call -F "attachment=@$file" "$API/$id/assets?name=$(basename "$file")" >/dev/null
           done

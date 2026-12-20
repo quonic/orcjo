@@ -21,12 +21,17 @@ when you run OrcJo, and what is the project's.
 
 A [release](https://git.spyingwind.com/quonic/orcjo/releases) has a binary for Linux on x86-64, with
 its checksum. It needs the system's libcurl and SQLite (Debian and Ubuntu: `libcurl4` and
-`libsqlite3-0`) and glibc 2.34 or newer: RHEL 9, Ubuntu 22.04, Debian 12 or later. On Fedora and RHEL it prints one line about libcurl's "version information"
-when it starts, which means nothing. To install or update OrcJo on a server over SSH, from a checkout of the same version:
+`libsqlite3-0`) and glibc 2.34 or newer: RHEL 9, Ubuntu 22.04, Debian 12 or later. On Fedora and
+RHEL it prints one line about libcurl's "version information" when it starts, which means nothing. To
+install or update OrcJo on a server over SSH, from a checkout of the same version:
 
 ```sh
 RELEASE=v0.1.0 deploy/install.sh USER@HOST orcjo.ini .env
 ```
+
+While the repository is private, also set `RELEASE_TOKEN` to a Forgejo token that can read it
+(`read:repository`). The script checks the download against the release's checksum. That finds a damaged
+file, not a forged release: both come from the same place.
 
 `orcjo --version` says which version it is, and so do the log at each start and the foot of the web
 interface's pages. The numbers follow [semantic versioning](https://semver.org/): before 1.0, a new

@@ -448,7 +448,7 @@ config_consequences :: proc(old, new: Config_Outline, s: ^Shared_Snapshot) -> []
 }
 
 // review_view shows what a change does to the file, with the button that saves it.
-review_view :: proc(c: Config_State, r: Config_Review, s: ^Shared_Snapshot, getenv: proc(key: string) -> string) -> Page {
+review_view :: proc(c: Config_State, r: Config_Review, who: Session, s: ^Shared_Snapshot, getenv: proc(key: string) -> string) -> Page {
 	b := page_builder()
 	html(&b, `<section class="card"><h2>{}</h2>`, r.title)
 	if r.problem != "" {
@@ -477,7 +477,7 @@ review_view :: proc(c: Config_State, r: Config_Review, s: ^Shared_Snapshot, gete
 		html(&b, `<form method="post" action="/config/save"><input type="hidden" name="base" value="{}"><textarea name="text" hidden>
 {}</textarea>`, text_id(c.text), r.text)
 		if config_needs_password(c.text, r.text) {
-			html(&b, `<label class="short">Your password<input type="password" name="password" autocomplete="current-password" required><small>This changes more than pools: it can decide where OrcJo sends its tokens.</small></label>`)
+			own_password(&b, who, "password", "This changes more than pools: it can decide where OrcJo sends its tokens.")
 		}
 		if c.file.supervised {
 			html(&b, `<p class="foot">OrcJo finishes the machines it is making, then restarts. Running jobs go on.</p>`)

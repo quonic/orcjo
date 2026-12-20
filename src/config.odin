@@ -98,6 +98,7 @@ Web_Config :: struct {
 	data_dir:      string, // where the database is
 	history_days:  int, // how long the history of a job is kept
 	metrics_token: string, // what a monitoring system sends to read /metrics; "" for none
+	login:         Forgejo_Login, // signing in with Forgejo
 }
 
 // config_load parses the INI text. Secrets are looked up with getenv (injectable for tests).
@@ -151,6 +152,7 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 			if cfg.web.metrics_token, e = secret(m, "web", "metrics_token", getenv); e != "" {return {}, e}
 			cfg.web.metrics_token = strings.clone(cfg.web.metrics_token)
 		}
+		if cfg.web.login, e = forgejo_login_config(m, cfg.forgejo_url, cfg.web, getenv); e != "" {return {}, e}
 	} else if "web" in m {
 		return {}, "config: [web] listen is required"
 	}

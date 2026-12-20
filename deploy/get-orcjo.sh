@@ -15,7 +15,8 @@ if [ -n "${RELEASE:-}" ]; then
 		if [ -n "${RELEASE_TOKEN:-}" ]; then printf 'header = "Authorization: token %s"\n' "$RELEASE_TOKEN"; fi |
 			curl -fsSL --retry 3 -o "$dir/$file" -K - "${RELEASE_REPO:-https://git.spyingwind.com/quonic/orcjo}/releases/download/$RELEASE/$file"
 	done
-	(cd "$dir" && sha256sum --quiet -c "$name.sha256")
+	# It is from the same place as the binary: it finds a damaged download, not a forged release.
+	(cd "$dir" && echo "$(cut -d' ' -f1 "$name.sha256")  $name" | sha256sum --quiet -c -)
 	install -m 0755 "$dir/$name" build/orcjo
 elif [ -n "${BINARY:-}" ]; then
 	install -m 0755 "$BINARY" build/orcjo
