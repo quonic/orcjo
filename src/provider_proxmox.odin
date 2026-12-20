@@ -56,8 +56,9 @@ Pve_Task_Status :: struct {
 }
 
 Pve_Vm_Status :: struct {
-	status: string,
-	uptime: i64,
+	status:    string,
+	uptime:    i64,
+	diskwrite: i64, // bytes since it started
 }
 
 pve_make :: proc(urls: []string, token_id, token_secret: string, resolve: []string, allocator := context.allocator) -> Pve {

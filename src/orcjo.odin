@@ -78,6 +78,7 @@ Daemon :: struct {
 	build_failed:    map[string]Build_Failure, // target -> its last build, if that failed (guarded by mu; keys heap-owned)
 	build_leftovers: map[string]bool, // machines a build seems to have left behind (main thread only; keys heap-owned)
 	remove_failed:   map[string]time.Time, // template key -> when to try again to remove it (main thread only; keys heap-owned)
+	removed:         map[string]time.Time, // template key -> when it was removed, for TEMPLATE_GONE_HOLD (main thread only; keys heap-owned)
 	zone:            Zone, // the server's time zone, for schedules by the clock (main thread only)
 	zone_loaded:     bool,
 }
@@ -335,6 +336,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.build_failed = make(map[string]Build_Failure)
 	d.build_leftovers = make(map[string]bool)
 	d.remove_failed = make(map[string]time.Time)
+	d.removed = make(map[string]time.Time)
 	d.provider_down = make([]bool, len(cfg.providers))
 	d.provider_ok_at = make([]time.Time, len(cfg.providers))
 	d.once = once

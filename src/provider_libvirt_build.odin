@@ -16,6 +16,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -369,8 +370,8 @@ lv_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	if err = build_trial(p, b, name); err != "" {
 		return
 	}
-	if err = lv_set_tags(p, "", name, template_tags(def.name, time.time_to_unix(time.now())), ""); err != "" {
-		return "", fmt.tprintf("giving the template its tags: %s", err)
+	if err = build_tag(p, b, name, ""); err != "" {
+		return
 	}
 	done = true
 	return name, ""
@@ -612,15 +613,6 @@ lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	if err = lv_start(p, "", name); err != "" {
 		return
 	}
-	// The ISO's loader waits for a key ("Press any key to boot from CD or DVD").
-	for _ in 0 ..< WIN_KEY_PRESSES {
-		virsh(p, "send-key", name, "KEY_ENTER")
-		if !build_wait(b, time.Second) {
-			return "", BUILD_STOPPED
-		}
-	}
-	build_log(b, "VM %s started; Windows installs itself (15 to 30 minutes)", name)
-
 	g := Win_Guest {
 		b = b,
 		p = p,
@@ -632,7 +624,28 @@ lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 			state, serr := virsh(g.p, "domstate", g.id)
 			return serr == "" && strings.trim_space(state) == "shut off"
 		},
+		press = proc(g: ^Win_Guest) -> string {
+			_, err := virsh(g.p, "send-key", g.id, "KEY_ENTER")
+			return err
+		},
+		written = proc(g: ^Win_Guest) -> (bytes: i64, ok: bool) {
+			stats, serr := virsh(g.p, "domblkstat", g.id, "vda")
+			if serr != "" {
+				return
+			}
+			text := strings.trim_space(between(strings.concatenate({stats, "\n"}, context.temp_allocator), "wr_bytes ", "\n"))
+			bytes, ok = strconv.parse_i64(text, 10)
+			return
+		},
+		reset = proc(g: ^Win_Guest) -> string {
+			_, err := virsh(g.p, "reset", g.id)
+			return err
+		},
 	}
+	if err = windows_boot_installer(&g); err != "" {
+		return
+	}
+	build_log(b, "VM %s started; Windows installs itself (15 to 30 minutes)", name)
 	if err = windows_wait_install(&g); err != "" {
 		return
 	}
@@ -657,8 +670,8 @@ lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	if err = build_trial(p, b, name); err != "" {
 		return
 	}
-	if err = lv_set_tags(p, "", name, template_tags(def.name, time.time_to_unix(time.now())), ""); err != "" {
-		return "", fmt.tprintf("giving the template its tags: %s", err)
+	if err = build_tag(p, b, name, ""); err != "" {
+		return
 	}
 	done = true
 	return name, ""

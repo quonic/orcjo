@@ -16,6 +16,7 @@ import "core:time"
 
 TRIAL_TIME_LINUX :: 10 * time.Minute
 TRIAL_TIME_WINDOWS :: 40 * time.Minute // specialize, OOBE and the first logon
+TEMPLATE_GONE_HOLD :: time.Minute // a list may show a removed template for a while: pools can't go back to it
 BOOTSTRAP_READY :: "waiting for a job" // what the bootstraps write, see templates/ and images/
 
 // build_trial tests the template that a build has made. A provider's build calls it when the template
@@ -162,7 +163,19 @@ template_mark_ask :: proc(s: ^Shared_Snapshot, key, user: string, reject: bool) 
 }
 
 // mark_templates does what template_mark_ask noted. What a provider that does not answer has waits.
-mark_templates :: proc(d: ^Daemon, tp: []Tick_Provider) {
+// removals: the templates someone wants removed in this tick; pools can't go back to those. changed:
+// the providers whose templates it set aside or took back.
+mark_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]string) -> (changed: []bool) {
+	changed = make([]bool, len(d.cfg.providers), context.temp_allocator)
+	old := make([dynamic]string, 0, 2, context.temp_allocator)
+	for key, at in d.removed {
+		if time.since(at) > TEMPLATE_GONE_HOLD {
+			append(&old, key)
+		}
+	}
+	for key in old {
+		key_drop(&d.removed, key)
+	}
 	if d.shared == nil {
 		return
 	}
@@ -188,19 +201,26 @@ mark_templates :: proc(d: ^Daemon, tp: []Tick_Provider) {
 		return
 	}
 	for &pr, pi in d.cfg.providers {
-		if pr.type.mark_template == nil {
+		if pr.type.mark_template == nil || !tp[pi].ok {
 			continue
 		}
+		stay := make([dynamic]Machine, 0, len(tp[pi].machines), context.temp_allocator)
 		for m in tp[pi].machines {
+			if key := template_key(pr.name, m.node, m.id); key not_in removals && key not_in d.removed {
+				append(&stay, m)
+			}
+		}
+		for m in stay {
 			mark := marks[template_key(pr.name, m.node, m.id)] or_continue
 			if _, _, finished := template_of(m); !finished || template_rejected(m.tags) == mark.reject {
 				continue
 			}
 			what := "use it again"
 			if mark.reject {
-				before, found := template_before(tp[pi].machines, m)
+				before, found := template_before(stay[:], m)
 				if !found {
-					continue // there is none to go back to any more
+					log.warnf("template %s on %s%s: %q wants pools to go back, but there is none before it any more", m.id, pr.name, on_node(m.node), mark.user)
+					continue
 				}
 				what = fmt.tprintf("go back to %s", before)
 			}
@@ -208,8 +228,25 @@ mark_templates :: proc(d: ^Daemon, tp: []Tick_Provider) {
 			if err := pr.type.mark_template(&pr, m.node, m.id, template_mark_tags(m.tags, mark.reject), mark.reject); err != "" {
 				log.errorf("template %s on %s%s: changing its tags: %s", m.id, pr.name, on_node(m.node), err)
 			}
+			changed[pi] = true // also after an error: it may have been done
 		}
 	}
+	return
+}
+
+// build_tag gives a finished template the tags that make pools use it. It tries again: if only the
+// answer got lost, the template is in use, and must not go as a failed build's.
+build_tag :: proc(p: ^Provider, b: ^Build, id, prefix: string) -> (err: string) {
+	tags := strings.concatenate({prefix, template_tags(b.def.name, time.time_to_unix(time.now()))}, context.temp_allocator)
+	for try in 0 ..< 3 {
+		if try > 0 && !build_wait(b, 5 * time.Second) {
+			break
+		}
+		if err = p.type.set_tags(p, b.node, id, tags, ""); err == "" {
+			return ""
+		}
+	}
+	return fmt.tprintf("giving the template its tags: %s", err)
 }
 
 // template_mark_tags adds TAG_REJECTED to a template's tags, or takes it away. Others stay.
