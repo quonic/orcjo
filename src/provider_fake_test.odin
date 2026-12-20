@@ -1895,6 +1895,20 @@ test_memory_used :: proc(t: ^testing.T) {
 	short: []Mem_Need
 	_, short, ok = place(d, pool, tp)
 	testing.expect(t, !ok && len(short) == 2 && short[0] == {{0, "a"}, 12 * GIB} && short[1] == {{0, "b"}, 8 * GIB})
+	// A host, whose own memory OrcJo does not know: one poll gets as many machines there as max_memory
+	// allows, also after a pool that has no template yet.
+	clear(&d.view.memory)
+	host := []Tick_Provider{{ok = true, machines = {{id = "tpl", template = true, mem = 4 * GIB}}}}
+	pool.templates = nil
+	_, short, ok = place(d, pool, host)
+	testing.expect(t, !ok && len(short) == 0)
+	pool.templates = {{id = "tpl"}}
+	for _ in 0 ..< 4 {
+		tpl, _, ok = place(d, pool, host)
+		testing.expect(t, ok && tpl.id == "tpl")
+	}
+	_, short, ok = place(d, pool, host)
+	testing.expect(t, !ok && len(short) == 1 && short[0] == {{0, ""}, 4 * GIB})
 	testing.expect_value(t, gib_text(1536 << 20), "1.5 GiB")
 	testing.expect_value(t, gib_text(512 << 20), "512 MiB")
 

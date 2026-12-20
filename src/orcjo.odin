@@ -883,7 +883,7 @@ place :: proc(d: ^Daemon, pool: Pool, tp: []Tick_Provider) -> (tpl: Template, sh
 	if !t.nodes.loaded {
 		t.nodes.loaded = true
 		err: string
-		if t.nodes.nodes, err = provider_nodes(pr, pool.templates); err != "" {
+		if t.nodes.nodes, err = provider_nodes(pr); err != "" {
 			log.errorf("provider %s: listing nodes: %s", pr.name, err)
 		} else {
 			t.nodes.ok = true

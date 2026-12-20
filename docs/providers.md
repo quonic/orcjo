@@ -49,6 +49,8 @@ max_memory = 48g
 - A machine counts with the memory its template gives it (on Podman, with `memory`), from the moment
   OrcJo decides to make it until it is destroyed or switched off. Warm machines, failed ones that are
   kept and template builds count too. What is not OrcJo's does not count.
+- Without it, OrcJo does not mind how full a node is: it only prefers the one with most free memory. A
+  pool's `max` is the limit then.
 - A job that does not fit goes to the next pool that can run it, or waits. A template build that does
   not fit waits. The web interface says why, and its Overview page shows how much is in use.
 - What waits goes before warm machines: OrcJo makes no new ones where it could run, and destroys idle

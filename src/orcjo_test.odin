@@ -267,10 +267,10 @@ test_pick_template :: proc(t: ^testing.T) {
 	tpl, ok = pick_template(pool, nodes)
 	testing.expect(t, ok && tpl.node == "pve1")
 
-	// A provider without placement: one node per template node, the first template wins.
+	// A provider without placement: one node, the first template wins.
 	single := Pool{templates = {{id = "ubuntu"}, {id = "ubuntu-2"}}}
 	fake := Provider{name = "x", type = &fake_provider_type}
-	ns, _ := provider_nodes(&fake, single.templates)
+	ns, _ := provider_nodes(&fake)
 	testing.expect_value(t, len(ns), 1)
 	tpl, ok = pick_template(single, ns)
 	testing.expect(t, ok && tpl.id == "ubuntu")
