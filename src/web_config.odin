@@ -36,6 +36,7 @@ section_title :: proc(section: string) -> string {
 	case "forgejo": return "Forgejo"
 	case "web": return "Web interface"
 	case "notify": return "Notifications"
+	case "cache": return "Job cache"
 	}
 	kind, _, name := strings.partition(section, ".")
 	return fmt.tprintf("%s %s", kind_title(kind), name)
@@ -152,6 +153,7 @@ config_view :: proc(c: Config_State, restarting, building: string, versions: []C
 	row(&b, "forgejo", ini_get(c.m, "forgejo", "url"), action)
 	row(&b, "web", fmt.tprintf("%s, %s days of history", ini_get(c.m, "web", "url", ini_get(c.m, "web", "listen")), ini_get(c.m, "web", "history_days", "90")), action)
 	row(&b, "notify", fmt.tprintf("on, format %s", ini_get(c.m, "notify", "format", "json")) if "notify" in c.m else "off", action)
+	row(&b, "cache", ini_get(c.m, "cache", "url", "off"), action)
 	html(&b, `<tr><td><strong>The whole file</strong></td><td class="wrap">{}</td><td><a href="/config/file" aria-label="{} the whole file">{}</a></td></tr></tbody></table></div></section>`, c.file.path, action, action)
 
 	if len(versions) > 0 {
@@ -242,7 +244,7 @@ form_view :: proc(c: Config_State, f: Config_Form) -> (page: Page, ok: bool) {
 		return Page{menu = .Config, title = "Configuration", fixed = BACK, live = strings.to_string(b)}, true
 	}
 	if !f.adding && f.section not_in c.m {
-		if f.section != "orcjo" && f.section != "notify" { // which may be left out
+		if !section_optional(f.section) {
 			return
 		}
 	}
@@ -300,8 +302,8 @@ form_view :: proc(c: Config_State, f: Config_Form) -> (page: Page, ok: bool) {
 		if !f.adding && (kind == "pool" || kind == "provider" || kind == "template") {
 			html(&b, `<button name="remove" value="1" formnovalidate>Remove this {}</button>`, kind)
 		}
-		if kind == "notify" && f.section in c.m {
-			html(&b, `<button name="remove" value="1" formnovalidate>Turn notifications off</button>`)
+		if (kind == "notify" || kind == "cache") && f.section in c.m {
+			html(&b, `<button name="remove" value="1" formnovalidate>Turn {} off</button>`, "notifications" if kind == "notify" else "the cache")
 		}
 		html(&b, `</div>`)
 	}
@@ -327,7 +329,7 @@ form_apply :: proc(c: Config_State, f: Config_Form) -> (text: string, problem: s
 		if f.section == "provider." {
 			text = ini_set(text, section, "type", f.type)
 		}
-	} else if section not_in c.m && section != "orcjo" && section != "notify" {
+	} else if section not_in c.m && !section_optional(section) {
 		return "", "There is no such section."
 	} else if f.sent["remove"] != "" {
 		return ini_remove_section(text, section), ""

@@ -137,6 +137,19 @@ fj_job :: proc(f: Forgejo, repo: string, job_id: i64) -> (job: Fj_Job, err: stri
 	return
 }
 
+// Fj_Run: what started a workflow run.
+Fj_Run :: struct {
+	trigger_event:        string, // what `on:` in the workflow names: push, pull_request, ...
+	prettyref:            string, // the branch or tag, or #N for pull request N
+	is_fork_pull_request: bool,
+}
+
+// fj_run returns a workflow run (needs read:repository).
+fj_run :: proc(f: Forgejo, repo: string, id: i64) -> (run: Fj_Run, err: string) {
+	_, err = fj_call(f, "GET", fmt.tprintf("repos/%s/actions/runs/%d", repo, id), &run)
+	return
+}
+
 // job_times: when a job's first step started and its last one stopped, as unix times by Forgejo's
 // clock, or 0 if unknown. Forgejo keeps no such times for the job itself.
 job_times :: proc(job: Fj_Job) -> (started, stopped: i64) {

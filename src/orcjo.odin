@@ -120,6 +120,7 @@ g_logger: log.Logger
 SWEEP_EVERY :: 12 // ticks between orphan-runner sweeps
 HANDED_OUT_HOLD :: 30 * time.Second // a warm VM a job took is not offered again within this
 RETRY_BACKOFF :: 60 * time.Second // after a failed launch, wait this long before retrying the job
+CACHE_TRY_TIMEOUT :: 3 // seconds to wait for the cache server before a job starts without it
 POOL_FAILED_HOLD :: 5 * time.Minute // after a failed launch, prefer other pools for this long
 
 main :: proc() {
@@ -127,6 +128,7 @@ main :: proc() {
 	env_file := ""
 	once := false
 	test_notify := false
+	cache_server := false
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
@@ -140,8 +142,10 @@ main :: proc() {
 			once = true
 		case "--test-notify":
 			test_notify = true
+		case "--cache-server":
+			cache_server = true
 		case "-h", "--help":
-			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --test-notify]")
+			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --test-notify | --cache-server]")
 			return
 		case:
 			fmt.eprintfln("orcjo: unknown argument %q", args[i])
@@ -160,7 +164,24 @@ main :: proc() {
 		fmt.eprintfln("orcjo: cannot read config %s", config_path)
 		os.exit(1)
 	}
-	getenv :: proc(key: string) -> string {return os.get_env(key, context.temp_allocator)}
+	getenv := proc(key: string) -> string {return os.get_env(key, context.temp_allocator)}
+	if cache_server {
+		g_logger = log.create_console_logger(.Info, {.Level, .Time, .Short_File_Path, .Line, .Terminal_Color})
+		context.logger = g_logger
+		cfg, err := cache_server_config(string(src), getenv)
+		if err == "" {
+			err = cache_serve(cfg)
+		}
+		fmt.eprintln("orcjo:", err)
+		os.exit(1)
+	}
+	if test_notify {
+		// Started by hand, OrcJo lacks the data directory that systemd gives it. This needs none.
+		getenv = proc(key: string) -> string {
+			v := os.get_env(key, context.temp_allocator)
+			return "." if v == "" && key == "STATE_DIRECTORY" else v
+		}
+	}
 	cfg, cerr := config_load(string(src), getenv)
 	if cerr != "" {
 		fmt.eprintln("orcjo:", cerr)
@@ -1047,6 +1068,7 @@ Launch_Args :: struct {
 	warm:    string, // the id of the warm VM this launch takes (heap), or "" to clone one
 	job_id:  i64,
 	repo_id: i64,
+	run_id:  i64,
 	handle:  string, // heap
 	runs_on: []string, // heap
 	html:    string, // heap
@@ -1092,7 +1114,7 @@ start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm
 		runs_on[i] = strings.clone(l)
 	}
 	args := new(Launch_Args)
-	args^ = Launch_Args{d = d, pool = pool, tpl = template_clone(tpl), warm = strings.clone(warm_id), job_id = job.id, repo_id = job.repo_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
+	args^ = Launch_Args{d = d, pool = pool, tpl = template_clone(tpl), warm = strings.clone(warm_id), job_id = job.id, repo_id = job.repo_id, run_id = job.run_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
 	if warm_id != "" {
 		log.infof("job %d %v -> pool %s, warm vm %s%s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, claim, on_node(tpl.node), job.html_url)
 	} else {
@@ -1110,6 +1132,37 @@ count_failure :: proc(d: ^Daemon, pool: string, ok: bool) {
 	} else {
 		d.pool_failures[pool] += 1
 	}
+}
+
+// job_cache_url makes the address at which one job reaches the cache server, or "" if there is none.
+// A cache that does not answer would only cost the job time, so the address is tried first.
+job_cache_url :: proc(d: ^Daemon, repo_id, run_id: i64, max_lifetime: int) -> (url: string, err: string) {
+	cfg := d.cfg.cache
+	if cfg.url == "" {
+		return
+	}
+	repo: string
+	if repo, err = fj_repo_name(d.fj, repo_id); err != "" {
+		return
+	}
+	run: Fj_Run
+	if run, err = fj_run(d.fj, repo, run_id); err != "" {
+		return
+	}
+	pr, ok := cache_pr(run)
+	if !ok {
+		return "", fmt.tprintf("can't tell whose code run %d is (event %q, ref %q)", run_id, run.trigger_event, run.prettyref)
+	}
+	resp, herr := d.fj.transport({method = "GET", url = strings.concatenate({cfg.url, "/"}, context.temp_allocator), timeout = CACHE_TRY_TIMEOUT})
+	if herr != "" {
+		return "", herr
+	}
+	if resp.status != 200 {
+		return "", fmt.tprintf("the cache server answers HTTP %d", resp.status)
+	}
+	expires := time.time_add(time.now(), time.Duration(max_lifetime) * time.Second + CACHE_PASS_SLACK)
+	pass := cache_pass_text({repo = repo_id, pr = pr, expires = time.time_to_unix(expires)}, cfg.key)
+	return fmt.tprintf("%s/%s/", cfg.url, pass), ""
 }
 
 // launch runs in its own thread: runner, clone (or take a warm VM), boot, mailbox. On failure it
@@ -1254,7 +1307,11 @@ launch :: proc(a: ^Launch_Args) {
 		time.sleep(2 * time.Second)
 	}
 	stage = .Job
-	msg := job_message_json(d.cfg.forgejo_url, runner.uuid, a.handle, a.runs_on)
+	cache_url, cerr := job_cache_url(d, a.repo_id, a.run_id, pool.max_lifetime)
+	if cerr != "" {
+		log.warnf("job %d: it runs without the cache: %s", a.job_id, cerr)
+	}
+	msg := job_message_json(d.cfg.forgejo_url, runner.uuid, a.handle, a.runs_on, cache_url)
 	if err = pr.type.write_file(pr, a.tpl.node, id, mb.job_path, msg); err != "" {
 		err = fmt.tprintf("vm %s/%s: writing job.json: %s", pr.name, id, err)
 		return

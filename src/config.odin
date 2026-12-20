@@ -82,6 +82,7 @@ Config :: struct {
 	definitions:    []Definition, // sorted by name
 	web:            Web_Config,
 	notify:         Notify_Config,
+	cache:          Cache_Config,
 }
 
 // Web_Config: the [web] section. Without `listen` there is no web interface.
@@ -148,6 +149,8 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 	} else if "web" in m {
 		return {}, "config: [web] listen is required"
 	}
+
+	if cfg.cache, e = cache_config(m, getenv); e != "" {return {}, e}
 
 	if "notify" in m {
 		if cfg.notify.url, e = secret(m, "notify", "url", getenv); e != "" {return {}, e}
