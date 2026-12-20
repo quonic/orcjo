@@ -388,14 +388,15 @@ pool_by_name :: proc(pools: []Pool, name: string) -> (^Pool, bool) {
 }
 
 // pick_template chooses the online node (among the pool's templates) with the most free memory;
-// on a tie, the template listed first.
+// on a tie, the template listed first. A node can be below zero, and still is one: more was counted
+// against it than it has, or what it has is not known (a provider without nodes).
 pick_template :: proc(pool: Pool, nodes: []Node) -> (t: Template, ok: bool) {
-	best_free: i64 = -1
+	best_free: i64
 	for tpl in pool.templates {
 		for n in nodes {
 			if n.name == tpl.node && n.online {
 				free := n.maxmem - n.mem
-				if free > best_free {
+				if !ok || free > best_free {
 					best_free = free
 					t = tpl
 					ok = true

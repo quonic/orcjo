@@ -184,22 +184,15 @@ random_machine_id :: proc(p: ^Provider, pool: string) -> (id: string, err: strin
 	return vm_name(pool, fmt.tprintf("%02x%02x%02x%02x", r[0], r[1], r[2], r[3])), ""
 }
 
-// provider_nodes lists the provider's nodes, or, for a provider without placement, makes one
-// online node per template node so pick_template takes the pool's first template.
-provider_nodes :: proc(p: ^Provider, templates: []Template) -> (nodes: []Node, err: string) {
+// provider_nodes lists the provider's nodes. A provider without placement has one without a name, as
+// its templates have none either, so pick_template takes the pool's first template.
+provider_nodes :: proc(p: ^Provider) -> (nodes: []Node, err: string) {
 	if p.type.nodes != nil {
 		return p.type.nodes(p)
 	}
-	out := make([dynamic]Node, 0, len(templates), context.temp_allocator)
-	outer: for t in templates {
-		for n in out {
-			if n.name == t.node {
-				continue outer
-			}
-		}
-		append(&out, Node{name = t.node, online = true})
-	}
-	return out[:], ""
+	nodes = make([]Node, 1, context.temp_allocator)
+	nodes[0].online = true
+	return
 }
 
 // Provider_Section gives a provider type's open its [provider.NAME] config section.
