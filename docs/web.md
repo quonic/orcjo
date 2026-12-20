@@ -71,7 +71,8 @@ in the clear, and OrcJo warns about it in its log.
 
 The Overview page lists the jobs in the pools' scopes that no runner has taken, at most 100, with the
 reason for each pool that could run them: the pool is full or paused, the job's repository has
-all the machines that the pool lets one have (`repo_max`), its provider does not answer,
+all the machines that the pool lets one have (`repo_max`), its provider does not answer, the machine
+does not fit in the memory OrcJo may use there (`max_memory`),
 it does not take jobs of that repository, or no node that is online has a template for it. After a
 failed launch it shows the error, and OrcJo tries again after a minute.
 

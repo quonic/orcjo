@@ -131,6 +131,13 @@ keep = 2
 	bad(t, "build_storage = local", "[template.f]\nbase = fedora-45\nproviders = pve\nnodes = pve3", "needs template_ids")
 	bad(t, "build_storage = local\ntemplate_ids = 9399-9300", "", "template_ids: expected a range")
 	bad(t, "build_storage = lo cal", "", "build_storage: not a storage's name")
+	// max_memory: too small for a build, or for a container (4 GiB each), is a mistake.
+	cfg, err = config_load(fmt.tprintf(TEMPLATE_CONFIG, BUILD + "\nmax_memory = 48g ; on each node", ""), template_env)
+	testing.expect(t, err == "" && cfg.providers[1].name == "pve" && cfg.providers[1].max_memory == 48 << 30 && cfg.providers[0].max_memory == 0, err)
+	bad(t, BUILD + "\nmax_memory = 48 GB", "", "max_memory: expected a size")
+	bad(t, BUILD + "\nmax_memory = 48", "", "max_memory: expected a size")
+	bad(t, BUILD + "\nmax_memory = 3g", "[template.f]\nbase = fedora-45\nproviders = pve\nnodes = pve3", "a build needs 4 GiB of memory, more than the max_memory of pve")
+	bad(t, "", "[provider.small]\ntype = podman\nurl = unix:///x\nmax_memory = 2g", "a single machine there has 4 GiB")
 	// Without a definition the provider needs neither.
 	_, err = config_load(fmt.tprintf(TEMPLATE_CONFIG, "", ""), template_env)
 	testing.expect_value(t, err, "")

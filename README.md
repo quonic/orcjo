@@ -111,6 +111,10 @@ Jobs get their VMs oldest first. With `repo_max = N` in a pool, one repository h
 there at once: its other jobs overflow to the next pool or wait, and later jobs of other
 repositories pass them. A VM kept after a failure does not count for that.
 
+With `max_memory` in a provider's section, all of OrcJo's machines on a node or host stay within that
+much memory, whatever their pool
+([docs/providers.md](docs/providers.md#how-much-memory-orcjo-may-use)).
+
 ## Warm VMs
 
 A pool with `warm = N` keeps up to N VMs cloned, booted and waiting at the mailbox, with no

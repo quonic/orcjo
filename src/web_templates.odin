@@ -202,6 +202,8 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 			switch {
 			case t.building != "":
 				html(&b, `{}<small>{}, for {}. <a href="/templates/builds/{}">Show the log</a></small>`, badge(.Neutral, "Stopping" if t.stopping else "Building"), t.step, short_duration(seconds_since(t.since, now)), t.building)
+			case t.waits != "" && !down:
+				html(&b, `{}<small>{}</small>`, badge(.Neutral, "Build waits"), t.waits)
 			case asked:
 				html(&b, `{}`, badge(.Neutral, "Build asked for"))
 			case t.failed != "":

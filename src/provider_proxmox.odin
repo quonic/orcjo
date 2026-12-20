@@ -309,6 +309,7 @@ proxmox_provider := Provider_Type {
 		{key = "token_secret_env", title = "Token secret: environment variable", help = "The name of the variable that holds it, never the secret itself."},
 		{key = "token_secret_file", title = "Token secret: file", help = "Or the path of a file on the server that holds it."},
 		{key = "pool", title = "Resource pool", default = "orcjo", help = "The Proxmox resource pool for OrcJo's machines. It must exist."},
+		MAX_MEMORY_FIELD,
 		{key = "resolve", title = "Fixed addresses", help = "For host names that DNS does not know: host:port:address, with commas between."},
 		{key = "build_storage", title = "Storage for builds", help = "Only to build templates: a storage that allows ISO images and import content, such as local. OrcJo puts the cloud images there and removes them again, so best give it one of its own."},
 		{key = "template_ids", title = "VMIDs for templates", help = "Only to build templates: the range new templates get their VMIDs from, such as 9300-9399."},

@@ -32,6 +32,31 @@ labels = orcjo-ubuntu-26.04
 templates = pve1:9121
 ```
 
+### How much memory OrcJo may use
+
+A pool's `max` limits its own machines, but pools that share a host don't know of each other.
+`max_memory` in a provider's section is the most memory that all of OrcJo's machines there may have
+together:
+
+```ini
+[provider.box]
+type = libvirt
+url = ssh://box/run/user/1001/libvirt/libvirt-sock
+max_memory = 48g
+```
+
+- With several nodes (Proxmox) the limit is for **each node**, not for all of them together.
+- A machine counts with the memory its template gives it (on Podman, with `memory`), from the moment
+  OrcJo decides to make it until it is destroyed or switched off. Warm machines, failed ones that are
+  kept and template builds count too. What is not OrcJo's does not count.
+- A job that does not fit goes to the next pool that can run it, or waits. A template build that does
+  not fit waits. The web interface says why, and its Overview page shows how much is in use.
+- What waits goes before warm machines: OrcJo makes no new ones where it could run, and destroys idle
+  ones if that makes enough room.
+- A small job can start while a big one waits for memory, as long as it fits.
+- Two sections for the same host (say `podman` and `libvirt`) don't know of each other. Give each its
+  own share.
+
 ## Which template a pool uses
 
 A pool's `templates` can name templates in two ways:
@@ -367,8 +392,8 @@ must boot without its boot entries, as Windows and the Linux cloud images do. To
 template by hand, build one with a new name, change `templates` if the pool names domains (a pool
 with `@definition` changes over by itself), and remove the old one once no VM uses it
 (`virsh undefine --nvram`, then its disk image). OrcJo does all of that itself for the templates of
-a `[template.NAME]` section. OrcJo only lists domains that carry its tags, so
-the Templates page shows a template without tags only if a pool names it.
+a `[template.NAME]` section. The Templates page shows a
+template without OrcJo's tags only if a pool names it.
 
 ## Podman
 
@@ -437,8 +462,9 @@ whose `data` field holds the state that `open` returned.
 |---|---|
 | `open(section)` | Read the provider's config section (`section_get`, `section_list`, `section_int`, `section_secret`) and return its state. Make no contact with the platform here. |
 | `parse_template(s)` | Parse one entry of a pool's `templates` list into a `Template{node, id}`. |
-| `list()` | Return every machine the provider can see: id, node, status, uptime, tags, whether it is a template, and its memory. Templates are part of the list, with their tags, so that pools can name a definition. |
+| `list()` | Return every machine the provider can see: id, node, status, uptime, tags, whether it is a template, and its memory (also of templates: their clones will have it). Templates are part of the list, with their tags, so that pools can name a definition. |
 | `nodes()` | Optional. Return the nodes with their free memory, for placement. If this is nil, a pool uses its first template. |
+| `memory_each()` | Optional. The memory of every machine, if that is a setting of the provider and not of the template. |
 | `new_id(pool)` | Choose the id for the next machine. The id does not have to be reserved. |
 | `create(req)` | Make a **stopped** machine from `req.template` with id `req.id` that **already carries** `req.tags`. |
 | `start`, `stop`, `destroy` | Power the machine on, power it off at once, and remove a stopped machine with its disks. |
