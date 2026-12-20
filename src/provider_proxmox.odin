@@ -20,6 +20,7 @@ Pve :: struct {
 	auth:      string, // "Authorization: PVEAPIToken=user@realm!id=secret"
 	resolve:   []string, // curl RESOLVE pins for any of the hosts
 	current:   ^int, // index in bases of the endpoint that last answered (shared by threads; atomic)
+	body_max:  int, // the most bytes of an answer to take; 0 = any
 	transport: proc(req: Http_Request) -> (Http_Response, string), // http_do; tests replace it
 }
 
@@ -110,7 +111,7 @@ pve_send :: proc(p: Pve, method, path, query, content_type: string, req_body: []
 	for k in 0 ..< n {
 		i := (start + k) % n
 		url := fmt.tprintf("%s/%s%s", p.bases[i], path, query)
-		resp, herr := p.transport({method = method, url = url, headers = headers[:], body = req_body, resolve = p.resolve})
+		resp, herr := p.transport({method = method, url = url, headers = headers[:], body = req_body, resolve = p.resolve, body_max = p.body_max})
 		if herr != "" {
 			err = herr
 		} else if resp.status < 200 || resp.status > 299 {
@@ -520,6 +521,8 @@ pve_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: s
 	vmid: int
 	if vmid, err = vmid_of(id); err != "" {return}
 	b: Build // nothing stops it but the time
-	out, _, ran, eerr := pve_guest_exec(api_of(p), &b, node, vmid, machine_log_command(kind), MACHINE_LOG_TIMEOUT)
+	api := api_of(p)
+	api.body_max = 1 << 20 // a job may have put its own agent there
+	out, _, ran, eerr := pve_guest_exec(api, &b, node, vmid, machine_log_command(kind), MACHINE_LOG_TIMEOUT)
 	return machine_log_result(p, node, id, out, ran, eerr)
 }

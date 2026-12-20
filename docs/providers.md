@@ -161,7 +161,8 @@ template_ids = 9300-9399    ; new templates get the lowest free VMID in this ran
   must allow the content types "ISO image" and "Import". Best give OrcJo a storage of its own: to
   remove its old cloud images it needs `Datastore.Allocate`, which lets it delete everything on that
   storage.
-- The token's rights, beyond what job VMs need: on the pool `VM.Config.Disk`, `VM.Config.CDROM`,
+- The token's rights, beyond what job VMs need (they can do without `VM.GuestAgent.Unrestricted` too,
+  but then OrcJo can't read what a failed one wrote): on the pool `VM.Config.Disk`, `VM.Config.CDROM`,
   `VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Network`, `VM.Config.HWType`,
   `VM.Config.Cloudinit` and `VM.GuestAgent.Unrestricted`; on the build storage
   `Datastore.AllocateTemplate`, `Datastore.Audit` and `Datastore.Allocate`; on `/nodes`

@@ -455,7 +455,7 @@ server_stop :: proc(s: Test_Server) {
 
 @(private = "file")
 ask :: proc(t: ^testing.T, method, url: string, body: []u8 = nil, headers: ..string, loc := #caller_location) -> (status: int, reply: []u8) {
-	resp, err := http_do({method = method, url = url, headers = headers, body = body, timeout = 20})
+	resp, err := http_do({method = method, url = url, headers = headers, body = body, timeout = 20, body_max = 64 << 20})
 	testing.expect_value(t, err, "", loc = loc)
 	return resp.status, resp.body
 }
@@ -476,6 +476,12 @@ test_cache_http :: proc(t: ^testing.T) {
 
 	status, reply := ask(t, "GET", fmt.tprintf("%s/", s.base))
 	testing.expect_value(t, status, 200)
+	// http_do takes no more than it was told to.
+	testing.expect(t, len(reply) > 1)
+	_, herr := http_do({url = fmt.tprintf("%s/", s.base), timeout = 20, body_max = len(reply)})
+	testing.expect_value(t, herr, "")
+	_, herr = http_do({url = fmt.tprintf("%s/", s.base), timeout = 20, body_max = len(reply) - 1})
+	testing.expect(t, strings.contains(herr, "the answer is longer than"), herr)
 
 	// Without a valid pass nothing works.
 	for bad in ([]string{"x", cache_pass_text({repo = 5, expires = soon - 9999}, KEY), cache_pass_text({repo = 5, expires = soon}, "another key of at least 32 characters")}) {

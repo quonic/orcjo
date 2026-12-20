@@ -71,6 +71,11 @@ server:
 [IO.File]::WriteAllText("$Mailbox\config.yml", $config, (New-Object Text.UTF8Encoding $false))
 New-Item -ItemType Directory -Force -Path C:\runner\work | Out-Null
 
+# actions/cache packs with the tar of Git for Windows, which looks for gzip on the PATH. Last, so that
+# it hides nothing of Windows or of the site's tools.
+$gitTools = 'C:\Program Files\Git\usr\bin'
+if (Test-Path $gitTools) { $env:Path = "$($env:Path.TrimEnd(';'));$gitTools" }
+
 Say 'starting forgejo-runner one-job'
 # Through cmd.exe so runner.log stays UTF-8/ASCII (PowerShell 5.1 redirection writes UTF-16).
 & cmd.exe /c "C:\runner\forgejo-runner.exe -c $Mailbox\config.yml one-job --handle $($job.handle) --wait >> $Mailbox\runner.log 2>&1"
