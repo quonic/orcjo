@@ -66,6 +66,7 @@ pre { font: 13px/1.5 ui-monospace, "Cascadia Mono", Menlo, monospace; background
 .user summary { cursor: pointer; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user .menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 1; min-width: 190px; padding: 6px; display: grid; background: var(--surface); border: 1px solid var(--line-2); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / .15); }
 .user .menu a, .user .menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 5px; background: none; color: var(--ink); font: inherit; text-align: left; text-decoration: none; cursor: pointer; }
+.user .menu small { padding: 8px 10px; }
 .user .menu a:hover, .user .menu button:hover { background: var(--page); }
 
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }

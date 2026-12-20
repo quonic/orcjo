@@ -1,7 +1,7 @@
 package orcjo
 
-// Who may use the web interface: local accounts with passwords, and their sessions. Every account
-// is an administrator.
+// Who may use the web interface: local accounts with passwords, and their sessions. An account is an
+// administrator's, or a viewer's, who sees what OrcJo does and can change nothing.
 //
 // The first account is made on the setup page, which asks for a code that OrcJo writes to its log.
 // The page opens when there are no accounts, or when a file called "setup" is in the data
@@ -44,7 +44,18 @@ Fails :: struct {
 Session :: struct {
 	user_id:    i64,
 	user:       string,
+	admin:      bool,
 	token_hash: string,
+}
+
+ROLE_ADMIN :: "admin"
+ROLE_VIEWER :: "viewer"
+
+Account :: struct {
+	name:      string,
+	admin:     bool,
+	created:   i64, // unix time
+	last_seen: i64, // of the sessions it has now; 0: it is signed in nowhere
 }
 
 auth_open :: proc(data_dir: string) -> (a: Auth, err: string) {
@@ -202,8 +213,8 @@ internal :: proc(err: string) -> string {
 	return INTERNAL_PROBLEM
 }
 
-// auth_setup makes an account (or gives an existing one a new password), closes the setup page
-// and signs the account in.
+// auth_setup makes an administrator's account (or gives an existing account a new password and makes
+// it an administrator's), closes the setup page and signs the account in.
 auth_setup :: proc(a: ^Auth, client, code, name, password, repeated: string, now: i64) -> (token: string, problem: string) {
 	if a.setup_code == "" {
 		return "", "Setup is already done."
@@ -223,7 +234,7 @@ auth_setup :: proc(a: ^Auth, client, code, name, password, repeated: string, now
 	}
 	stored, err := hash_password(password)
 	if err == "" {
-		_, err = db_run(a.db, "INSERT INTO users (name, password, created) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", name, stored, now)
+		_, err = db_run(a.db, "INSERT INTO users (name, password, created, role) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password, role = excluded.role", name, stored, now, ROLE_ADMIN)
 	}
 	user_id: i64
 	if err == "" {
@@ -310,7 +321,7 @@ session_find :: proc(a: ^Auth, token: string, now: i64) -> (s: Session, ok: bool
 	{
 		rows, err := db_query(
 			a.db,
-			"SELECT u.id, u.name, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.last_seen > ? AND s.created > ?",
+			"SELECT u.id, u.name, s.last_seen, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.last_seen > ? AND s.created > ?",
 			key,
 			now - SESSION_IDLE,
 			now - SESSION_MAX,
@@ -326,7 +337,7 @@ session_find :: proc(a: ^Auth, token: string, now: i64) -> (s: Session, ok: bool
 		if !ok {
 			return {}, false
 		}
-		s = Session{user_id = db_col_int(rows, 0), user = db_col_text(rows, 1), token_hash = key}
+		s = Session{user_id = db_col_int(rows, 0), user = db_col_text(rows, 1), admin = db_col_text(rows, 3) == ROLE_ADMIN, token_hash = key}
 		last_seen = db_col_int(rows, 2)
 	}
 	if now - last_seen >= SESSION_TOUCH {
@@ -387,6 +398,115 @@ change_password :: proc(a: ^Auth, s: Session, client, old, password, repeated: s
 	}
 	log.infof("web: %q changed their password from %s", s.user, client)
 	return ""
+}
+
+// ---- other people's accounts ----
+// The caller has checked that s is an administrator's. Each change asks for their password again, and
+// nobody changes their own account here: so there is always an administrator left.
+
+accounts_list :: proc(a: ^Auth, now: i64) -> (list: []Account, err: string) {
+	rows: Db_Rows
+	rows, err = db_query(a.db, "SELECT u.name, u.role, u.created, coalesce(max(s.last_seen), 0) FROM users u LEFT JOIN sessions s ON s.user_id = u.id AND s.last_seen > ? AND s.created > ? GROUP BY u.id ORDER BY u.name", now - SESSION_IDLE, now - SESSION_MAX)
+	defer db_done(&rows)
+	out := make([dynamic]Account, 0, 8, context.temp_allocator)
+	for err == "" {
+		more: bool
+		if more, err = db_next(&rows); !more {
+			break
+		}
+		append(&out, Account{name = db_col_text(rows, 0), admin = db_col_text(rows, 1) == ROLE_ADMIN, created = db_col_int(rows, 2), last_seen = db_col_int(rows, 3)})
+	}
+	return out[:], err
+}
+
+account_add :: proc(a: ^Auth, s: Session, client, own_password, name, role, password, repeated: string, now: i64) -> (problem: string) {
+	if !valid_user_name(name) {
+		return "Use only letters, digits and . _ - @ in the user name."
+	}
+	if role != ROLE_ADMIN && role != ROLE_VIEWER {
+		return "Choose what the account may do."
+	}
+	if problem = password_problem(password, repeated); problem != "" {
+		return
+	}
+	if problem = confirm_password(a, s, client, own_password, now); problem != "" {
+		return
+	}
+	stored, err := hash_password(password)
+	added: int
+	if err == "" {
+		added, err = db_run(a.db, "INSERT INTO users (name, password, created, role) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO NOTHING", name, stored, now, role)
+	}
+	if err != "" {
+		return internal(err)
+	}
+	if added == 0 {
+		return fmt.tprintf("There is an account %s already.", name)
+	}
+	log.infof("web: %q made the account %q (%s) from %s", s.user, name, role, client)
+	return ""
+}
+
+// account_change gives an account another role, and a new password if there is one; that ends its
+// sessions.
+account_change :: proc(a: ^Auth, s: Session, client, own_password, name, role, password, repeated: string, now: i64) -> (problem: string) {
+	if role != ROLE_ADMIN && role != ROLE_VIEWER {
+		return "Choose what the account may do."
+	}
+	if password != "" || repeated != "" {
+		if problem = password_problem(password, repeated); problem != "" {
+			return
+		}
+	}
+	id: i64
+	if id, problem = account_may_change(a, s, client, own_password, name, now); problem != "" {
+		return
+	}
+	stored, err := "", ""
+	if password != "" {
+		stored, err = hash_password(password)
+		if err == "" {
+			_, err = db_run(a.db, "UPDATE users SET password = ? WHERE id = ?", stored, id)
+		}
+		if err == "" {
+			_, err = db_run(a.db, "DELETE FROM sessions WHERE user_id = ?", id)
+		}
+	}
+	if err == "" {
+		_, err = db_run(a.db, "UPDATE users SET role = ? WHERE id = ?", role, id)
+	}
+	if err != "" {
+		return internal(err)
+	}
+	log.infof("web: %q changed the account %q (%s%s) from %s", s.user, name, role, ", new password" if password != "" else "", client)
+	return ""
+}
+
+account_remove :: proc(a: ^Auth, s: Session, client, own_password, name: string, now: i64) -> (problem: string) {
+	id: i64
+	if id, problem = account_may_change(a, s, client, own_password, name, now); problem != "" {
+		return
+	}
+	if _, err := db_run(a.db, "DELETE FROM users WHERE id = ?", id); err != "" { // its sessions go with it
+		return internal(err)
+	}
+	log.infof("web: %q removed the account %q from %s", s.user, name, client)
+	return ""
+}
+
+@(private = "file")
+account_may_change :: proc(a: ^Auth, s: Session, client, own_password, name: string, now: i64) -> (id: i64, problem: string) {
+	err: string
+	if id, _, err = user_password(a, name); err != "" {
+		return 0, internal(err)
+	}
+	switch id {
+	case 0:
+		return 0, fmt.tprintf("There is no account %s any more.", name)
+	case s.user_id:
+		return 0, "You can't change your own account here. Another administrator can."
+	}
+	return id, confirm_password(a, s, client, own_password, now)
 }
 
 auth_has_users :: proc(a: ^Auth) -> bool {

@@ -137,12 +137,19 @@ builds_notice :: proc(b: ^strings.Builder, s: ^Shared_Snapshot) {
 	html(b, `Until that is done the configuration can't be saved and OrcJo can't restart: a restart would cut the build off. See <a href="/templates">Templates</a>.</p><form method="post" action="/templates/builds/stop"><input type="hidden" name="all" value="1"><button>Stop building</button></form></div>`)
 }
 
-// TEMPLATES_INTRO is above the lists, where it is not replaced.
-TEMPLATES_INTRO :: `<p class="lead">What OrcJo makes its machines from. A pool that names a definition, such as <code>templates = @fedora-45</code>, uses the newest template built for it on each node, so a new build takes over by itself. What OrcJo builds itself, and when, is in the <a href="/config">configuration</a>.</p>
+// templates_intro is above the lists, where it is not replaced.
+templates_intro :: proc(viewer: bool) -> string {
+	b := page_builder()
+	html(&b, TEMPLATES_INTRO, Raw("") if viewer else Raw(` What OrcJo builds itself, and when, is in the <a href="/config">configuration</a>.`))
+	return strings.to_string(b)
+}
+
+@(private = "file")
+TEMPLATES_INTRO :: `<p class="lead">What OrcJo makes its machines from. A pool that names a definition, such as <code>templates = @fedora-45</code>, uses the newest template built for it on each node, so a new build takes over by itself.{}</p>
 `
 
 // render_templates is called with s.mu held, like render_machines. builds are the latest ones.
-render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now: time.Time) -> string {
+render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now: time.Time, viewer := false) -> string {
 	b := page_builder()
 	cur := s.cur
 	if cur == nil {
@@ -216,7 +223,7 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 				html(&b, `{}`, badge(.Good, "Built"))
 			}
 			html(&b, `</td><td>`)
-			if t.building == "" && !asked && !down && s.restart_at == {} {
+			if t.building == "" && !asked && !down && s.restart_at == {} && !viewer {
 				html(
 					&b,
 					`<form method="post" action="/templates/build"><input type="hidden" name="definition" value="{}"><input type="hidden" name="provider" value="{}"><input type="hidden" name="node" value="{}"><button class="small" aria-label="Build template {} on {} now">Build now</button></form>`,
@@ -267,13 +274,13 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 				html(&b, `{}<span class="nowrap">{}</span>`, ", " if i > 0 else "", name)
 			}
 			html(&b, `</td><td class="num">{}</td><td>`, t.machines)
-			if t.before != "" && t.state == .Used && !leaving && !marked {
+			if t.before != "" && t.state == .Used && !leaving && !marked && !viewer {
 				html(&b, `<a href="/templates/back?template={}" aria-label="Go back from template {} to the one before">Go back</a>`, url_escape_string(key), t.id)
 			}
-			if t.rejected && !leaving && !marked {
+			if t.rejected && !leaving && !marked && !viewer {
 				html(&b, `<form method="post" action="/templates/back"><input type="hidden" name="template" value="{}"><input type="hidden" name="again" value="1"><button class="small" aria-label="Use template {} again">Use again</button></form>`, key, t.id)
 			}
-			if removable_template(t) && !leaving {
+			if removable_template(t) && !leaving && !viewer {
 				html(&b, `<a href="/templates/remove?template={}" aria-label="Remove template {}">Remove</a>`, url_escape_string(key), t.id)
 			}
 			html(&b, `</td></tr>`)
@@ -302,7 +309,7 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 }
 
 // build_view is the page of one build, with its log. The caller holds s.mu.
-build_view :: proc(s: ^Shared_Snapshot, r: Build_Row, output: string, z: Zone, now: time.Time) -> Page {
+build_view :: proc(s: ^Shared_Snapshot, r: Build_Row, output: string, z: Zone, now: time.Time, viewer := false) -> Page {
 	b := page_builder()
 	unix := time.time_to_unix(now)
 	t, running := target_of(s, r.handle)
@@ -325,7 +332,7 @@ build_view :: proc(s: ^Shared_Snapshot, r: Build_Row, output: string, z: Zone, n
 		html(&b, `<dt>Why it failed</dt><dd class="error">{}</dd>`, r.error)
 	}
 	html(&b, `</dl>`)
-	if r.ended == 0 && running && !stopping {
+	if r.ended == 0 && running && !stopping && !viewer {
 		html(&b, `<form method="post" action="/templates/builds/stop"><input type="hidden" name="handle" value="{}"><div class="buttons"><button>Stop the build</button></div></form>`, r.handle)
 	}
 	html(&b, `</section><section class="card"><h2>Log</h2>`)

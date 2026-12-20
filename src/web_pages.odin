@@ -92,7 +92,7 @@ page_start :: proc(b: ^strings.Builder, title: string) {
 // ---- pages with the menu ----
 
 @(private = "file")
-shell_start :: proc(b: ^strings.Builder, user: string, menu: Menu, title: string) {
+shell_start :: proc(b: ^strings.Builder, s: Session, menu: Menu, title: string) {
 	page_start(b, title)
 	html(
 		b,
@@ -105,6 +105,9 @@ shell_start :: proc(b: ^strings.Builder, user: string, menu: Menu, title: string
 		asset_version,
 	)
 	for item in menu_items {
+		if item.menu == .Config && !s.admin {
+			continue
+		}
 		html(b, `<li><a href="{}"{}>{}</a></li>`, item.path, Raw(` aria-current="page"`) if item.menu == menu else Raw(""), item.title)
 	}
 	html(
@@ -116,7 +119,7 @@ shell_start :: proc(b: ^strings.Builder, user: string, menu: Menu, title: string
 <details class="user">
 <summary>{}</summary>
 <div class="menu">
-<a href="/account">Account settings</a>
+{}<a href="/account">Account settings</a>
 <form method="post" action="/logout"><button>Sign out</button></form>
 </div>
 </details>
@@ -124,7 +127,8 @@ shell_start :: proc(b: ^strings.Builder, user: string, menu: Menu, title: string
 <main id="main">
 `,
 		title,
-		user,
+		s.user,
+		Raw(`<a href="/accounts">Accounts</a>`) if s.admin else Raw("<small>You can look at everything here, and change nothing.</small>"),
 	)
 }
 
@@ -133,9 +137,9 @@ shell_end :: proc(b: ^strings.Builder) {
 	html(b, "</main>\n</body>\n</html>\n")
 }
 
-render_page :: proc(user: string, page: Page) -> string {
+render_page :: proc(s: Session, page: Page) -> string {
 	b := page_builder()
-	shell_start(&b, user, page.menu, page.title)
+	shell_start(&b, s, page.menu, page.title)
 	if page.path != "" {
 		html(
 			&b,
@@ -154,9 +158,9 @@ render_page :: proc(user: string, page: Page) -> string {
 	return strings.to_string(b)
 }
 
-render_account :: proc(user, problem: string, changed: bool) -> string {
+render_account :: proc(s: Session, problem: string, changed: bool) -> string {
 	b := page_builder()
-	shell_start(&b, user, .None, "Account settings")
+	shell_start(&b, s, .None, "Account settings")
 	html(&b, `<section class="card narrow"><h2>Change password</h2>`)
 	if changed {
 		html(&b, `<p class="notice good" role="status">Your password is changed. Any other sessions you had are signed out.</p>`)
@@ -172,7 +176,7 @@ render_account :: proc(user, problem: string, changed: bool) -> string {
 <button class="primary">Change password</button>
 </form></section>
 `,
-		user,
+		s.user,
 		PASSWORD_MIN,
 	)
 	shell_end(&b)
@@ -315,7 +319,7 @@ render_no_poll_yet :: proc(b: ^strings.Builder, s: ^Shared_Snapshot, now: time.T
 }
 
 // render_overview is called with s.mu held, like render_machines.
-render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
+render_overview :: proc(s: ^Shared_Snapshot, now: time.Time, viewer := false) -> string {
 	b := page_builder()
 	cur := s.cur
 	if cur == nil {
@@ -422,11 +426,15 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		case used >= p.max: state = badge(.Neutral, "Full")
 		case: state = badge(.Good, "Ready")
 		}
-		html(
-			&b,
-			`</td><td>{}</td><td>{}</td><td><form method="post" action="/pools/pause"><input type="hidden" name="pool" value="{}"><input type="hidden" name="paused" value="{}"><button class="small" aria-label="{} pool {}">{}</button></form></td></tr>`,
-			p.provider, state, p.name, 0 if paused else 1, "Resume" if paused else "Pause", p.name, "Resume" if paused else "Pause",
-		)
+		html(&b, `</td><td>{}</td><td>{}</td><td>`, p.provider, state)
+		if !viewer {
+			html(
+				&b,
+				`<form method="post" action="/pools/pause"><input type="hidden" name="pool" value="{}"><input type="hidden" name="paused" value="{}"><button class="small" aria-label="{} pool {}">{}</button></form>`,
+				p.name, 0 if paused else 1, "Resume" if paused else "Pause", p.name, "Resume" if paused else "Pause",
+			)
+		}
+		html(&b, `</td></tr>`)
 	}
 	html(&b, `</tbody></table></div></section>`)
 
@@ -531,7 +539,7 @@ footer :: proc(b: ^strings.Builder, s: ^Shared_Snapshot, now: time.Time) {
 	)
 }
 
-render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
+render_machines :: proc(s: ^Shared_Snapshot, now: time.Time, viewer := false) -> string {
 	b := page_builder()
 	cur := s.cur
 	if cur == nil {
@@ -580,7 +588,7 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 				html(&b, ` <small>job {}</small>`, m.job_id)
 			}
 			html(&b, `</td><td>{}{}</td><td>`, m.provider, fmt.tprintf(", %s", m.node) if m.node != "" else "")
-			if removable(m) && !leaving {
+			if removable(m) && !leaving && !viewer {
 				html(&b, `<a href="/machines/remove?machine={}&amp;job={}" aria-label="Remove machine {}">Remove</a>`, url_escape_string(key), url_escape_string(m.handle), m.id)
 			}
 			html(&b, `</td></tr>`)
