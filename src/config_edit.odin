@@ -52,6 +52,11 @@ web_fields := []Config_Field {
 	{key = "history_days", title = "Days of history", default = "90"},
 	{key = "metrics_token_env", title = "Metrics token: environment variable", help = "The name of the variable that holds it. Prometheus sends this token to read /metrics."},
 	{key = "metrics_token_file", title = "Metrics token: file", help = "Or the path of a file on the server that holds it."},
+	{key = "forgejo_client_id", title = "Sign in with Forgejo: client ID", help = "Of the OAuth2 application that OrcJo is in Forgejo. Its redirect URI is the address in the browser with /login/forgejo/callback after it."},
+	{key = "forgejo_client_secret_env", title = "Client secret: environment variable", help = "The name of the variable that holds it, never the secret itself."},
+	{key = "forgejo_client_secret_file", title = "Client secret: file", help = "Or the path of a file on the server that holds it."},
+	{key = "forgejo_admins", title = "Administrators from Forgejo", help = "Users, organizations, or teams as ORG:TEAM, with commas between. They can change everything in OrcJo."},
+	{key = "forgejo_viewers", title = "Viewers from Forgejo", help = "The same for those who may only look. * is everyone with an account in Forgejo."},
 }
 
 notify_fields := []Config_Field {
@@ -371,6 +376,7 @@ config_try :: proc(text: string, getenv: proc(key: string) -> string) -> (o: Con
 	}
 	o.web = cfg.web
 	o.web.metrics_token = ""
+	o.web.login = {}
 	o.web.url = strings.clone(cfg.web.url, context.temp_allocator)
 	o.web.data_dir = strings.clone(cfg.web.data_dir, context.temp_allocator)
 	return

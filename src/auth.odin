@@ -1,6 +1,8 @@
 package orcjo
 
-// Who may use the web interface: local accounts with passwords, and their sessions. An account is an
+// Who may use the web interface: accounts and their sessions. Local accounts have a password; people who
+// sign in with Forgejo (forgejo_login.odin) get an account without one, named "NAME (Forgejo)", which
+// no local account can be called. An account is an
 // administrator's, or a viewer's, who sees what OrcJo does and can change nothing.
 //
 // The first account is made on the setup page, which asks for a code that OrcJo writes to its log.
@@ -21,6 +23,8 @@ import "core:strings"
 
 SESSION_IDLE :: 7 * 24 * 3600 // seconds without a request before a session ends
 SESSION_MAX :: 30 * 24 * 3600 // seconds after which a session ends regardless
+SESSION_FORGEJO :: 24 * 3600 // the same for one that began with Forgejo: what someone may do is looked at then
+CONFIRM_FRESH :: 10 * 60 // seconds after signing in with Forgejo that stand for a password
 SESSION_TOUCH :: 60 // last_seen is written at most this often
 PASSWORD_MIN :: 12 // characters
 PASSWORD_MAX :: 256 // bytes
@@ -30,6 +34,7 @@ FAILS_KEPT :: 1000 // addresses remembered
 
 Auth :: struct {
 	db:         Db,
+	rules:      string, // forgejo_login_rules (heap); "" if nobody can sign in with Forgejo
 	setup_code: string, // what the setup page asks for (heap); "" while the page is closed
 	setup_file: string, // path of the file that opens the setup page
 	fails:      map[string]Fails, // client address -> its recent failures (keys heap-owned)
@@ -45,6 +50,8 @@ Session :: struct {
 	user_id:    i64,
 	user:       string,
 	admin:      bool,
+	forgejo:    bool, // the account is one of Forgejo's, and has no password here
+	created:    i64, // unix time
 	token_hash: string,
 }
 
@@ -54,11 +61,12 @@ ROLE_VIEWER :: "viewer"
 Account :: struct {
 	name:      string,
 	admin:     bool,
+	forgejo:   bool,
 	created:   i64, // unix time
 	last_seen: i64, // of the sessions it has now; 0: it is signed in nowhere
 }
 
-auth_open :: proc(data_dir: string) -> (a: Auth, err: string) {
+auth_open :: proc(data_dir: string, rules := "") -> (a: Auth, err: string) {
 	if a.db, err = db_open(data_dir if data_dir == ":memory:" else join_path(data_dir, "orcjo.db")); err != "" {
 		return
 	}
@@ -71,8 +79,9 @@ auth_open :: proc(data_dir: string) -> (a: Auth, err: string) {
 		return
 	}
 	a.dummy_hash = strings.clone(dummy)
+	a.rules = strings.clone(rules)
 	users: i64
-	if users, err = db_int(a.db, "SELECT count(*) FROM users"); err != "" {
+	if users, err = db_int(a.db, "SELECT count(*) FROM users WHERE forgejo_id IS NULL OR ? <> ''", a.rules); err != "" {
 		return
 	}
 	if users == 0 || os.exists(a.setup_file) {
@@ -86,6 +95,7 @@ auth_close :: proc(a: ^Auth) {
 	delete(a.setup_code)
 	delete(a.setup_file)
 	delete(a.dummy_hash)
+	delete(a.rules)
 	for k in a.fails {
 		delete(k)
 	}
@@ -265,7 +275,7 @@ auth_login :: proc(a: ^Auth, client, name, password: string, now: i64) -> (token
 	if err != "" {
 		return "", internal(err)
 	}
-	known := user_id != 0
+	known := user_id != 0 && stored != "" // "": it signs in with Forgejo
 	if !check_password(stored if known else a.dummy_hash, password) || !known {
 		auth_failed(a, client, now)
 		log.warnf("web: failed sign-in from %s", client)
@@ -274,6 +284,61 @@ auth_login :: proc(a: ^Auth, client, name, password: string, now: i64) -> (token
 	key_drop(&a.fails, client)
 	log.infof("web: %q signed in from %s", name, client)
 	return session_start(a, user_id, now)
+}
+
+// auth_forgejo signs someone in who Forgejo says is u. The account goes by the user's id there, so it
+// stays the same if they change their name.
+auth_forgejo :: proc(a: ^Auth, client: string, u: Forgejo_User, admin: bool, now: i64) -> (token: string, problem: string) {
+	name := fmt.tprintf("%s (Forgejo)", u.name)
+	user_id: i64
+	err := db_exec(a.db, "BEGIN IMMEDIATE")
+	if err == "" {
+		// Whoever had the name before has another one now, and gets a new account with it.
+		_, err = db_run(a.db, "DELETE FROM users WHERE name = ? AND forgejo_id <> ?", name, u.id)
+		if err == "" {
+			_, err = db_run(a.db, "INSERT INTO users (name, password, created, role, forgejo_id, forgejo_rules) VALUES (?, '', ?, ?, ?, ?) ON CONFLICT (forgejo_id) DO UPDATE SET name = excluded.name, role = excluded.role, forgejo_rules = excluded.forgejo_rules", name, now, ROLE_ADMIN if admin else ROLE_VIEWER, u.id, a.rules)
+		}
+		if err == "" {
+			user_id, err = db_int(a.db, "SELECT id FROM users WHERE forgejo_id = ?", u.id)
+		}
+		if err == "" {
+			err = db_exec(a.db, "COMMIT")
+		}
+		if err != "" {
+			db_exec(a.db, "ROLLBACK")
+		}
+	}
+	if err != "" {
+		return "", internal(err)
+	}
+	log.infof("web: %q signed in (%s) from %s", name, ROLE_ADMIN if admin else ROLE_VIEWER, client)
+	return session_start(a, user_id, now)
+}
+
+// auth_forgejo_ask asks Forgejo who signs in. Tries that fail count against the address, but not
+// against its tries with a password: those must still work when Forgejo does not.
+auth_forgejo_ask :: proc(a: ^Auth, client: string, l: Forgejo_Login, transport: proc(req: Http_Request) -> (Http_Response, string), code, verifier: string, now: i64) -> (u: Forgejo_User, problem: string) {
+	key := strings.concatenate({client, " with Forgejo"}, context.temp_allocator)
+	if auth_blocked(a, key, now) {
+		return {}, BLOCKED_PROBLEM
+	}
+	err: string
+	if u, err = forgejo_login_user(l, transport, code, verifier); err != "" {
+		auth_failed(a, key, now)
+		log.warnf("web: signing in with Forgejo from %s: %s", client, err)
+		return {}, "Forgejo did not say who you are. OrcJo's log says why."
+	}
+	key_drop(&a.fails, key)
+	return u, ""
+}
+
+// auth_forgejo_refuse ends what someone had here whom [web] no longer lets in.
+auth_forgejo_refuse :: proc(a: ^Auth, client: string, u: Forgejo_User) -> (problem: string) {
+	log.warnf("web: Forgejo's user %q may not sign in (from %s)", u.name, client)
+	if _, err := db_run(a.db, "DELETE FROM users WHERE forgejo_id = ?", u.id); err != "" {
+		return internal(err)
+	}
+	return fmt.tprintf("You are %s in Forgejo, and OrcJo is not open to you. An administrator of OrcJo can change that.", u.name)
 }
 
 @(private = "file")
@@ -321,10 +386,12 @@ session_find :: proc(a: ^Auth, token: string, now: i64) -> (s: Session, ok: bool
 	{
 		rows, err := db_query(
 			a.db,
-			"SELECT u.id, u.name, s.last_seen, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.last_seen > ? AND s.created > ?",
+			"SELECT u.id, u.name, s.last_seen, u.role, u.forgejo_id IS NOT NULL, s.created FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.last_seen > ? AND s.created > ? AND (u.forgejo_id IS NULL OR (u.forgejo_rules = ? AND s.created > ?))",
 			key,
 			now - SESSION_IDLE,
 			now - SESSION_MAX,
+			a.rules,
+			now - SESSION_FORGEJO,
 		)
 		defer db_done(&rows)
 		if err == "" {
@@ -337,7 +404,7 @@ session_find :: proc(a: ^Auth, token: string, now: i64) -> (s: Session, ok: bool
 		if !ok {
 			return {}, false
 		}
-		s = Session{user_id = db_col_int(rows, 0), user = db_col_text(rows, 1), admin = db_col_text(rows, 3) == ROLE_ADMIN, token_hash = key}
+		s = Session{user_id = db_col_int(rows, 0), user = db_col_text(rows, 1), admin = db_col_text(rows, 3) == ROLE_ADMIN, forgejo = db_col_int(rows, 4) != 0, created = db_col_int(rows, 5), token_hash = key}
 		last_seen = db_col_int(rows, 2)
 	}
 	if now - last_seen >= SESSION_TOUCH {
@@ -355,8 +422,12 @@ session_end :: proc(a: ^Auth, s: Session) -> (problem: string) {
 	return ""
 }
 
-// confirm_password asks a signed-in user for their password again, before something far-reaching.
+// confirm_password asks a signed-in user for their password again, before something far-reaching. Who
+// signed in with Forgejo has none here, and must have done so just now instead.
 confirm_password :: proc(a: ^Auth, s: Session, client, password: string, now: i64) -> (problem: string) {
+	if s.forgejo {
+		return "" if now - s.created < CONFIRM_FRESH else "It is too long since you signed in with Forgejo. Sign in again in another tab, then send this again."
+	}
 	if auth_blocked(a, client, now) {
 		return BLOCKED_PROBLEM
 	}
@@ -373,6 +444,9 @@ confirm_password :: proc(a: ^Auth, s: Session, client, password: string, now: i6
 
 // change_password also ends the account's other sessions.
 change_password :: proc(a: ^Auth, s: Session, client, old, password, repeated: string, now: i64) -> (problem: string) {
+	if s.forgejo {
+		return "You sign in with Forgejo: your password is there."
+	}
 	if auth_blocked(a, client, now) {
 		return BLOCKED_PROBLEM
 	}
@@ -406,7 +480,14 @@ change_password :: proc(a: ^Auth, s: Session, client, old, password, repeated: s
 
 accounts_list :: proc(a: ^Auth, now: i64) -> (list: []Account, err: string) {
 	rows: Db_Rows
-	rows, err = db_query(a.db, "SELECT u.name, u.role, u.created, coalesce(max(s.last_seen), 0) FROM users u LEFT JOIN sessions s ON s.user_id = u.id AND s.last_seen > ? AND s.created > ? GROUP BY u.id ORDER BY u.name", now - SESSION_IDLE, now - SESSION_MAX)
+	rows, err = db_query(
+		a.db,
+		"SELECT u.name, u.role, u.created, coalesce(max(s.last_seen), 0), u.forgejo_id IS NOT NULL FROM users u LEFT JOIN sessions s ON s.user_id = u.id AND s.last_seen > ? AND s.created > ? AND (u.forgejo_id IS NULL OR (u.forgejo_rules = ? AND s.created > ?)) GROUP BY u.id ORDER BY u.name",
+		now - SESSION_IDLE,
+		now - SESSION_MAX,
+		a.rules,
+		now - SESSION_FORGEJO,
+	)
 	defer db_done(&rows)
 	out := make([dynamic]Account, 0, 8, context.temp_allocator)
 	for err == "" {
@@ -414,7 +495,7 @@ accounts_list :: proc(a: ^Auth, now: i64) -> (list: []Account, err: string) {
 		if more, err = db_next(&rows); !more {
 			break
 		}
-		append(&out, Account{name = db_col_text(rows, 0), admin = db_col_text(rows, 1) == ROLE_ADMIN, created = db_col_int(rows, 2), last_seen = db_col_int(rows, 3)})
+		append(&out, Account{name = db_col_text(rows, 0), admin = db_col_text(rows, 1) == ROLE_ADMIN, created = db_col_int(rows, 2), last_seen = db_col_int(rows, 3), forgejo = db_col_int(rows, 4) != 0})
 	}
 	return out[:], err
 }
@@ -462,16 +543,30 @@ account_change :: proc(a: ^Auth, s: Session, client, own_password, name, role, p
 	if id, problem = account_may_change(a, s, client, own_password, name, now); problem != "" {
 		return
 	}
-	// The role first: if something fails half way, nobody has kept more rights than they should.
-	_, err := db_run(a.db, "UPDATE users SET role = ? WHERE id = ?", role, id)
+	from_forgejo, err := db_int(a.db, "SELECT forgejo_id IS NOT NULL FROM users WHERE id = ?", id)
+	if err == "" && from_forgejo != 0 {
+		return "This account signs in with Forgejo. What it may do is set in the configuration: [web] forgejo_admins and forgejo_viewers."
+	}
+	stored := ""
 	if err == "" && password != "" {
-		stored: string
 		stored, err = hash_password(password)
-		if err == "" {
+	}
+	if err == "" {
+		err = db_exec(a.db, "BEGIN IMMEDIATE") // all of it or nothing
+	}
+	if err == "" {
+		_, err = db_run(a.db, "UPDATE users SET role = ? WHERE id = ?", role, id)
+		if err == "" && stored != "" {
 			_, err = db_run(a.db, "UPDATE users SET password = ? WHERE id = ?", stored, id)
+			if err == "" {
+				_, err = db_run(a.db, "DELETE FROM sessions WHERE user_id = ?", id)
+			}
 		}
 		if err == "" {
-			_, err = db_run(a.db, "DELETE FROM sessions WHERE user_id = ?", id)
+			err = db_exec(a.db, "COMMIT")
+		}
+		if err != "" {
+			db_exec(a.db, "ROLLBACK")
 		}
 	}
 	if err != "" {
@@ -509,7 +604,7 @@ account_may_change :: proc(a: ^Auth, s: Session, client, own_password, name: str
 }
 
 auth_has_users :: proc(a: ^Auth) -> bool {
-	n, err := db_int(a.db, "SELECT count(*) FROM users")
+	n, err := db_int(a.db, "SELECT count(*) FROM users WHERE forgejo_id IS NULL OR ? <> ''", a.rules)
 	if err != "" {
 		internal(err)
 	}

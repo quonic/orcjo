@@ -2,7 +2,8 @@
 # Test OrcJo and build the binary of a release: dist/orcjo-VERSION-linux-amd64 and its checksum.
 # Usage, from the root of a checkout:
 #   podman run --rm -v "$PWD:/src:z" -w /src docker.io/library/debian:12 deploy/build-release.sh VERSION
-# Debian 12 is the oldest system (with glibc 2.36) that a release is made and tested on. The script
+# The build is made and tested on Debian 12, which has glibc 2.36. The end of the script checks that the
+# binary asks for no newer one than GLIBC_MAX, so it also runs on systems that are a little older. The script
 # installs packages, so run it in a container as above, as .forgejo/workflows/ci.yml does.
 #
 # The compiler is built from its source, because no release of Odin has core:http/server yet. It

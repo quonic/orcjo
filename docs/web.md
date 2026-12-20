@@ -3,13 +3,13 @@
 OrcJo can serve a small web interface:
 
 - **Overview**: what needs attention, how full each pool is, which jobs wait and
-  [why](#why-a-job-waits), and whether Forgejo and each provider answer. Pools can be [paused](#pausing-a-pool-and-removing-a-machine) here.
-- **Machines**: every job machine and warm machine, what it is doing and for how long. Each can be
-  [removed](#pausing-a-pool-and-removing-a-machine).
+  [why](#why-a-job-waits), and whether Forgejo and each provider answer. Administrators can [pause](#pausing-a-pool-and-removing-a-machine) a pool here.
+- **Machines**: every job machine and warm machine, what it is doing and for how long.
+  Administrators can [remove](#pausing-a-pool-and-removing-a-machine) one.
 - **Templates**: what the machines are made from: when each template was built and for which
   definition, which pools use it, how many machines are made from it, and which ones a newer build
-  has replaced. For the templates OrcJo builds itself: when the next build is due, a button to
-  build one now, and every build with its log. See [below](#building-templates).
+  has replaced. For the templates OrcJo builds itself: when the next build is due, every build with its
+  log and, for administrators, a button to build one now. See [below](#building-templates).
 - **Jobs**: every job OrcJo launched a machine for, how it ended, and how long it waited, launched
   and ran. A job's own page tells what happened when, with the error of each launch that failed.
 - **Statistics**: the last 24 hours, 7, 30 or 90 days: jobs by result, the most jobs at once (is a
@@ -63,6 +63,7 @@ Times are in the browser's time zone.
 | `data_dir` | Where `orcjo.db` goes. The systemd unit sets it to `/var/lib/orcjo` |
 | `history_days` | How long jobs stay in the history. Default 90 |
 | `metrics_token_env`, `metrics_token_file` | The token that lets a monitoring system read `/metrics` |
+| `forgejo_client_id` and the other `forgejo_` keys | [Signing in with Forgejo](#signing-in-with-forgejo) |
 
 OrcJo's own server has no TLS. If `listen` is not a loopback address, passwords cross the network
 in the clear, and OrcJo warns about it in its log.
@@ -73,6 +74,10 @@ An account is an administrator's or a viewer's. The one that the setup page make
 administrator's. Administrators add the others under **Accounts** in the menu at the upper right, and
 can change what one may do, give it a new password or remove it. OrcJo asks for your own password each
 time. Nobody can change their own account there, so there is always an administrator left.
+
+What an account may do is looked at on each request, so a change or a removal counts at once. A new
+password signs the account out everywhere. Builds, pauses and versions of the configuration keep the
+name of who made them, also when the account is gone: don't give that name to someone else.
 
 - An **administrator** can do everything, also change the configuration.
 - A **viewer** sees the Overview, Machines, Templates, Jobs and Statistics pages and `/metrics`, and
@@ -85,6 +90,45 @@ it failed. Also the names of pools, providers, nodes and templates, and the erro
 and the providers, which can name hosts of yours. Give an account only to people who may know all that.
 
 If nobody knows an administrator's password any more, see [Lost password](#lost-password).
+
+### Signing in with Forgejo
+
+People can use their Forgejo account instead of one of OrcJo's own:
+
+1. In Forgejo, make an OAuth2 application: in the settings of a user or an organization, or for the
+   whole instance under Site administration, always under **Applications**. The redirect URI is OrcJo's
+   `url` with `/login/forgejo/callback` after it, such as
+   `https://orcjo.example.com/login/forgejo/callback`. Leave "Confidential client" on.
+2. Put the client secret that Forgejo shows in OrcJo's environment file, and restart OrcJo.
+3. Say in `orcjo.ini` who may sign in:
+
+   ```ini
+   [web]
+   url = https://orcjo.example.com/
+   forgejo_client_id = 3df565cc-5e1c-4429-bc33-fc7b1b3e19bf
+   forgejo_client_secret_env = FORGEJO_CLIENT_SECRET
+   forgejo_admins = jim, acme:owners
+   forgejo_viewers = acme
+   ```
+
+| Key | Meaning |
+|---|---|
+| `forgejo_client_id` | The application's client ID. With it, the sign-in page has a button for Forgejo |
+| `forgejo_client_secret_env`, `forgejo_client_secret_file` | The environment variable or file with its secret |
+| `forgejo_admins` | Who is an administrator here: users, organizations, or teams as `ORG:TEAM`, with commas between |
+| `forgejo_viewers` | Who is a viewer: the same, or `*` for everyone with an account in Forgejo |
+
+- `[forgejo] url` must be an address that people's browsers reach too: they are sent there.
+- OrcJo looks at names and teams when someone signs in, which is at least once a day. If someone leaves
+  a team, they keep what they had here until then. To end it at once, remove their account under
+  **Accounts**. A change of the settings above ends every session that began with Forgejo.
+- Names count, not who is behind them. If you list a user and that account is deleted or renamed in
+  Forgejo, someone else may take the name: take it out of the list. A team is safer.
+- Where OrcJo asks for your password before a change, it asks these people to have signed in within the
+  last 10 minutes.
+- OrcJo asks Forgejo who someone is and forgets Forgejo's token right away. It has no password of theirs:
+  second factors and locked accounts are Forgejo's business.
+- Accounts of OrcJo's own still work. Keep one administrator's: you need it when Forgejo is down.
 
 ## Why a job waits
 
@@ -264,7 +308,8 @@ orcjo_pool_paused == 1                               # for a day: did someone fo
 
 Put an empty file called `setup` in the data directory and restart OrcJo. The setup page opens once
 more, with a new code in the log. Enter the same user name to give that account a new password. The
-account is an administrator's afterwards, also if it was a viewer's.
+account is an administrator's afterwards, also if it was a viewer's. This makes or mends an
+account of OrcJo's own; someone who signs in with Forgejo has their password there.
 
 ```sh
 sudo touch /var/lib/orcjo/setup && sudo systemctl restart orcjo

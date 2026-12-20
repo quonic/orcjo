@@ -159,6 +159,10 @@ migrations := [?]cstring {
 	`ALTER TABLE machine_logs ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;`,
 	// "admin" or "viewer" (auth.odin). Every account there was is an administrator.
 	`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin';`,
+	// Accounts that sign in with Forgejo: the user's id there, and forgejo_login_rules at that time.
+	`ALTER TABLE users ADD COLUMN forgejo_id INTEGER;
+	ALTER TABLE users ADD COLUMN forgejo_rules TEXT NOT NULL DEFAULT '';
+	CREATE UNIQUE INDEX users_forgejo ON users(forgejo_id);`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date: the web interface's, or

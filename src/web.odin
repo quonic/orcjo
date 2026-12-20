@@ -31,6 +31,7 @@ Web :: struct {
 	zone:   Zone, // the time zone of the last request
 	router: http.Router,
 	server: http.Server,
+	transport: proc(req: Http_Request) -> (Http_Response, string), // to Forgejo, when someone signs in with it
 }
 
 // Web_Request is attached to every request.
@@ -71,13 +72,14 @@ web_start :: proc(d: ^Daemon) {
 
 web_make :: proc(cfg: Web_Config, shared: ^Shared_Snapshot) -> (w: ^Web, err: string) {
 	auth: Auth
-	if auth, err = auth_open(cfg.data_dir); err != "" {
+	if auth, err = auth_open(cfg.data_dir, forgejo_login_rules(cfg.login)); err != "" {
 		return
 	}
 	w = new(Web)
 	w.cfg = cfg
 	w.auth = auth
 	w.shared = shared
+	w.transport = http_do
 	web_routes(w)
 	handlers := make([]http.Handler, 2)
 	handlers[0] = http.handler(w, web_request)
@@ -160,6 +162,8 @@ web_routes :: proc(w: ^Web) {
 	open_page(r, "/metrics", metrics_page) // asks for a token or a session itself
 	open_page(r, "/login", login_page)
 	open_form(r, "/login", login_submit)
+	open_page(r, "/login/forgejo", forgejo_login_page)
+	open_page(r, FORGEJO_CALLBACK, forgejo_callback_page)
 	open_page(r, "/setup", setup_page)
 	open_form(r, "/setup", setup_submit)
 	// Everyone who is signed in. Nothing here may change anything but their own account and session.
@@ -257,6 +261,10 @@ need_admin :: proc(ctx: ^http.Ctx, next: []http.Handler) {
 		http.handle(next, ctx)
 		return
 	}
+	if is_htmx(ctx) { // a page that was open when the account became a viewer's
+		redirect(ctx, "/")
+		return
+	}
 	ctx.res.status = .Forbidden
 	http.respond_html(ctx, render_page(rq.session, {title = "For administrators", live = `<p class="notice">Only administrators can do this. Your account is a viewer's: it can look, but not change anything.</p>`}))
 }
@@ -321,17 +329,29 @@ cookie_name :: proc(cfg: Web_Config) -> string {
 
 @(private = "file")
 set_session_cookie :: proc(ctx: ^http.Ctx, cfg: Web_Config, token: string) {
+	set_cookie(ctx, cfg, cookie_name(cfg), token, SESSION_MAX)
+}
+
+// login_cookie_name: the cookie that keeps a sign-in with Forgejo together (forgejo_login.odin).
+@(private = "file")
+login_cookie_name :: proc(cfg: Web_Config) -> string {
+	return strings.concatenate({cookie_name(cfg), "-login"}, context.temp_allocator)
+}
+
+// set_cookie gives the browser a cookie, or with value = "" takes it away.
+@(private = "file")
+set_cookie :: proc(ctx: ^http.Ctx, cfg: Web_Config, name, value: string, seconds: int) {
 	c := http.Cookie {
-		name         = cookie_name(cfg),
-		value        = token,
+		name         = name,
+		value        = value,
 		path         = "/",
 		http_only    = true,
 		secure       = strings.has_prefix(cfg.url, "https://"),
 		same_site    = .Lax,
-		max_age_secs = SESSION_MAX if token != "" else 0,
+		max_age_secs = seconds if value != "" else 0,
 	}
 	if err := http.set_cookie(ctx, c); err != nil {
-		log.errorf("web: setting the session cookie: %v", err)
+		log.errorf("web: setting the cookie %s: %v", name, err)
 	}
 }
 
@@ -358,18 +378,73 @@ forwarded_client :: proc(peer: string, from_proxy: bool, forwarded: string) -> s
 
 @(private = "file")
 login_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
-	if rq.w.auth.setup_code != "" && !auth_has_users(&rq.w.auth) {
+	if rq.w.auth.setup_code != "" && rq.w.auth.rules == "" && !auth_has_users(&rq.w.auth) {
 		redirect(ctx, "/setup")
 		return
 	}
-	respond_page(ctx, render_login("", ""))
+	respond_page(ctx, render_login("", "", rq.w.auth.rules != ""))
+}
+
+@(private = "file")
+forgejo_login_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	if rq.w.auth.rules == "" {
+		redirect(ctx, "/login")
+		return
+	}
+	address, cookie := forgejo_login_start(rq.w.cfg.login)
+	set_cookie(ctx, rq.w.cfg, login_cookie_name(rq.w.cfg), cookie, FORGEJO_LOGIN_AGE)
+	redirect(ctx, address)
+}
+
+// forgejo_callback_page is where Forgejo sends the browser back to.
+@(private = "file")
+forgejo_callback_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	w := rq.w
+	if w.auth.rules == "" {
+		redirect(ctx, "/login")
+		return
+	}
+	client, now := client_address(ctx), unix_now()
+	verifier, ours := forgejo_login_verifier(http.get_cookie(ctx, login_cookie_name(w.cfg)), http.query_get(ctx, "state"))
+	set_cookie(ctx, w.cfg, login_cookie_name(w.cfg), "", 0) // it is good for one try
+	token, problem: string
+	switch {
+	case !ours:
+		problem = "That took too long, or it did not begin here. Please try again."
+	case http.query_get(ctx, "error") == "access_denied":
+		problem = "You did not let OrcJo know who you are in Forgejo."
+	case http.query_get(ctx, "code") == "":
+		log.warnf("web: signing in with Forgejo from %s: it says %q", client, truncate(http.query_get(ctx, "error"), 100))
+		problem = "Forgejo did not sign you in."
+	case:
+		user: Forgejo_User
+		// Each try makes this thread wait for Forgejo, so one address has only so many.
+		if user, problem = auth_forgejo_ask(&w.auth, client, w.cfg.login, w.transport, http.query_get(ctx, "code"), verifier, now); problem != "" {
+			break
+		}
+		if admin, allowed := forgejo_login_role(w.cfg.login, user); allowed {
+			if token, problem = auth_forgejo(&w.auth, client, user, admin, now); problem == "" {
+				if old, found := session_find(&w.auth, http.get_cookie(ctx, cookie_name(w.cfg)), now); found {
+					session_end(&w.auth, old)
+				}
+			}
+		} else {
+			problem = auth_forgejo_refuse(&w.auth, client, user)
+		}
+	}
+	if problem != "" {
+		respond_page(ctx, render_login("", problem, true), problem)
+		return
+	}
+	set_session_cookie(ctx, w.cfg, token)
+	redirect(ctx, "/")
 }
 
 @(private = "file")
 login_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	token, problem := auth_login(&rq.w.auth, client_address(ctx), rq.form["name"], rq.form["password"], unix_now())
 	if problem != "" {
-		respond_page(ctx, render_login(rq.form["name"], problem), problem)
+		respond_page(ctx, render_login(rq.form["name"], problem, rq.w.auth.rules != ""), problem)
 		return
 	}
 	set_session_cookie(ctx, rq.w.cfg, token)
@@ -443,7 +518,7 @@ send_accounts :: proc(ctx: ^http.Ctx, rq: ^Web_Request, f: Account_Form) {
 account_add_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	f := rq.form
 	if problem := account_add(&rq.w.auth, rq.session, client_address(ctx), f["own"], f["name"], f["role"], f["password"], f["repeated"], unix_now()); problem != "" {
-		send_accounts(ctx, rq, {name = f["name"], role = f["role"], problem = problem})
+		send_accounts(ctx, rq, {name = f["name"], role = f["role"], problem = problem, adding = true})
 		return
 	}
 	redirect(ctx, "/accounts")
@@ -462,7 +537,7 @@ send_account :: proc(ctx: ^http.Ctx, rq: ^Web_Request, f: Account_Form) {
 	}
 	for account in list {
 		if account.name == f.name && account.name != rq.session.user {
-			send_page(ctx, rq, account_view(account, f), f.problem)
+			send_page(ctx, rq, account_view(account, rq.session, f), f.problem)
 			return
 		}
 	}
@@ -867,7 +942,7 @@ send_review :: proc(ctx: ^http.Ctx, rq: ^Web_Request, c: Config_State, r: Config
 	page: Page
 	{
 		sync.guard(&rq.w.shared.mu)
-		page = review_view(c, r, rq.w.shared, env)
+		page = review_view(c, r, rq.session, rq.w.shared, env)
 	}
 	send_page(ctx, rq, page, r.problem)
 }
