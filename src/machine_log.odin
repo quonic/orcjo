@@ -28,6 +28,7 @@ Machine_Log :: struct {
 	why:                         string, // what was wrong with the machine
 	text:                        string,
 	err:                         string,
+	kept:                        i64, // until when the machine is kept (unix time), or 0 (keep.odin)
 }
 
 // What the logs procedure of a provider with VMs runs in them. The output must stay small (see
@@ -135,7 +136,8 @@ hex_digit :: proc(c: u8) -> bool {
 
 // machine_log_take reads the last words of a machine into the history. Any thread but the main one:
 // it may take a while. silent: the machine is known not to answer, so that there is no log says nothing.
-machine_log_take :: proc(d: ^Daemon, pool: Pool, node, id, handle, why: string, secret := "", silent := false) {
+// kept: until when it is kept, or 0.
+machine_log_take :: proc(d: ^Daemon, pool: Pool, node, id, handle, why: string, secret := "", silent := false, kept: i64 = 0) {
 	pr := &d.cfg.providers[pool.provider]
 	if d.history == nil || pr.type.logs == nil {
 		return
@@ -145,13 +147,13 @@ machine_log_take :: proc(d: ^Daemon, pool: Pool, node, id, handle, why: string, 
 	if err != "" {
 		log.debugf("vm %s/%s: what it wrote: %s", pr.name, id, err)
 	}
-	if text == "" && silent {
+	if text == "" && silent && kept == 0 {
 		return
 	}
 	if text == "" && err == "" {
 		err = "it wrote nothing"
 	}
-	record(d, Machine_Log{handle = handle, pool = pool.name, machine = fmt.tprintf("%s/%s", pr.name, id), node = node, why = why, text = text, err = machine_log_clean(err, secret)})
+	record(d, Machine_Log{handle = handle, pool = pool.name, machine = fmt.tprintf("%s/%s", pr.name, id), node = node, why = why, text = text, err = machine_log_clean(err, secret), kept = kept})
 }
 
 // ---- machines that the main loop gives up on ----
@@ -175,8 +177,8 @@ Farewell :: struct {
 	scope:  string, // the config's
 }
 
-// machine_farewell reads a machine's last words and then removes it, in a thread of its own. Until
-// that is done, the machine's key is in d.leaving.
+// machine_farewell reads a machine's last words and then removes it, or keeps it for a look, in a
+// thread of its own. Until that is done, the machine's key is in d.leaving.
 machine_farewell :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope: string) {
 	{
 		sync.guard(&d.mu)
@@ -189,10 +191,16 @@ machine_farewell :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope:
 	thread.create_and_start_with_poly_data(a, proc(a: ^Farewell) {
 		context.logger = g_logger
 		d, o := a.d, a.vm
+		kept: i64
 		if p, known := pool_by_name(d.cfg.pools, o.pool); known && p.provider == o.provider {
-			machine_log_take(d, p^, o.node, o.id, o.handle, a.reason)
+			kept = machine_keep(d, p^, o, job_age(o, time.time_to_unix(time.now())))
+			machine_log_take(d, p^, o.node, o.id, o.handle, a.reason, kept = kept)
 		}
-		remove_job_vm(d, o, a.kind, a.reason, a.scope)
+		if kept != 0 {
+			record(d, Ended{vm = o, kind = a.kind, reason = a.reason})
+		} else {
+			remove_job_vm(d, o, a.kind, a.reason, a.scope)
+		}
 		{
 			sync.guard(&d.mu)
 			key_drop(&d.leaving, owned_key(d, o))

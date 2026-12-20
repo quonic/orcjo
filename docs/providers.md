@@ -442,7 +442,7 @@ whose `data` field holds the state that `open` returned.
 | `create(req)` | Make a **stopped** machine from `req.template` with id `req.id` that **already carries** `req.tags`. |
 | `start`, `stop`, `destroy` | Power the machine on, power it off at once, and remove a stopped machine with its disks. |
 | `status(node, id)` | Read one machine's state directly. The `list` result may lag behind. |
-| `set_tags(node, id, tags, description)` | Optional. Replace the tags of a running machine. Without it, the provider's pools cannot have warm machines. |
+| `set_tags(node, id, tags, description)` | Optional. Replace the tags of a running machine. Without it, the provider's pools cannot have warm machines or `keep_failed`. It must work on a stopped machine too. |
 | `agent_ping(node, id)` | Say whether the agent inside the machine answers. |
 | `write_file(node, id, path, content)` | Write a whole file inside the running machine. This is how the mailbox is delivered. |
 | `logs(node, id, os)` | Optional. Return the end of what the machine wrote about its job, some 4 KB. OrcJo asks for it before it destroys a machine that failed, in a thread of its own, and shows it on the job's page. It must come to an end, and say so in `err` if the machine does not answer. |

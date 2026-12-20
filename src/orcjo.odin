@@ -67,6 +67,7 @@ Daemon :: struct {
 	notifier:      ^Notifier, // tells people what needs attention; nil if it is off
 	pool_failures: map[string]int, // pool -> launches and warm machines that failed since the last one that worked (guarded by mu; keys are pool names)
 	leaving:       map[string]bool, // keys of job VMs whose last words are read before they go (guarded by mu; keys heap-owned); see machine_farewell
+	kept:          map[string]Kept, // by machine key: failed machines that are kept for a look (guarded by mu; keys heap-owned); see keep.odin
 	// Template builds (builds.odin).
 	builds:          [dynamic]^Build, // the ones that run (guarded by mu)
 	build_failed:    map[string]Build_Failure, // target -> its last build, if that failed (guarded by mu; keys heap-owned)
@@ -323,6 +324,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.pool_failed = make(map[string]time.Time)
 	d.pool_failures = make(map[string]int)
 	d.leaving = make(map[string]bool)
+	d.kept = make(map[string]Kept)
 	d.build_failed = make(map[string]Build_Failure)
 	d.build_leftovers = make(map[string]bool)
 	d.remove_failed = make(map[string]time.Time)
@@ -393,6 +395,7 @@ run_tick :: proc(d: ^Daemon) {
 	for k in d.leaving {
 		d.view.leaving[strings.clone(k, context.temp_allocator)] = true
 	}
+	d.view.kept = kept_now(d)
 	failing := make(map[string]bool, len(d.pool_failed), context.temp_allocator)
 	for k, t in d.pool_failed {
 		failing[k] = time.diff(t, now) < POOL_FAILED_HOLD
@@ -403,6 +406,7 @@ run_tick :: proc(d: ^Daemon) {
 	any_ok, all_ok := false, true
 	owned := make([dynamic]Owned_Vm, 0, 8, context.temp_allocator) // job VMs
 	warm_vms := make([dynamic]Owned_Vm, 0, 8, context.temp_allocator)
+	kept_vms := make([dynamic]Owned_Vm, 0, 2, context.temp_allocator)
 	for &pr, pi in d.cfg.providers {
 		machines, err := pr.type.list(&pr)
 		if err != "" {
@@ -423,8 +427,8 @@ run_tick :: proc(d: ^Daemon) {
 		tp[pi] = Tick_Provider{machines = machines, ok = true}
 		any_ok = true
 		for m in machines {
-			if o, ok := parse_owned(m, pi); ok {
-				append(&warm_vms if o.warm else &owned, o)
+			if o, ok := listed_owned(d, &d.view, m, pi); ok {
+				append(&warm_vms if o.warm else &kept_vms if o.kept else &owned, o)
 			}
 		}
 	}
@@ -477,6 +481,7 @@ run_tick :: proc(d: ^Daemon) {
 	for pool, n in filling {
 		in_use[pool] += n
 	}
+	tend_kept(d, kept_vms[:], claimed, &in_use, &handles)
 	held := make(map[string]int, len(d.cfg.pools), context.temp_allocator)
 	warm := tend_warm(d, warm_vms[:], claimed, filling_vms, &in_use, &held)
 
@@ -491,6 +496,7 @@ run_tick :: proc(d: ^Daemon) {
 		forget_gone(&d.idle_since, live)
 		forget_gone(&d.gone_since, live)
 		forget_gone(&d.warm_ready, live)
+		forget_kept(d, live)
 		gone := make([dynamic]string, 0, 4, context.temp_allocator)
 		for k, t in d.handed_out {
 			if k not_in live || time.since(t) >= HANDED_OUT_HOLD {
@@ -641,7 +647,7 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 	log.infof("vm %s (pool %s, job %s): %s; destroying", key, o.pool, o.handle, reason)
 	key_drop(&d.idle_since, key)
 	key_drop(&d.gone_since, key)
-	if d.history != nil && known && d.cfg.providers[o.provider].type.logs != nil && machine_log_wanted(kind, listed[o.handle] == "waiting") {
+	if known && machine_log_wanted(kind, listed[o.handle] == "waiting") && (p.keep_failed > 0 || (d.history != nil && d.cfg.providers[o.provider].type.logs != nil)) {
 		machine_farewell(d, o, kind, reason, scope)
 		return false
 	}
@@ -1197,13 +1203,19 @@ launch :: proc(a: ^Launch_Args) {
 		if !ok {
 			log.errorf("job %d: %s%s", a.job_id, err, "; trying again" if retry_now else "")
 			record(d, Launch_Failed{handle = a.handle, pool = pool.name, stage = stage, err = err})
+			kept: i64
 			if id != "" {
 				#partial switch stage {
-				case .Agent, .Token, .Job: machine_log_take(d, pool, a.tpl.node, id, a.handle, err, runner.token, silent = stage == .Agent)
+				case .Agent, .Token, .Job:
+					o := Owned_Vm{provider = pool.provider, id = id, node = a.tpl.node, pool = pool.name, handle = a.handle, runner_id = runner.id, job_id = a.job_id, repo_id = a.repo_id, template = a.tpl.id}
+					kept = machine_keep(d, pool, o, i64(elapsed(t0)))
+					machine_log_take(d, pool, a.tpl.node, id, a.handle, err, runner.token, silent = stage == .Agent, kept = kept)
 				}
-				destroy_vm(d, pool.provider, a.tpl.node, id, true)
+				if kept == 0 {
+					destroy_vm(d, pool.provider, a.tpl.node, id, true)
+				}
 			}
-			if runner.id != 0 {
+			if runner.id != 0 && kept == 0 {
 				if derr := fj_delete_runner(d.fj, pool.scope, runner.id); derr != "" {
 					log.warnf("job %d: deleting runner %d: %s", a.job_id, runner.id, derr)
 				}
@@ -1362,7 +1374,7 @@ sweep_runners :: proc(d: ^Daemon) {
 				return
 			}
 			for m in machines {
-				if o, ok := parse_owned(m, pi); ok && !o.warm {
+				if o, ok := parse_owned(m, pi); ok && !o.warm && !o.kept {
 					live[o.handle] = true
 				}
 			}

@@ -60,6 +60,8 @@ Fake_Provider :: struct {
 	uptime:      i64, // of the machines that run; 0 = 1 s
 	fail_write:  string, // the path of a file that can't be written
 	last_words:  string, // what every machine wrote
+	fail_tags:   bool,
+	old_tags:    string, // of the first machine, if the list lags behind
 	hold_logs:   bool, // reading that waits while this is set (atomic)
 	logs_read:   int,
 	removes:    int, // tries to remove a template
@@ -88,7 +90,7 @@ fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
 	}
 	out := make([]Machine, len(f.machines), context.temp_allocator)
 	for m, i in f.machines {
-		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags)}
+		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(f.old_tags if i == 0 && f.old_tags != "" else m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags)}
 	}
 	if f.end_build_in_list {
 		// The list is a moment old by the time the tick uses it: the build ends in between.
@@ -161,7 +163,7 @@ fake_set_tags :: proc(p: ^Provider, node, id, tags, description: string) -> stri
 	f := fake_of(p)
 	sync.guard(&f.mu)
 	i := fake_find(f, id)
-	if i < 0 {
+	if i < 0 || f.fail_tags {
 		return "fake: no such machine"
 	}
 	f.machines[i].tags = strings.clone(tags)
@@ -1306,6 +1308,138 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, history_prune(db, time.time_to_unix(time.now()) + 10), "")
 	kept(t, db, 0)
+}
+
+// A machine that failed at its job stays for a while, if its pool says so.
+@(test)
+test_daemon_keeps_failed_machines :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("keep", 0)
+	d.shared = shared_make(d.cfg)
+	d.cfg.pools[0].keep_failed = 600
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
+	again :: proc(d: ^Daemon) { // the job may be launched again
+		if "abc-1" in d.backoff {
+			k, b := delete_key(&d.backoff, "abc-1")
+			delete(k)
+			delete(b.err)
+		}
+	}
+	state_of :: proc(d: ^Daemon, id: string) -> (s: Machine_State, seconds: i64) {
+		for m in d.shared.cur.machines {
+			if m.id == id {
+				return m.state, m.seconds
+			}
+		}
+		return .Stopped, -1
+	}
+
+	// A launch that fails: the machine stays, without its runner.
+	f.fail_write = "/run/orcjo/job.json"
+	quiet_tick(d)
+	testing.expect_value(t, fake_ids(f), "m1")
+	testing.expect_value(t, len(fj_fake.runners), 0)
+	o, ok := parse_owned(Machine{id = "m1", tags = f.machines[0].tags})
+	testing.expect(t, ok && o.kept && o.handle == "abc-1" && o.template == "tpl", f.machines[0].tags)
+	testing.expect(t, o.until >= time.time_to_unix(time.now()) + 590 && o.until <= time.time_to_unix(time.now()) + 600)
+
+	// The job gets another machine in the other place. It fails too, and goes: one is kept.
+	again(d)
+	quiet_tick(d)
+	testing.expect_value(t, f.creates, 2)
+	testing.expect_value(t, fake_ids(f), "m1")
+	testing.expect_value(t, len(fj_fake.deleted), 2)
+
+	// One that works, next to the kept one, with which the pool is full. The list still has the kept
+	// one's old tags: nothing is done twice, and the job is not taken for one that has a machine.
+	f.fail_write = ""
+	f.old_tags = vm_tags("lin", "abc-1", 1, 11, 5, "tpl", 0, context.allocator)
+	append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "ABC-2", runs_on = {"linux"}, status = "waiting"})
+	again(d)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "m1 m3")
+	tick(d)
+	testing.expect_value(t, f.creates, 3)
+	f.old_tags = ""
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "m1 m3")
+	s, left := state_of(d, "m1")
+	testing.expect(t, s == .Kept && left > 580 && left <= 600)
+	s, _ = state_of(d, "m3")
+	testing.expect_value(t, s, Machine_State.Running)
+	testing.expect(t, d.shared.cur.pools[0].kept == 1 && d.shared.cur.pools[0].jobs == 1)
+
+	// A restart: the tags say it all.
+	kept_drop(d, "fk/m1")
+	tick(d)
+	testing.expect(t, "fk/m1" in d.kept && len(f.machines) == 2)
+
+	// Someone has seen enough of it, and the second job gets its place.
+	removal_ask(d.shared, "fk/m1", "abc-1", "jo")
+	tick(d)
+	testing.expect_value(t, len(d.kept), 0)
+	testing.expect_value(t, fake_ids(f), "m3 m4")
+
+	// Not taken: kept. The job waits until its runner is gone and its words are read.
+	ordered_remove(&fj_fake.jobs, 1)
+	f.machines[1].status = "stopped" // m4's job is done
+	tick(d)
+	d.cfg.pools[0].assign_timeout = 0
+	d.history = new(History) // so that words are read
+	d.history.metrics = metrics_make(d.cfg.pools)
+	d.history.batch = new(Event_Batch)
+	err: string
+	d.history.db, err = db_open(":memory:")
+	testing.expect_value(t, err, "")
+	f.last_words = "hm"
+	sync.atomic_store(&f.hold_logs, true)
+	for _ in 0 ..< 3 {
+		run_tick(d)
+		free_all(context.temp_allocator)
+	}
+	testing.expect(t, f.creates == 4 && len(d.leaving) == 1, "the job waits")
+	d.cfg.pools[0].assign_timeout = 600
+	sync.atomic_store(&f.hold_logs, false)
+	wait_for_launches(d)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "m3 m5")
+	tick(d)
+	n, _ := db_int(d.history.db, "SELECT count(*) FROM machine_logs WHERE kept > 0 AND log = 'hm'")
+	testing.expect_value(t, n, 1)
+	n, _ = db_int(d.history.db, "SELECT count(*) FROM jobs WHERE handle = 'abc-1' AND ended = 0") // it goes on
+	testing.expect_value(t, n, 1)
+
+	// Its time is over, also while it is off.
+	f.machines[0].status = "stopped"
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "m3 m5")
+	f.machines[0].tags = kept_tags("lin", "abc-1", 11, 5, "tpl", time.time_to_unix(time.now()) - 1, context.allocator)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "m5")
+
+	// It is not kept if Forgejo does not delete its runner, if it can't get its tags, or if that would
+	// be past max_lifetime.
+	p := d.cfg.pools[0]
+	m := Owned_Vm{id = "m5", pool = "lin", handle = "abc-1", runner_id = 99, template = "tpl"}
+	{
+		context.logger = log.nil_logger()
+		fj_fake.down = true
+		testing.expect_value(t, machine_keep(d, p, m, 0), 0)
+		fj_fake.down = false
+		f.fail_tags = true
+		testing.expect_value(t, machine_keep(d, p, m, 0), 0)
+		f.fail_tags = false
+	}
+	testing.expect_value(t, machine_keep(d, p, m, 3600 - 59), 0)
+	testing.expect_value(t, len(d.kept), 0)
+	until := machine_keep(d, p, m, 3600 - 100)
+	testing.expect(t, until > 0 && until <= time.time_to_unix(time.now()) + 100)
+
+	// Nobody wants any kept now.
+	d.cfg.pools[0].keep_failed = 0
+	tick(d)
+	testing.expect_value(t, len(f.machines), 1) // a new one for the job
+	testing.expect_value(t, f.machines[0].id, "m6")
 }
 
 // ---- template builds ----

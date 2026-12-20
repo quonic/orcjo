@@ -89,7 +89,8 @@ the history it shows). Each job VM carries a tag string, which a provider stores
 Proxmox, as the VM's PVE tags). Job VMs carry
 `orcjo-job;p-<pool>;h-<job handle>;r-<runner id>;j-<job id>;rp-<repository id>;t-<template id>`,
 and its runners have the description `orcjo:<job handle>`. Warm VMs carry
-`orcjo-warm;p-<pool>;t-<template id>`. OrcJo only destroys VMs with those tags and only deletes
+`orcjo-warm;p-<pool>;t-<template id>`. VMs that failed and are kept for a while (below) carry
+`orcjo-kept;...;k-<unix time they go>`. OrcJo only destroys VMs with those tags and only deletes
 ephemeral runners with that description.
 
 Templates carry `orcjo-template;d-<definition>;b-<unix time>`: what they were built for, and when.
@@ -118,6 +119,24 @@ A warm VM is destroyed and replaced when it stops, when its guest agent has not 
 pool's (it left `templates`, or a newer one was built for the definition the pool names), or when
 the pool has more than `warm` (also after `warm` is lowered or `[orcjo] warm = off`). `--once`
 never makes warm VMs.
+
+## Looking at a VM that failed
+
+The job's page in the web interface shows the end of what a VM that failed at its job wrote
+([docs/web.md](docs/web.md#what-is-stored)). If that is not enough, set `keep_failed = 1800` in its
+pool: OrcJo then keeps such a VM for that many seconds instead of destroying it. You can look at it on
+its console, or run commands in it through its guest agent (`qm guest exec` on the Proxmox node,
+`virsh qemu-agent-command` on a libvirt host). A VM counts as failed if its launch failed once it ran, if its runner never took
+the job or went away, or if it switched itself off before its job began.
+
+OrcJo deletes the VM's runner first, so the VM takes no job any more, and the job gets another VM. A
+pool keeps one VM at a time, and never past `max_lifetime`. The VM counts against `max`, which must be
+2 or more. It goes by itself when its time is over; the Machines page can remove it earlier. Podman
+pools can't keep containers.
+
+An OrcJo from before `keep_failed` does not know these VMs: before you go back to one, remove them.
+
+## Rebuilding a template in place
 
 Before rebuilding a template in place, restart OrcJo with `warm = off`: PVE will not delete a
 template that still has linked clones.

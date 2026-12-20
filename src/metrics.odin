@@ -233,7 +233,7 @@ write_gauges :: proc(b: ^strings.Builder, s: ^Shared_Snapshot) {
 	gauge(b, "orcjo_machines", "Machines, by what they are doing. starting includes the launches in flight.")
 	for p in cur.pools {
 		if p.provider_ok {
-			fmt.sbprintfln(b, "orcjo_machines{{pool=\"%s\",state=\"job\"}} %d\norcjo_machines{{pool=\"%s\",state=\"starting\"}} %d\norcjo_machines{{pool=\"%s\",state=\"warm\"}} %d", p.name, p.jobs, p.name, p.starting, p.name, p.warm)
+			fmt.sbprintfln(b, "orcjo_machines{{pool=\"%s\",state=\"job\"}} %d\norcjo_machines{{pool=\"%s\",state=\"starting\"}} %d\norcjo_machines{{pool=\"%s\",state=\"warm\"}} %d\norcjo_machines{{pool=\"%s\",state=\"kept\"}} %d", p.name, p.jobs, p.name, p.starting, p.name, p.warm, p.name, p.kept)
 		}
 	}
 }

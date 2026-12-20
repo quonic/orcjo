@@ -96,6 +96,7 @@ web interface's database: if you turn the web interface off, nothing is paused.
   in Forgejo instead: OrcJo then removes the machine by itself.
 - If the machine had not started its job yet, the job gets a new machine.
 - A warm machine is replaced, unless its pool is paused.
+- A machine that failed and is kept for a look (`keep_failed`) goes before its time.
 
 Machines that are still being made can't be removed: they get their job, or fail, by themselves
 within `boot_timeout`.
@@ -202,7 +203,7 @@ scrape_configs:
 | `orcjo_orphan_runners_deleted_total` | | Runners deleted because nothing used them |
 | `orcjo_queue_seconds` | `pool` | Histogram: first seen waiting until the launch |
 | `orcjo_launch_seconds` | `pool`, `warm` | Histogram: launch until the machine has the job |
-| `orcjo_machines` | `pool`, `state` | Machines now: `job`, `starting`, `warm`. Missing while the provider is down |
+| `orcjo_machines` | `pool`, `state` | Machines now: `job`, `starting`, `warm`, `kept` (failed, see `keep_failed`). Missing while the provider is down |
 | `orcjo_pool_slots` | `pool` | The pool's `max` |
 | `orcjo_pool_paused` | `pool` | 1 if someone paused it in the web interface |
 | `orcjo_jobs_waiting` | `state` | Jobs no runner has taken: `waiting`, `starting`, `retrying`, and `unserved` (no pool can run it; perhaps another runner does). Select by `state`: a sum over all of them has other runners' jobs in it |
@@ -264,6 +265,7 @@ one address within 15 minutes, OrcJo refuses more from it until the 15 minutes a
 | `src/web_pages.odin` | The pages, as HTML |
 | `src/web_history.odin`, `src/web_charts.odin` | The pages about the past, and their charts |
 | `src/machine_log.odin` | What machines that failed wrote last |
+| `src/keep.odin` | Keeping a machine that failed for a while |
 | `src/actions.odin` | Pausing pools and removing machines |
 | `src/web_config.odin` | The Configuration pages |
 | `src/config_edit.odin` | Changes, checks and saves `orcjo.ini`, and keeps its versions |

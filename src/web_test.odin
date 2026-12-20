@@ -206,9 +206,9 @@ test_snapshot :: proc() -> Snapshot {
 	pools := make([]Pool_View, 2, context.temp_allocator)
 	labels := make([]string, 1, context.temp_allocator)
 	labels[0] = "orcjo-<ubuntu>"
-	pools[0] = {name = "ubuntu", provider = "pve", provider_ok = true, labels = labels, max = 4, warm_want = 1, jobs = 1, starting = 1, warm = 1}
+	pools[0] = {name = "ubuntu", provider = "pve", provider_ok = true, labels = labels, max = 4, warm_want = 1, jobs = 1, starting = 1, warm = 1, kept = 1}
 	pools[1] = {name = "podman", provider = "box", labels = labels, max = 2, failing = true}
-	machines := make([]Machine_View, 5, context.temp_allocator)
+	machines := make([]Machine_View, len(Machine_State), context.temp_allocator)
 	for s, i in Machine_State {
 		machines[i] = {id = "121", provider = "pve", node = "pve1", pool = "ubuntu", state = s, seconds = 75, job_id = 9, repo = "acme/<app>"}
 	}
@@ -228,7 +228,7 @@ test_pages_escape_what_comes_from_outside :: proc(t: ^testing.T) {
 	for bad in ([]string{"<script", "<box>", "<ubuntu>", "<app>", `href="javascript:`}) {
 		testing.expectf(t, !strings.contains(page, bad), "%q is in the page", bad)
 	}
-	for good in ([]string{"&lt;script&gt;alert(1)", "Provider box does not answer", "A launch in pool podman failed", "3 of 4", "Job 3", "1 min", "not known, of 2"}) {
+	for good in ([]string{"&lt;script&gt;alert(1)", "Provider box does not answer", "A launch in pool podman failed", "4 of 4", "1 failed, kept", "kept for a look", "1 min left", "Job 3", "1 min", "not known, of 2"}) {
 		testing.expectf(t, strings.contains(page, good), "%q is not in the page", good)
 	}
 	testing.expect(t, !strings.contains(page, "Everything is working"))
@@ -435,7 +435,7 @@ test_web_server :: proc(t: ^testing.T) {
 
 	r = request(t, &s, "GET", "/machines", cookie)
 	has(t, r, `/machines/remove?machine=pve%2F121&amp;job=h%3C1%3E"`)
-	testing.expect_value(t, strings.count(r, ">Remove</a>"), 2) // the running and the warm one
+	testing.expect_value(t, strings.count(r, ">Remove</a>"), 3) // the running, the warm and the kept one
 	r = request(t, &s, "GET", "/machines/remove?machine=pve%2F121&job=h%3C1%3E", cookie)
 	has(t, r, "The job is cut off")
 	has(t, r, `name="job" value="h&lt;1&gt;"`)

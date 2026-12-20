@@ -393,7 +393,7 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 <thead><tr><th>Pool</th><th>In use</th><th>Labels</th><th>Provider</th><th>State</th><th></th></tr></thead><tbody>`)
 	for p in cur.pools {
 		paused := p.name in s.paused
-		used := p.jobs + p.starting + p.warm
+		used := p.jobs + p.starting + p.warm + p.kept
 		html(&b, `<tr><td><strong>{}</strong></td><td>`, p.name)
 		if p.provider_ok {
 			html(&b, `<div class="use"><progress max="{}" value="{}" aria-label="Slots in use in pool {}"></progress><span>{} of {}</span></div>`, max(p.max, 1), min(used, p.max), p.name, used, p.max)
@@ -402,6 +402,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		}
 		if p.warm_want > 0 && p.provider_ok {
 			html(&b, `<small>{} of {} warm</small>`, p.warm, p.warm_want)
+		}
+		if p.kept > 0 {
+			html(&b, `<small>{} failed, kept</small>`, p.kept)
 		}
 		html(&b, `</td><td>`)
 		for l in p.labels {
@@ -555,13 +558,14 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 			case .Warm: state = badge(.Good, "Warm")
 			case .Warming: state = badge(.Neutral, "Getting warm")
 			case .Stopped: state = badge(.Neutral, "Finished")
+			case .Kept: state = badge(.Warning, "Failed, kept for a look")
 			}
 			key := fmt.tprintf("%s/%s", m.provider, m.id)
 			order, leaving := s.removals[key]
 			if leaving = leaving && order.handle == m.handle; leaving {
 				state = badge(.Neutral, "Being removed")
 			}
-			html(&b, `</td><td>{}</td><td>{}</td><td>{}</td><td>`, m.pool, state, short_duration(m.seconds) if m.id != "" && m.state != .Stopped else "")
+			html(&b, `</td><td>{}</td><td>{}</td><td>{}</td><td>`, m.pool, state, "" if m.id == "" || m.state == .Stopped else fmt.tprintf("%s left", short_duration(m.seconds)) if m.state == .Kept else short_duration(m.seconds))
 			if m.repo != "" {
 				link(&b, fmt.tprintf("%s/%s/actions", s.forgejo_url, m.repo), m.repo)
 			}
@@ -584,7 +588,7 @@ render_machines :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 // removable: not while a launch or a refill is still working on it; that ends by itself.
 @(private = "file")
 removable :: proc(m: Machine_View) -> bool {
-	return m.id != "" && (m.state == .Running || m.state == .Warm)
+	return m.id != "" && (m.state == .Running || m.state == .Warm || m.state == .Kept)
 }
 
 // removable_machine finds a machine by its key and its job's handle ("" for a warm one). The
@@ -610,6 +614,8 @@ removal_view :: proc(s: ^Shared_Snapshot, key, handle: string) -> (page: Page, o
 	switch {
 	case m.state == .Warm:
 		html(&b, `<p>It is a warm machine of pool {}, waiting for a job.{}</p>`, m.pool, "" if paused else " OrcJo makes a new one in its place.")
+	case m.state == .Kept:
+		html(&b, `<p>It is of pool {}, failed at its job, and is kept for you to look at. OrcJo removes it by itself in {}.</p>`, m.pool, short_duration(m.seconds))
 	case m.waiting:
 		html(&b, `<p>It is of pool {} and has not started its job yet. The job stays waiting, and OrcJo makes a new machine for it{}.</p>`, m.pool, ", but not in this pool while it is paused" if paused else "")
 	case:
