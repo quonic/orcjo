@@ -995,6 +995,20 @@ wait_for_builds :: proc(d: ^Daemon) {
 	}
 }
 
+// wait_for_build_start waits for build number n: its thread counts it, some time after the tick that
+// starts the thread.
+@(private = "file")
+wait_for_build_start :: proc(t: ^testing.T, f: ^Fake_Provider, n: int, loc := #caller_location) {
+	started := 0
+	since := time.now()
+	for started < n && time.since(since) < 10 * time.Second {
+		time.sleep(time.Millisecond)
+		sync.guard(&f.mu)
+		started = f.builds
+	}
+	testing.expect_value(t, started, n, loc = loc)
+}
+
 // age says that a template was built long ago.
 @(private = "file")
 age :: proc(f: ^Fake_Provider, id: string, built: i64) {
@@ -1036,7 +1050,7 @@ test_daemon_builds_templates :: proc(t: ^testing.T) {
 	tick(d)
 	tick(d)
 	tick(d)
-	testing.expect_value(t, f.builds, 1)
+	wait_for_build_start(t, f, 1)
 	testing.expect_value(t, fake_ids(f), "t1")
 	testing.expect_value(t, len(d.shared.cur.templates), 0)
 
@@ -1138,7 +1152,7 @@ test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
 	}
 	tick(d)
 	s = d.shared.cur
-	testing.expect_value(t, f.builds, 2)
+	wait_for_build_start(t, f, 2)
 	testing.expect(t, s.targets[0].building != "" && !s.targets[0].stopping)
 	testing.expect_value(t, len(d.shared.build_asks), 0)
 
@@ -1174,7 +1188,7 @@ test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
 		build_ask(d.shared, "lin", "fk", "", "jo")
 	}
 	tick(d)
-	testing.expect_value(t, f.builds, 3)
+	wait_for_build_start(t, f, 3)
 	d.shared.restart_at = time.time_add(time.now(), -2 * time.Second)
 	testing.expect(t, !restart_due(d), "a build runs")
 	tick(d)
