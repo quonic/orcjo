@@ -389,7 +389,8 @@ run_tick :: proc(d: ^Daemon) {
 
 	// Waiting jobs, per scope: needed both to spot VMs whose job was never taken and to schedule.
 	all_jobs := waiting_jobs(d)
-	jobs := merge_jobs(all_jobs)
+	jobs: []Scoped_Job
+	jobs, d.view.unserved_left_out = limit_unserved(d.cfg.pools, merge_jobs(all_jobs))
 	d.view.checked = true
 	d.view.scope_jobs = all_jobs
 	d.view.jobs = jobs
@@ -959,6 +960,8 @@ take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string
 		switch {
 		case !tp[pool.provider].ok: // in_use is unknown then
 			reason = fmt.tprintf("provider %s does not answer", d.cfg.providers[pool.provider].name)
+		case pool.max == 0:
+			reason = "its max is 0"
 		case in_use[pool.name] >= pool.max:
 			reason = fmt.tprintf("all %d machines are in use", pool.max) if pool.max != 1 else "its machine is in use"
 			// Waiting for a slot does not help a job that the pool will never take. The name may be
@@ -974,7 +977,7 @@ take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string
 				start_launch(d, job, pi, tpl, "")
 				return true
 			}
-			reason = "there is no template for it on a node that is online"
+			reason = "there is no template for it on a node that is online" if tp[pool.provider].nodes.ok else "the provider's nodes could not be listed"
 		}
 		append(why, fmt.tprintf("%s: %s", pool.name, reason))
 	}

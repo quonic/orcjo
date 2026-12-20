@@ -38,6 +38,7 @@ Snapshot :: struct {
 	machines:        []Machine_View, // by pool, then state, then key
 	templates:       []Template_View, // by definition, then where, the newest first
 	jobs:            []Job_View, // jobs no runner has taken yet
+	jobs_left_out:   int, // more of them that no pool can run (limit_unserved)
 	targets:         []Target_View, // where templates are built: by definition, then provider, then node
 }
 
@@ -132,6 +133,7 @@ Tick_View :: struct {
 	templates:  [][]Template, // per pool, in the order of Config.pools: what it clones from in this tick
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
 	paused:     map[string]bool, // pools that are paused
+	unserved_left_out: int, // jobs no pool can run that are not in jobs
 	why:        map[string]string, // waiting job -> why no pool took it in this tick
 	targets:    []Target_View, // where templates are built, and how that stands
 }
@@ -187,14 +189,18 @@ learn_repo_name :: proc(d: ^Daemon, v: ^Tick_View) {
 			return
 		}
 	}
-	unknown := make([dynamic]i64, 0, 8, context.temp_allocator)
+	// Jobs a pool may run go first. Not always the same one: it may be one that can't be looked up.
+	served := make([dynamic]i64, 0, 8, context.temp_allocator)
+	unserved := make([dynamic]i64, 0, 8, context.temp_allocator)
 	for j in v.jobs {
 		if j.repo_id != 0 && j.repo_id not_in d.repo_names {
-			append(&unknown, j.repo_id)
+			append(&served if len(find_pools(d.cfg.pools, j.scopes[:], j.runs_on, nil)) > 0 else &unserved, j.repo_id)
 		}
 	}
-	if len(unknown) > 0 {
-		repo_name(d, unknown[d.tick % len(unknown)]) // not always the first: it may be one that can't be looked up
+	if len(served) > 0 && (d.tick % 4 != 0 || len(unserved) == 0) {
+		repo_name(d, served[d.tick % len(served)])
+	} else if len(unserved) > 0 {
+		repo_name(d, unserved[d.tick / 4 % len(unserved)])
 	}
 }
 
@@ -318,6 +324,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 			}
 		}
 
+		s.jobs_left_out = v.unserved_left_out
 		s.jobs = make([]Job_View, len(v.jobs), a)
 		for j, i in v.jobs {
 			state := Job_State.Waiting
@@ -331,7 +338,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 				why = d.backoff[j.key].err
 			case has_machine(v, j.key):
 				state = .Starting // delivered; its runner has yet to take the job
-			case len(could) == 0:
+			case len(could) == 0 && v.jobs_known: // else the list of a scope with such a pool may be missing
 				state = .Unserved
 				why = no_pool_reason(d.cfg.pools, j.scopes[:], j.runs_on)
 			}

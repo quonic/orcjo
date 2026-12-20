@@ -156,6 +156,37 @@ test_no_pool_reason :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_limit_unserved :: proc(t: ^testing.T) {
+	pools := []Pool{{name = "a", scope = "admin", labels = {"linux"}}}
+	scopes := make([dynamic]string, context.temp_allocator)
+	append(&scopes, "admin")
+	jobs := make([]Scoped_Job, 3 * UNSERVED_MAX, context.temp_allocator)
+	for &j, i in jobs {
+		j.scopes = scopes
+		j.runs_on = {"linux"} if i % 3 == 0 else {"other"}
+	}
+	kept, left_out := limit_unserved(pools, jobs)
+	testing.expect_value(t, left_out, UNSERVED_MAX)
+	testing.expect_value(t, len(kept), 2 * UNSERVED_MAX)
+	served := 0
+	for j in kept {
+		served += int(j.runs_on[0] == "linux")
+	}
+	testing.expect_value(t, served, UNSERVED_MAX) // every job a pool can run is kept
+
+	s := Shared_Snapshot{started = time.now(), poll_interval = 5}
+	views := make([]Job_View, JOBS_SHOWN + 3, context.temp_allocator)
+	for &v, i in views {
+		v = {id = i64(1000 + i), state = .Unserved if i < 10 else .Waiting}
+	}
+	cur := Snapshot{at = time.now(), forgejo_checked = true, jobs = views, jobs_left_out = 4}
+	s.cur = &cur
+	page := render_overview(&s, time.now())
+	testing.expect(t, strings.contains(page, "And 7 more.") && strings.contains(page, "Job 1102<"), page)
+	testing.expect(t, strings.contains(page, "Job 1006<") && !strings.contains(page, "Job 1007<"), "jobs a pool can run go first")
+}
+
+@(test)
 test_merge_jobs :: proc(t: ^testing.T) {
 	jobs := merge_jobs({
 		{scope = "admin", ok = true, jobs = {{id = 3, handle = "c", status = "running"}, {id = 2, handle = "b-2", status = "waiting"}, {id = 1, handle = "A-1", status = "waiting"}}}, // newest first, as Forgejo

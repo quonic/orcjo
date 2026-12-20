@@ -255,7 +255,7 @@ Nobody appears to have built a Proxmox/QEMU + Windows ephemeral orchestrator for
 
 **Reconcile loop** (every ~5 s, or immediately on webhook poke):
 
-1. For each configured scope: `GET {scope}/actions/runners/jobs?labels=<union of pool labels>`.
+1. For each configured scope: `GET {scope}/actions/runners/jobs` (first with `labels=<union of pool labels>`; without it since #41).
 2. For each `waiting` job whose `handle` is not yet assigned, pick the first pool with
    `runs_on ⊆ pool.labels` and free capacity.
 3. `POST {scope}/actions/runners {"name":"orcjo-<pool>-<short>","ephemeral":true}` → id/uuid/token.

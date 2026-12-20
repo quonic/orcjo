@@ -468,8 +468,8 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 			html(&b, `</td></tr>`)
 		}
 		html(&b, `</tbody></table></div>`)
-		if len(cur.jobs) > JOBS_SHOWN {
-			html(&b, `<p class="empty">And {} more.</p>`, len(cur.jobs) - JOBS_SHOWN)
+		if more := max(len(cur.jobs) - JOBS_SHOWN, 0) + cur.jobs_left_out; more > 0 {
+			html(&b, `<p class="empty">And {} more.</p>`, more)
 		}
 	}
 	html(&b, `</section>`)

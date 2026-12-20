@@ -255,7 +255,7 @@ fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 	}
 	_, _, path := strings.partition(req.url, "/api/v1/admin/actions/runners")
 	switch {
-	case strings.has_prefix(path, "/jobs"):
+	case path == "/jobs": // without ?labels=..., which would hide the jobs no pool can run
 		return fj_fake_reply(200, fj_fake.jobs[:])
 	case path == "" && req.method == "POST":
 		Req :: struct {
@@ -653,9 +653,23 @@ test_daemon_says_why_jobs_wait :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(page, "no pool for it has the labels gpu, &lt;b&gt;."), page)
 	testing.expect(t, strings.contains(page, "Jobs waiting</dt><dd>1"), page)
 
+	b := strings.builder_make(context.temp_allocator)
+	write_gauges(&b, d.shared)
+	testing.expect(t, strings.contains(strings.to_string(b), "orcjo_jobs_waiting{state=\"waiting\"} 1\n") && strings.contains(strings.to_string(b), "orcjo_jobs_waiting{state=\"unserved\"} 1\n"), strings.to_string(b))
+
+	// A job of a repository that can't be looked up.
+	append(&fj_fake.jobs, Fj_Job{id = 5, repo_id = 99, handle = "w-5", runs_on = {"linux"}, status = "waiting"})
+	level := context.logger.lowest_level
+	context.logger.lowest_level = .Error
+	tick(d)
+	context.logger.lowest_level = level
+	says(t, d, 5, .Waiting, "lin: all 2 machines are in use; more: the job's repository could not be looked up")
+	pop(&fj_fake.jobs)
+
 	// The second pool is full too: a job it would never take must not hear that it only has to wait.
-	d.cfg.pools[1].max = 0
-	for _ in 0 ..< 3 {
+	append(&fj_fake.jobs, Fj_Job{id = 6, repo_id = 5, handle = "w-6", runs_on = {"linux"}, status = "waiting"})
+	d.cfg.pools[1].max = 1
+	for _ in 0 ..< 8 {
 		tick(d) // the names of the repositories are looked up one by one
 	}
 	says(t, d, 3, .Waiting, "lin: all 2 machines are in use; more: the pool does not take jobs of mallory/evil")

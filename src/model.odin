@@ -291,6 +291,26 @@ find_pools :: proc(pools: []Pool, scopes, runs_on: []string, failing: map[string
 	return out[:]
 }
 
+UNSERVED_MAX :: 100 // jobs no pool can run that OrcJo looks at, at most
+
+// limit_unserved leaves out the jobs no pool can run beyond the first UNSERVED_MAX, and says how many
+// those are. They are only listed for people, and there may be thousands, for other runners.
+limit_unserved :: proc(pools: []Pool, jobs: []Scoped_Job) -> (kept: []Scoped_Job, left_out: int) {
+	out := make([dynamic]Scoped_Job, 0, len(jobs), context.temp_allocator)
+	unserved := 0
+	for j in jobs {
+		if len(find_pools(pools, j.scopes[:], j.runs_on, nil)) == 0 {
+			if unserved == UNSERVED_MAX {
+				left_out += 1
+				continue
+			}
+			unserved += 1
+		}
+		append(&out, j)
+	}
+	return out[:], left_out
+}
+
 // no_pool_reason says why find_pools finds no pool for a job.
 no_pool_reason :: proc(pools: []Pool, scopes, runs_on: []string) -> string {
 	if len(runs_on) == 0 {
