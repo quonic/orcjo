@@ -293,8 +293,8 @@ merge_jobs :: proc(lists: []Scope_Jobs) -> []Scoped_Job {
 	return out[:]
 }
 
-// find_pools returns the pools that can run a job, in the order to try them: by name (as pools
-// are sorted), with the ones in failing last.
+// find_pools returns the pools that can run a job, in the order to try them: by priority and name
+// (as pools are sorted), with the ones in failing last.
 find_pools :: proc(pools: []Pool, scopes, runs_on: []string, failing: map[string]bool) -> []int {
 	out := make([dynamic]int, 0, len(pools), context.temp_allocator)
 	for last in ([2]bool{false, true}) {

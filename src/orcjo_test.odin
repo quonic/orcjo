@@ -144,6 +144,17 @@ test_pool_matching :: proc(t: ^testing.T) {
 	failing := make(map[string]bool, context.temp_allocator)
 	failing["a"] = true
 	testing.expect(t, same(find(pools, {"orgs/acme", "admin"}, {"linux"}, failing), []int{2, 0}), "failing pools come last")
+
+	// The configuration puts the pools in their order.
+	getenv :: proc(key: string) -> string {return "x"}
+	cfg, err := config_load("[forgejo]\nurl = https://git.example.com/\ntoken_env = FJ\n[provider.pve]\ntype = proxmox\nurl = https://pve:8006/\ntoken_id_env = ID\ntoken_secret_env = S\n[pool.a]\nlabels = x\ntemplates = pve:1\n[pool.b]\nlabels = x\ntemplates = pve:1\npriority = 5\nrepo_max = 2\n[pool.c]\nlabels = x\ntemplates = pve:1\npriority = 10\n[pool.d]\nlabels = x\ntemplates = pve:1\npriority = 5\n", getenv, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	names := ""
+	for i in find_pools(cfg.pools, {"admin"}, {"x"}, nil) {
+		names = strings.concatenate({names, cfg.pools[i].name}, context.temp_allocator)
+	}
+	testing.expect_value(t, names, "cbda")
+	testing.expect(t, cfg.pools[1].repo_max == 2 && cfg.pools[3].repo_max == 0)
 }
 
 @(test)

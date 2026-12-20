@@ -30,6 +30,7 @@ Launch :: struct {
 	pool:      string,
 	runner_id: i64,
 	machine:   string, // machine key (heap); set from the start when the launch takes a warm VM
+	repo_id:   i64,
 }
 
 // Backoff: a job gets no new launch before `until`, since its last one failed.
@@ -464,6 +465,7 @@ run_tick :: proc(d: ^Daemon) {
 		}
 	}
 
+	d.view.repo_use = make(map[Repo_Use]int, 8, context.temp_allocator)
 	in_use := make(map[string]int, len(d.cfg.pools), context.temp_allocator) // pool -> VMs counting against max
 	handles := make(map[string]bool, len(owned), context.temp_allocator)
 	for o in owned {
@@ -473,11 +475,13 @@ run_tick :: proc(d: ^Daemon) {
 		}
 		if !reap(d, o, listed, scope_ok) {
 			in_use[o.pool] += 1
+			d.view.repo_use[{o.pool, o.repo_id}] += 1
 		}
 	}
 	claimed := make(map[string]bool, len(inflight), context.temp_allocator) // warm VMs that launches took
 	for _, l in inflight {
 		in_use[l.pool] += 1
+		d.view.repo_use[{l.pool, l.repo_id}] += 1
 		if l.machine != "" {
 			claimed[l.machine] = true
 		}
@@ -979,7 +983,7 @@ refill :: proc(a: ^Refill_Args) {
 
 // schedule starts a launch for each waiting job that has none. Of the pools that can run it, a
 // job takes the first with a warm VM, else the first with a slot free: so it overflows to the
-// next pool when one is full, its provider is down or no node has a template. Why a job has to wait
+// next pool when one is full, its repository has its share there (repo_max), its provider is down or no node has a template. Why a job has to wait
 // goes to d.view.why, for the web interface.
 schedule :: proc(d: ^Daemon, jobs: []Scoped_Job, inflight: map[string]Launch, handles, backoff, failing: map[string]bool, in_use: ^map[string]int, warm: ^map[string][dynamic]Owned_Vm, tp: []Tick_Provider) {
 	for job in jobs {
@@ -1016,7 +1020,7 @@ take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][
 		pool := pool_now(d, pi)
 		// A warm VM already counts against max; taking it changes nothing there.
 		list, found := &warm[pool.name]
-		if !found || len(list) == 0 || !tp[pool.provider].ok || !job_allowed(d, pool, job, repo) {
+		if !found || len(list) == 0 || !tp[pool.provider].ok || repo_full(d, pool, job) || !job_allowed(d, pool, job, repo) {
 			continue
 		}
 		o := list[0]
@@ -1046,6 +1050,9 @@ take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string
 			reason = fmt.tprintf("provider %s does not answer", d.cfg.providers[pool.provider].name)
 		case pool.max == 0:
 			reason = "its max is 0"
+		case repo_full(d, pool, job):
+			name := d.repo_names[job.repo_id] or_else "its repository"
+			reason = fmt.tprintf("%s already has %d machine%s there, the most for one repository", name, pool.repo_max, "" if pool.repo_max == 1 else "s")
 		case in_use[pool.name] >= pool.max:
 			reason = fmt.tprintf("all %d machines are in use", pool.max) if pool.max != 1 else "its machine is in use"
 			// Waiting for a slot does not help a job that the pool will never take. The name may be
@@ -1066,6 +1073,18 @@ take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string
 		append(why, fmt.tprintf("%s: %s", pool.name, reason))
 	}
 	return false
+}
+
+// Repo_Use: a pool and a repository whose jobs have machines there.
+Repo_Use :: struct {
+	pool: string,
+	repo: i64,
+}
+
+// repo_full: whether the job's repository has all the machines that the pool lets one have.
+@(private = "file")
+repo_full :: proc(d: ^Daemon, pool: Pool, job: Scoped_Job) -> bool {
+	return pool.repo_max > 0 && d.view.repo_use[{pool.name, job.repo_id}] >= pool.repo_max
 }
 
 // Job_Repo is the name of a job's repository, looked up when a pool first asks for it.
@@ -1135,8 +1154,9 @@ start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm
 	sync.mutex_lock(&d.mu)
 	// A warm VM is claimed here, before the thread starts: the main loop chooses it and the
 	// next tick sees it in the launch map, so no second job and no reap can take it.
-	d.launching[handle] = Launch{pool = d.cfg.pools[pool].name, machine = claim}
+	d.launching[handle] = Launch{pool = d.cfg.pools[pool].name, machine = claim, repo_id = job.repo_id}
 	sync.mutex_unlock(&d.mu)
+	d.view.repo_use[{d.cfg.pools[pool].name, job.repo_id}] += 1
 
 	record(d, Launch_Started{job = job.job, seen = d.first_seen[handle], pool = d.cfg.pools[pool].name, provider = d.cfg.providers[prov].name, warm = warm_id != ""})
 
