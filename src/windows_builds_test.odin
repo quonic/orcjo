@@ -403,8 +403,8 @@ test_pve_windows_build :: proc(t: ^testing.T) {
 	// The media go, and it becomes a template, tagged as one last.
 	at = win_call(t, "GET nodes/pve3/qemu/9301/status/current", at)
 	at = win_call(t, "PUT nodes/pve3/qemu/9301/config delete=sata0,sata1,sata2&boot=order=scsi0&name=orcjo-win&description=OrcJo windows-2025 template, built by OrcJo on 20", at)
-	contains(t, wf.calls[at], "&tags=orcjo;template;windows;orcjo-template;d-win;b-1")
-	contains(t, wf.calls[at], ";orcjo-build")
+	contains(t, wf.calls[at], "&tags=orcjo;template;windows;orcjo-build;d-win")
+	testing.expect(t, !strings.contains(wf.calls[at], "orcjo-template"))
 	at = win_call(t, "POST nodes/pve3/qemu/9301/template", at)
 	at = win_call(t, "PUT nodes/pve3/qemu/9301/config tags=orcjo;template;windows;orcjo-template;d-win;b-1", at)
 	testing.expect(t, !strings.contains(wf.calls[at], "orcjo-build"))
@@ -603,19 +603,20 @@ test_libvirt_windows_build :: proc(t: ^testing.T) {
 	at = win_call(t, "vol-delete orcjo-unattend-win.iso --pool pool1", at)
 	testing.expect_value(t, win_stages(), "update RESTART update provision install RESTART check settle settle sysprep")
 	at = win_call(t, fmt.tprintf("domstate %s", id), at)
-	// The template's definition: the same UUID, no CDs, template tags.
+	// The template's definition: the same UUID, no CDs, the build's tags until the very end.
 	at = win_call(t, "define /dev/stdin | <domain type='kvm'>", at)
 	template := wf.calls[at]
 	for want in ([]string {
 		fmt.tprintf("<name>%s</name>", id),
 		fmt.tprintf("<uuid>%s</uuid>", uuid),
-		"<orcjo:tags xmlns:orcjo='urn:orcjo:tags'>orcjo-template;d-win;b-1",
+		"<orcjo:tags xmlns:orcjo='urn:orcjo:tags'>orcjo-build;d-win<",
 		"<description>OrcJo windows-2025 template, built by OrcJo on 20",
 		fmt.tprintf("<source file='/pool/%s'/>", disk),
 	}) {
 		testing.expectf(t, strings.contains(template, want), "%q is not in %q", want, template)
 	}
-	testing.expect(t, !strings.contains(template, "cdrom") && !strings.contains(template, "orcjo-build") && !strings.contains(template, ".iso"), template)
+	testing.expect(t, !strings.contains(template, "cdrom") && !strings.contains(template, "orcjo-template") && !strings.contains(template, ".iso"), template)
+	at = win_call(t, fmt.tprintf("metadata %s urn:orcjo:tags --live --config --key orcjo --set <tags>orcjo-template;d-win;b-1", id), at)
 	testing.expect_value(t, strings.count(all, "vol-delete orcjo-unattend-win.iso"), 2)
 	testing.expect(t, !strings.contains(all, "undefine") && !strings.contains(all, "destroy") && !strings.contains(all, fmt.tprintf("vol-delete %s", disk)) && !strings.contains(all, "GET https://"), all)
 	log := strings.join(b.lines[:], "\n", context.temp_allocator)
@@ -624,9 +625,8 @@ test_libvirt_windows_build :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !strings.contains(log, "Oj-") && strings.count(all, "Oj-") == 0, "the password is in neither the log nor a command line")
 	// A pool can use it as it is.
-	parsed := lv_machine(strings.concatenate({"<domain type='kvm'>\n  <name>x</name>\n  <metadata>\n    <orcjo:tags xmlns:orcjo=\"urn:orcjo:tags\">", between(template, "urn:orcjo:tags'>", "</orcjo:tags>"), "</orcjo:tags>\n  </metadata>\n"}, context.temp_allocator), 0)
-	definition, built, tagged := parse_template_tags(parsed.tags)
-	testing.expect(t, parsed.template && tagged && definition == "win" && abs(built - time.time_to_unix(time.now())) < 60, parsed.tags)
+	definition, built, tagged := parse_template_tags(between(wf.calls[at], "<tags>", "</tags>"))
+	testing.expect(t, tagged && definition == "win" && abs(built - time.time_to_unix(time.now())) < 60, wf.calls[at])
 
 	// The host's own libvirt: a network of the host.
 	system := lv_windows_xml({name = "a", system = true, disk = "/d"}, nil)

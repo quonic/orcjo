@@ -67,6 +67,13 @@ test_podman_templates :: proc(t: ^testing.T) {
 	name, built, ok := template_of(ms[0])
 	testing.expect(t, ok && name == "fedora-45" && built == 1797465793)
 
+	// Names that say what OrcJo thinks of an image.
+	tags := make(map[string]string, context.temp_allocator)
+	tags["orcjo.tags"] = "orcjo-template;d-x;b-5"
+	ms = pod_templates({{RepoTags = {"h/i:a", "h/i:a.rejected"}, Labels = tags}, {RepoTags = {"h/i:b.untested"}, Labels = tags}, {RepoTags = {"h/i:c"}, Labels = tags}})
+	testing.expect_value(t, len(ms), 2)
+	testing.expect(t, ms[0].id == "h/i:a" && template_rejected(ms[0].tags) && ms[1].id == "h/i:c" && !template_rejected(ms[1].tags))
+
 	// pod_list asks for the containers, then for the images.
 	p := pod_test_provider()
 	pod_reply = {status = 200, sent = true, body = transmute([]u8)string(body)}

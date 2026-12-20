@@ -1,5 +1,6 @@
 package orcjo
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
@@ -107,6 +108,7 @@ keep = 2
 	testing.expect(t, len(def.providers) == 2 && cfg.providers[def.providers[0]].name == "pve" && cfg.providers[def.providers[1]].name == "box")
 	testing.expect(t, len(def.nodes) == 2 && def.nodes[1] == "pve1" && def.net == "bridge=vmbr0,tag=20" && def.storage == "local-zfs" && def.vga == "serial0")
 	def = cfg.definitions[1]
+	testing.expect(t, def.test) // unless it says otherwise
 	testing.expect(t, def.name == "ubuntu-2604" && def.keep == 1 && def.rebuild == {} && len(def.nodes) == 0)
 	pp := pve_of(&cfg.providers[def.providers[0] if cfg.providers[def.providers[0]].name == "pve" else 1 - def.providers[0]])
 	testing.expect(t, pp.build_storage == "local" && pp.template_ids == {9300, 9399})
@@ -123,6 +125,7 @@ keep = 2
 	bad(t, BUILD, "[template.f]\nbase = fedora-45\nproviders = box, box", "box is there twice")
 	bad(t, BUILD, "[template.f]\nbase = fedora-45\nproviders = box\nrebuild = sometimes", "rebuild: expected")
 	bad(t, BUILD, "[template.f]\nbase = fedora-45\nproviders = box\nkeep = 21", "keep must be 0 to 20")
+	bad(t, BUILD, "[template.f]\nbase = fedora-45\nproviders = box\ntest = maybe", "test must be on or off")
 	bad(t, BUILD, "[template.f]\nbase = fedora-45\nproviders = pve", "nodes is required for provider pve")
 	bad(t, BUILD, "[template.f]\nbase = fedora-45\nproviders = pve\nnodes = pve3\nnet = bridge=vmbr0 --evil", "net: expected")
 	bad(t, BUILD, "[template.f]\nbase = fedora-45\nproviders = pve\nnodes = pve3\nstorage = a:b", "storage: not a storage's name")
@@ -215,6 +218,7 @@ Pve_Fake :: struct {
 	calls:      [dynamic]string, // "METHOD path form"
 	check_code: int, // what the template check exits with
 	have_image: bool,
+	no_clone:   bool, // the template can't be cloned
 }
 
 @(private = "file", thread_local)
@@ -233,7 +237,7 @@ pve_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 	}
 	path, _ = strings.replace_all(path, "%3A", ":", context.temp_allocator)
 	path, _ = strings.replace_all(path, "%2F", "/", context.temp_allocator)
-	append(&pve_fake.calls, fmt.tprintf("%s %s %s", req.method, path, body))
+	append(&pve_fake.calls, fmt.aprintf("%s %s %s", req.method, path, body, allocator = runtime.heap_allocator()))
 	switch {
 	case strings.has_suffix(path, "/content?content=import"):
 		if pve_fake.have_image {
@@ -251,10 +255,15 @@ pve_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 		if strings.contains(path, "vmid=9301") {
 			return {status = 400, sent = true, body = transmute([]u8)string(`{"errors":{"vmid":"VM 9301 already exists"}}`)}, ""
 		}
-		return reply(`{"data":"9302"}`)
+		return reply(`{"data":"9302"}` if strings.contains(path, "vmid=") else `{"data":"101"}`)
+	case strings.has_suffix(path, "/clone") && pve_fake.no_clone:
+		return {status = 500, sent = true, body = transmute([]u8)string(`{"message":"no such base"}`)}, ""
+	case strings.has_suffix(path, "/101/status/current"):
+		return reply(`{"data":{"status":"running","uptime":9}}`)
 	case strings.has_suffix(path, "/agent/exec"):
 		pid := 1
 		switch {
+		case strings.contains(path, "/101/"): pid = 6 // the test machine's log
 		case strings.contains(body, "orcjo-bootstrap"): pid = 4 // the check
 		case strings.contains(body, "template-ready"): pid = 2
 		case strings.contains(body, "cloud-init%20status"): pid = 3
@@ -263,6 +272,7 @@ pve_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 		return reply(fmt.tprintf(`{{"data":{{"pid":%d}}}}`, pid))
 	case strings.contains(path, "/agent/exec-status"):
 		switch {
+		case strings.contains(path, "pid=6"): return reply(`{"data":{"exited":1,"exitcode":0,"out-data":"# orcjo-bootstrap\nwaiting for a job\n"}}`)
 		case strings.contains(path, "pid=3"): return reply(`{"data":{"exited":1,"exitcode":2,"out-data":"status: done\nextended_status: degraded done\n"}}`)
 		case strings.contains(path, "pid=4"): return reply(fmt.tprintf(`{{"data":{{"exited":1,"exitcode":%d,"out-data":"checked\n"}}}}`, pve_fake.check_code))
 		case strings.contains(path, "pid=1"): return reply(`{"data":{"exited":1,"exitcode":0,"out-data":"why it failed\n"}}`)
@@ -283,7 +293,7 @@ pve_fake_provider :: proc() -> Provider {
 	pp.api = pve_make({"https://pve3:8006"}, "id", "s", nil, context.temp_allocator)
 	pp.api.transport = pve_fake_transport
 	pp.pool, pp.build_storage, pp.template_ids = "orcjo", "local", {9300, 9310}
-	pve_fake = {calls = make([dynamic]string, context.temp_allocator)}
+	pve_fake = {calls = make([dynamic]string, runtime.heap_allocator())} // a build frees temporary memory as it goes
 	return Provider{name = "pve", type = &proxmox_provider, data = pp}
 }
 
@@ -344,11 +354,11 @@ test_pve_build :: proc(t: ^testing.T) {
 	at = expect_call(t, calls, "GET nodes/pve3/qemu/9302/agent/exec-status?pid=4", at)
 	at = expect_call(t, calls, "GET nodes/pve3/qemu/9302/agent/exec-status?pid=5", at)
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/status/shutdown timeout=120", at)
-	// The seed's drive goes, PVE's own comes; template tags with the build's, until it is a template.
+	// The seed's drive goes, PVE's own comes; the build's tags stay until the very end.
 	at = expect_call(t, calls, "PUT nodes/pve3/qemu/9302/config delete=ide2", at)
 	at = expect_call(t, calls, "PUT nodes/pve3/qemu/9302/config ide2=local-zfs%3Acloudinit&ipconfig0=ip%3Ddhcp&ciupgrade=0&name=orcjo-fedora-45&description=", at)
-	contains(t, calls[at], "&tags=orcjo%3Btemplate%3Borcjo-template%3Bd-fedora-45%3Bb-")
-	contains(t, calls[at], "%3Borcjo-build")
+	contains(t, calls[at], "&tags=orcjo%3Btemplate%3Borcjo-build%3Bd-fedora-45")
+	testing.expect(t, !strings.contains(calls[at], "orcjo-template"))
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/template", at)
 	at = expect_call(t, calls, "PUT nodes/pve3/qemu/9302/config tags=orcjo%3Btemplate%3Borcjo-template%3Bd-fedora-45%3Bb-", at)
 	testing.expect(t, !strings.contains(calls[at], "orcjo-build"))
@@ -368,6 +378,35 @@ test_pve_build :: proc(t: ^testing.T) {
 	testing.expect(t, err == "" && id == "9302", err)
 	all = strings.join(pve_fake.calls[:], "\n", context.temp_allocator)
 	testing.expect(t, !strings.contains(all, "download-url") && !strings.contains(all, "content/local:import"))
+
+	// With the test: a clone with the build's tags, which waits for a job, and goes before the template
+	// gets its tags.
+	p = pve_fake_provider()
+	b = pve_fake_build()
+	b.def.test = true
+	id, err = pve_build(&p, &b)
+	testing.expect(t, err == "" && id == "9302", err)
+	calls = pve_fake.calls[:]
+	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/template")
+	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/clone newid=101&name=orcjo-fedora-45-101&full=0&pool=orcjo", at)
+	at = expect_call(t, calls, "PUT nodes/pve3/qemu/101/config tags=orcjo-build%3Bd-fedora-45", at)
+	at = expect_call(t, calls, "POST nodes/pve3/qemu/101/status/start", at)
+	at = expect_call(t, calls, "POST nodes/pve3/qemu/101/agent/exec", at)
+	at = expect_call(t, calls, "POST nodes/pve3/qemu/101/status/stop", at)
+	at = expect_call(t, calls, "DELETE nodes/pve3/qemu/101?", at)
+	expect_call(t, calls, "PUT nodes/pve3/qemu/9302/config tags=orcjo%3Btemplate%3Borcjo-template%3B", at)
+
+	// The template is no good: it goes, and never had a template's tags.
+	p = pve_fake_provider()
+	pve_fake.no_clone = true
+	b = pve_fake_build()
+	b.def.test = true
+	id, err = pve_build(&p, &b)
+	testing.expect(t, id == "" && strings.contains(err, "testing the template: making a machine from it: "), err)
+	calls = pve_fake.calls[:]
+	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/clone")
+	expect_call(t, calls, "DELETE nodes/pve3/qemu/9302?", at)
+	testing.expect(t, !strings.contains(strings.join(calls, "\n", context.temp_allocator), "orcjo-template"))
 }
 
 @(test)
@@ -430,6 +469,9 @@ pod_build_fake :: proc(req: Http_Request) -> (Http_Response, string) {
 		}
 		return {status = 200, sent = true, body = transmute([]u8)pod_build_answer}, ""
 	}
+	if strings.contains(req.url, "/tag?") {
+		return {status = 201, sent = true}, ""
+	}
 	return {status = 200, sent = true, body = transmute([]u8)pod_build_images}, ""
 }
 
@@ -447,7 +489,7 @@ test_podman_build :: proc(t: ^testing.T) {
 	// The answer names no image id that could be trusted: the list of images is what counts.
 	pod_build_answer = "{\"stream\":\"STEP 1/9: FROM registry.fedoraproject.org/fedora:45\\n\"}\n{\"stream\":\"COMMIT\\n\"}\n{\"stream\":\"abc123\\n\"}\n"
 	images :: proc(name: string) -> string {
-		return strings.concatenate({`[{"Id":"abc123","RepoTags":["`, name, `"],"Labels":{"orcjo.tags":"orcjo-template;d-fedora-45;b-1797465793"}}]`}, context.temp_allocator)
+		return strings.concatenate({`[{"Id":"abc123","RepoTags":["`, name, `.untested"],"Labels":{"orcjo.tags":"orcjo-template;d-fedora-45;b-1797465793"}}]`}, context.temp_allocator)
 	}
 	// Whatever second the build takes for its name, the fake has that image.
 	pod_build_images = images(pod_image_name("fedora-45", time.now()))
@@ -459,7 +501,17 @@ test_podman_build :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, err, "")
 	testing.expect(t, strings.has_prefix(id, "localhost/orcjo-runner:fedora-45-20"), id)
+	// The list for what a crash left, the build, the list of what it made; then the name that makes
+	// pools use it, and the other one goes.
 	req := pod_build_seen[0]
+	for seen in pod_build_seen {
+		if strings.contains(seen.url, "/build?") {
+			req = seen
+		}
+	}
+	n := len(pod_build_seen)
+	testing.expect(t, strings.has_suffix(pod_build_seen[n - 2].url, fmt.tprintf("/images/%s.untested/tag?repo=localhost%%2Forcjo-runner&tag=%s", id, id[len("localhost/orcjo-runner:"):])), pod_build_seen[n - 2].url)
+	testing.expect(t, pod_build_seen[n - 1].method == "DELETE" && strings.has_suffix(pod_build_seen[n - 1].url, fmt.tprintf("/images/%s.untested", id)), pod_build_seen[n - 1].url)
 	testing.expect(t, req.method == "POST" && req.unix_socket == "/run/p.sock" && req.timeout == POD_BUILD_TIMEOUT && req.stream != nil && req.abort != nil)
 	for want in ([]string{"/libpod/build?dockerfile=Containerfile&t=localhost%2Forcjo-runner%3Afedora-45-20", "&nocache=true&pullpolicy=newer&", "&buildargs=%7B%22BASE%22%3A%22registry.fedoraproject.org%2Ffedora%3A45%22%7D", "&labels=%7B%22orcjo.tags%22%3A%22orcjo-template%3Bd-fedora-45%3Bb-"}) {
 		testing.expectf(t, strings.contains(req.url, want), "%q is not in %q", want, req.url)
@@ -486,10 +538,25 @@ test_podman_build :: proc(t: ^testing.T) {
 	_, err = pod_build(&p, &b)
 	testing.expect_value(t, err, BUILD_STOPPED)
 
+	// One that a crash left untested goes before the next build.
+	b.stop = false
+	clear(&pod_build_seen)
+	pod_build_images = images("localhost/orcjo-runner:fedora-45-20261218-213000")
+	_, _ = pod_build(&p, &b)
+	testing.expect(t, pod_build_seen[1].method == "DELETE" && strings.has_suffix(pod_build_seen[1].url, ":fedora-45-20261218-213000.untested"), pod_build_seen[1].url)
+
+	// Setting one aside and taking that back: a second name.
+	clear(&pod_build_seen)
+	testing.expect_value(t, pod_mark_image(&p, "", "localhost/orcjo-runner:f-1", "", true), "")
+	testing.expect(t, pod_build_seen[0].method == "POST" && strings.has_suffix(pod_build_seen[0].url, "/images/localhost/orcjo-runner:f-1/tag?repo=localhost%2Forcjo-runner&tag=f-1.rejected"), pod_build_seen[0].url)
+	testing.expect_value(t, pod_mark_image(&p, "", "localhost/orcjo-runner:f-1", "", false), "")
+	testing.expect(t, pod_build_seen[1].method == "DELETE" && strings.has_suffix(pod_build_seen[1].url, "/images/localhost/orcjo-runner:f-1.rejected"), pod_build_seen[1].url)
+
 	// Removing: by name, and one that is gone is no error.
 	clear(&pod_build_seen)
 	testing.expect_value(t, pod_remove_image(&p, "", "localhost/orcjo-runner:fedora-45-20261218-213000"), "")
-	testing.expect(t, pod_build_seen[0].method == "DELETE" && strings.has_suffix(pod_build_seen[0].url, "/libpod/images/localhost/orcjo-runner:fedora-45-20261218-213000"), pod_build_seen[0].url)
+	testing.expect(t, strings.has_suffix(pod_build_seen[0].url, ":fedora-45-20261218-213000.rejected"), pod_build_seen[0].url)
+	testing.expect(t, pod_build_seen[1].method == "DELETE" && strings.has_suffix(pod_build_seen[1].url, "/libpod/images/localhost/orcjo-runner:fedora-45-20261218-213000"), pod_build_seen[1].url)
 }
 
 // ---- the pages ----
@@ -584,6 +651,21 @@ test_template_removal_page :: proc(t: ^testing.T) {
 	testing.expect_value(t, strings.count(page, ">Remove</a>"), 2)
 	testing.expect(t, strings.contains(page, `<a href="/templates/remove?template=pve%2Fpve3%2F9137" aria-label="Remove template 9137">Remove</a>`), page)
 	testing.expect(t, strings.contains(page, `<a href="/templates/remove?template=box%2F%2Flocalhost%2Fimg%3A%3C1%3E"`), page)
+
+	// Going back, and using one again that was set aside.
+	testing.expect(t, !strings.contains(page, "Go back") && !strings.contains(page, "Use again"))
+	cur.templates[0].before = "9137"
+	cur.templates[3].state, cur.templates[3].rejected = .Rejected, true
+	page = render_templates(&s, nil, Zone{}, time.now())
+	testing.expect(t, strings.contains(page, `<a href="/templates/back?template=pve%2Fpve3%2F9141" aria-label="Go back from template 9141 to the one before">Go back</a>`), page)
+	testing.expect(t, strings.contains(page, "Set aside") && strings.contains(page, `<input type="hidden" name="template" value="box//localhost/img:&lt;1&gt;"><input type="hidden" name="again" value="1">`), page)
+	back, back_ok := template_back_view(&s, "pve/pve3/9141", Zone{})
+	testing.expect(t, back_ok && strings.contains(back.live, "Go back to template 9137?") && strings.contains(back.live, `name="template" value="pve/pve3/9141"`) && !strings.contains(back.live, "again=") , back.live)
+	_, back_ok = template_back_view(&s, "pve/pve3/9137", Zone{})
+	testing.expect(t, !back_ok)
+	s.template_marks = make(map[string]Template_Mark, context.temp_allocator)
+	s.template_marks["pve/pve3/9141"] = {reject = true}
+	testing.expect(t, strings.contains(render_templates(&s, nil, Zone{}, time.now()), "Being set aside"))
 
 	view, ok := template_removal_view(&s, "pve/pve3/9137", Zone{})
 	testing.expect(t, ok && strings.contains(view.live, "Remove template 9137?") && strings.contains(view.live, "A newer template has replaced it") && strings.contains(view.live, `name="template" value="pve/pve3/9137"`), view.live)

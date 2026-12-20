@@ -114,13 +114,29 @@ The Templates page shows for each definition and place the newest template, when
 due, and whether a build runs or the last one failed. A build's page has its log, which grows while
 it runs, and a button to **stop** it. A stopped build removes what it made.
 
-A finished template goes into use by itself: the pools that name its definition make their next
-machine from it. To try a template before your jobs get it, build it under a definition that no
-pool names yet, and give it a pool with a label of its own.
+A finished template is [tested](providers.md#templates-that-orcjo-builds) and then goes into use by
+itself: the pools that name its definition make their next machine from it. To try a template with
+jobs of your own first, build it under a definition that no pool names yet, and give it a pool with
+a label of its own.
 
 **Remove** an old template on the Templates page. Only templates that OrcJo's tags mark as built
 for a definition can be removed there, and only while no pool uses them and no machine is made
 from them. OrcJo removes the ones beyond a definition's `keep` by itself.
+
+### Going back to the template before
+
+If jobs fail since the last build of a template, press **Go back** next to it on the Templates page.
+OrcJo sets it aside in its next poll, and the pools that name its definition make their next machines
+from the one before. Warm machines are replaced, and jobs that are running go on. **Use again** takes
+it back.
+
+- It is there for the newest template of a definition, if there is an older one on the same node. How
+  many older ones there are is up to the definition's `keep`.
+- A pool that names a template by its id, not by its definition, is not affected.
+- The schedule goes on from the last build, the one you set aside, so the next build comes when it
+  would have come anyway. That one goes into use when it is finished. If it would have the same
+  fault, take `rebuild` out of the definition until that is mended.
+- OrcJo removes the template that is set aside when there is a newer one in use.
 
 While a build runs or waits to start, the configuration can't be saved and OrcJo can't be
 restarted from the web interface: a restart would end the build. The Configuration page then has a
@@ -269,6 +285,7 @@ one address within 15 minutes, OrcJo refuses more from it until the 15 minutes a
 | `src/machine_log.odin` | What machines that failed wrote last |
 | `src/keep.odin` | Keeping a machine that failed for a while |
 | `src/actions.odin` | Pausing pools and removing machines |
+| `src/template_trial.odin` | Testing a new template, and going back to the one before |
 | `src/web_config.odin` | The Configuration pages |
 | `src/config_edit.odin` | Changes, checks and saves `orcjo.ini`, and keeps its versions |
 | `src/history.odin` | Writes down what happens to each job |

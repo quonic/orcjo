@@ -737,8 +737,9 @@ tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]str
 }
 
 // remove_leftovers removes machines that carry build tags and that no build is working on: a
-// crash or a restart left them, or templates that were not finished. Only one that was already seen so in the tick before, so that a
-// list a moment old can't make a build's machine look left behind.
+// crash or a restart left them. That can be a template whose test had not ended. Only one that was
+// already seen so in the tick before, so that a list a moment old can't make a build's machine look
+// left behind.
 @(private = "file")
 remove_leftovers :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot, current: map[string]bool) {
 	seen := make(map[string]bool, 2, context.temp_allocator)
