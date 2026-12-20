@@ -223,6 +223,11 @@ main :: proc() {
 		c: Checks
 		check_setup(&c, &cfg, forgejo_make(cfg.forgejo_url, cfg.forgejo_token), normal_text(string(src)))
 		good := check_print(&c)
+		for &pr in cfg.providers {
+			if pr.type.forget != nil {
+				pr.type.forget(&pr)
+			}
+		}
 		os.exit(0 if good else 1) // os.exit, so that ssh tunnels end with it
 	}
 	if test_notify {

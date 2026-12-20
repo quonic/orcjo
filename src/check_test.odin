@@ -75,7 +75,10 @@ check_pve_fake :: proc(req: Http_Request) -> (Http_Response, string) {
 	case strings.has_suffix(path, "/content?content=iso"):
 		return reply(`{"data":[]}` if cf.no_iso else `{"data":[{"volid":"local:iso/win.iso"}]}`)
 	case strings.has_suffix(path, "/config"):
-		return reply(`{"data":{"scsi0":"local-zfs:base-9131-disk-0,size=20G","net0":"virtio=AA:BB,bridge=vmbr0","ide2":"none,media=cdrom","cores":4,"boot":"order=scsi0"}}`)
+		if cf.node_off && strings.has_prefix(path, "nodes/pve1/") {
+			return {status = 595, sent = true}, ""
+		}
+		return reply(`{"data":{"scsi0":"local-zfs:base-9131-disk-0,size=20G","net0":"virtio=AA:BB,bridge=vmbr0","ide2":"isos:iso/x.iso,media=cdrom","ide3":"ci:vm-9131-cloudinit,media=cdrom","cores":4,"boot":"order=scsi0"}}`)
 	}
 	return {status = 404, sent = true}, ""
 }
@@ -84,7 +87,7 @@ check_pve_fake :: proc(req: Http_Request) -> (Http_Response, string) {
 check_run :: proc(c: ^Checks, cfg: ^Config) -> string {
 	c^ = {lines = make([dynamic]Check_Line, context.temp_allocator)}
 	clear(&cf.calls)
-	fj := forgejo_make("https://git.example.com/", "secret")
+	fj := forgejo_make("https://git.example.com/", "secret", context.temp_allocator)
 	fj.transport = check_forgejo_fake
 	check_setup(c, cfg, fj, "[orcjo]\n")
 	out := make([dynamic]string, context.temp_allocator)
@@ -158,7 +161,10 @@ test_check_setup :: proc(t: ^testing.T) {
 	has(t, check_run(&c, &cfg), "Failed Forgejo, scope admin: the token can't change runners", "needs write:admin")
 	cf = good
 	cf.repos_code, cf.cache_code = 403, 0
-	has(t, check_run(&c, &cfg), "The token needs read:repository", "Warning cache server: Connection refused")
+	has(t, check_run(&c, &cfg), "Warning Forgejo, repositories", "jobs run without the cache. The token needs read:repository", "Warning cache server: Connection refused")
+	pools[0].repos = {"a/b"}
+	has(t, check_run(&c, &cfg), "Failed Forgejo, repositories", "Pools with a `repos` list take no jobs")
+	pools[0].repos = nil
 
 	// Proxmox.
 	cf = good
@@ -168,8 +174,10 @@ test_check_setup :: proc(t: ^testing.T) {
 		{"/pool/orcjo VM.Clone", "the token lacks VM.Clone on /pool/orcjo, which every job needs"},
 		{"/pool/orcjo VM.Config.Disk", "the token lacks VM.Config.Disk on /pool/orcjo, to build templates"},
 		{"/pool/orcjo VM.Console", "the token lacks VM.Console on /pool/orcjo, to build Windows templates"},
-		{"/nodes Sys.Audit", "the token lacks Sys.Audit on /nodes"},
+		{"/nodes/pve1 Sys.Audit", "the token lacks Sys.Audit on /nodes/pve1"},
+		{"/nodes Sys.AccessNetwork", "the token lacks Sys.AccessNetwork on /nodes, to build templates"},
 		{"/storage/local-zfs Datastore.AllocateSpace", "the token lacks Datastore.AllocateSpace on /storage/local-zfs, for the disks of template 9131's clones"},
+		{"/storage/ci Datastore.AllocateSpace", "Failed provider pve, rights: the token lacks Datastore.AllocateSpace on /storage/ci"},
 		{"/sdn/zones/localnetwork/vmbr0 SDN.Use", "Warning provider pve, rights: the token lacks SDN.Use on /sdn/zones/localnetwork/vmbr0"},
 	}) {
 		cf = good
@@ -184,7 +192,19 @@ test_check_setup :: proc(t: ^testing.T) {
 	has(t, check_run(&c, &cfg), "the Windows ISO win.iso is not on storage local")
 	cf = good
 	cf.node_off = true
-	has(t, check_run(&c, &cfg), "Warning pool lin: template 9132 on pve1 is of no use now: the node is not online")
+	testing.expect_value(t, check_run(&c, &cfg), "Warning pool lin: template 9132 on pve1 is of no use now: the node is not online")
+	cf = good
+	cf.lacks = "/storage/isos Datastore.AllocateSpace" // an image that was left in a CD drive
+	testing.expect_value(t, check_run(&c, &cfg), "")
+	// A template that is not built yet, beside one that is; and one that is built elsewhere only.
+	cf = good
+	pools[0].named = {{name = "new"}}
+	has(t, check_run(&c, &cfg), "Warning pool lin: no template is built for @new. Build it")
+	pools[0].named = nil
+	cfg.pools = pools
+	pools[1].named = {{name = "win", node = "pve1"}}
+	has(t, check_run(&c, &cfg), "Failed pool win: no template is built for @win on pve1. Build it")
+	cfg.pools = pools[:1]
 	cf = good
 	pools[0].templates = {{id = "9999", node = "pve3"}}
 	has(t, check_run(&c, &cfg), "Failed provider pve, template 9999 on pve3: there is no such template", "Failed pool lin: it has no template to make machines from now")

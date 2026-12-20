@@ -2737,3 +2737,24 @@ test_daemon_goes_back_and_removes :: proc(t: ^testing.T) {
 	testing.expect_value(t, state(e, "a"), Template_State.Used)
 	testing.expect_value(t, state(e, "c"), Template_State.Rejected)
 }
+
+// A kept machine whose time is over is only noted as gone when it is: otherwise it is tried again.
+@(test)
+test_daemon_kept_can_not_go :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, _ := fake_daemon("keptstays", 0)
+	d.cfg.pools[0].keep_failed = 600
+	append(&f.machines, Fake_Machine{id = "m1", tags = kept_tags("lin", "abc-1", 10, 5, "tpl", time.time_to_unix(time.now()) - 5, context.allocator), status = "stopped"})
+	f.fail_destroy = true
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "m1")
+	testing.expect(t, "fk/m1" not_in d.kept_gone)
+	f.fail_destroy = false
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "")
+	testing.expect(t, "fk/m1" in d.kept_gone)
+}

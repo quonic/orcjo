@@ -225,6 +225,20 @@ differs from the script's in where things are:
 **Podman needs** nothing more. The image is built on the host through its API, as
 `localhost/orcjo-runner:NAME-DATE-TIME`.
 
+### What the Proxmox token needs
+
+`orcjo --check` says which of these the token lacks. For job VMs:
+
+- on the resource pool (`/pool/orcjo`): `VM.Allocate`, `VM.Audit`, `VM.Clone`, `VM.Config.Options`,
+  `VM.PowerMgmt`, `VM.GuestAgent.Audit` and `VM.GuestAgent.FileWrite`; to read what a machine that
+  failed wrote last, also `VM.GuestAgent.Unrestricted`;
+- on each storage that a template's disks are on: `Datastore.AllocateSpace`;
+- on `/nodes`: `Sys.Audit`, to see how much memory each node has free;
+- on the bridge of the VMs' network (`/sdn/zones/localnetwork/vmbr0`): `SDN.Use`.
+
+To build templates it needs more, which is listed [above](#templates-that-orcjo-builds), and
+`Datastore.AllocateSpace` on each `storage` in a `[template.NAME]` section.
+
 ### Windows templates that OrcJo builds
 
 `base = windows-2025` installs Windows Server 2025 Standard with Desktop Experience from an ISO, on
