@@ -143,14 +143,16 @@ web_routes :: proc(w: ^Web) {
 	user_page :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
 		http.route_get(r, path, need_user, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
 	}
+	// Forms look twice who it is: before the body, so that strangers can't send one, and after it,
+	// because others are served while it arrives, and the account may have changed or gone.
 	user_form :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
-		http.route_post(r, path, need_user, http.body_parser, read_form, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
+		http.route_post(r, path, need_user, http.body_parser, read_form, need_user, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
 	}
 	admin_page :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
 		http.route_get(r, path, need_user, need_admin, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
 	}
 	admin_form :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
-		http.route_post(r, path, need_user, need_admin, http.body_parser, read_form, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
+		http.route_post(r, path, need_user, need_admin, http.body_parser, read_form, need_user, need_admin, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
 	}
 
 	// Anyone.
@@ -463,6 +465,10 @@ send_account :: proc(ctx: ^http.Ctx, rq: ^Web_Request, f: Account_Form) {
 			send_page(ctx, rq, account_view(account, f), f.problem)
 			return
 		}
+	}
+	if f.problem != "" {
+		send_accounts(ctx, rq, {problem = f.problem})
+		return
 	}
 	redirect(ctx, "/accounts") // gone, or their own
 }

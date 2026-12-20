@@ -15,7 +15,7 @@ GLIBC_MAX=2.34 # RHEL 9; Ubuntu 22.04 has 2.35, Debian 12 has 2.36
 [[ $VERSION =~ ^[0-9A-Za-z._-]+$ ]] || { echo "not a version: $VERSION" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -qq -y --no-install-recommends ca-certificates git clang-19 llvm-19-dev libcurl4-openssl-dev libsqlite3-dev binutils >/dev/null
+apt-get install -qq -y --no-install-recommends ca-certificates git clang-19 llvm-19-dev libcurl4-openssl-dev libsqlite3-dev zlib1g-dev binutils >/dev/null
 
 odin=$PWD/.cache/odin
 if [ ! -x "$odin/odin" ] || [ "$(cat "$odin/commit" 2>/dev/null)" != "$ODIN_COMMIT" ]; then

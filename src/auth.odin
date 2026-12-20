@@ -462,8 +462,10 @@ account_change :: proc(a: ^Auth, s: Session, client, own_password, name, role, p
 	if id, problem = account_may_change(a, s, client, own_password, name, now); problem != "" {
 		return
 	}
-	stored, err := "", ""
-	if password != "" {
+	// The role first: if something fails half way, nobody has kept more rights than they should.
+	_, err := db_run(a.db, "UPDATE users SET role = ? WHERE id = ?", role, id)
+	if err == "" && password != "" {
+		stored: string
 		stored, err = hash_password(password)
 		if err == "" {
 			_, err = db_run(a.db, "UPDATE users SET password = ? WHERE id = ?", stored, id)
@@ -471,9 +473,6 @@ account_change :: proc(a: ^Auth, s: Session, client, own_password, name, role, p
 		if err == "" {
 			_, err = db_run(a.db, "DELETE FROM sessions WHERE user_id = ?", id)
 		}
-	}
-	if err == "" {
-		_, err = db_run(a.db, "UPDATE users SET role = ? WHERE id = ?", role, id)
 	}
 	if err != "" {
 		return internal(err)
