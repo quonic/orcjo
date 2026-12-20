@@ -171,7 +171,7 @@ forgejo_login_user :: proc(l: Forgejo_Login, transport: proc(req: Http_Request) 
 	}
 	jerr := json.unmarshal(resp.body, &token, allocator = context.temp_allocator)
 	switch {
-	case token.error != "": return {}, fmt.tprintf("Forgejo refuses: %s (%s)", truncate(token.error, 100), truncate(token.error_description, 200))
+	case token.error != "": return {}, fmt.tprintf("Forgejo refuses: %q (%q)", truncate(token.error, 100), truncate(token.error_description, 200))
 	case resp.status != 200: return {}, fmt.tprintf("Forgejo answers HTTP %d", resp.status)
 	case jerr != nil || token.access_token == "": return {}, "Forgejo's answer has no token"
 	}
@@ -201,6 +201,9 @@ forgejo_login_user :: proc(l: Forgejo_Login, transport: proc(req: Http_Request) 
 	}
 	jerr = json.unmarshal(resp.body, &info, allocator = context.temp_allocator)
 	id, id_ok := strconv.parse_i64(info.sub, 10)
+	for ch in info.sub { // no sign, no _
+		id_ok &= ch >= '0' && ch <= '9'
+	}
 	if jerr != nil || !id_ok || id <= 0 || !valid_user_name(info.preferred_username) {
 		return {}, "Forgejo's answer does not say who this is"
 	}

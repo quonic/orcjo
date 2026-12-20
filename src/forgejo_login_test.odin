@@ -3,6 +3,7 @@ package orcjo
 import "base:runtime"
 import "core:fmt"
 import "core:net"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -133,6 +134,51 @@ test_auth_forgejo :: proc(t: ^testing.T) {
 	}
 	_, ok = session_find(&a, local, FL_NOW)
 	testing.expect(t, ok)
+}
+
+// Sessions that other rules ended must not come back with the account's next sign-in: at another Forgejo
+// the same id is someone else.
+@(test)
+test_auth_forgejo_other_rules :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "orcjo-test-*", context.temp_allocator)
+	testing.expect(t, derr == nil)
+	defer os.remove_all(dir)
+	a, err := auth_open(dir, "rules-1")
+	testing.expect_value(t, err, "")
+	old, kept, problem: string
+	old, problem = auth_forgejo(&a, "c", {id = 5, name = "mallory"}, false, FL_NOW)
+	testing.expect_value(t, problem, "")
+	testing.expect(t, a.setup_code != "", "a viewer can't add accounts")
+	kept, problem = auth_forgejo(&a, "c", {id = 6, name = "ann"}, true, FL_NOW)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, a.setup_code, "")
+	auth_close(&a)
+
+	// The same rules: a restart ends nothing.
+	a, err = auth_open(dir, "rules-1")
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, a.setup_code, "")
+	for token in ([]string{old, kept}) {
+		_, ok := session_find(&a, token, FL_NOW)
+		testing.expect(t, ok)
+	}
+	auth_close(&a)
+
+	a, err = auth_open(dir, "rules-2")
+	testing.expect_value(t, err, "")
+	_, problem = auth_forgejo(&a, "c", {id = 5, name = "boss"}, true, FL_NOW)
+	testing.expect_value(t, problem, "")
+	_, ok := session_find(&a, old, FL_NOW)
+	testing.expect(t, !ok)
+	auth_close(&a)
+	// Nor with the old rules back.
+	a, err = auth_open(dir, "rules-1")
+	testing.expect_value(t, err, "")
+	_, problem = auth_forgejo(&a, "c", {id = 6, name = "ann"}, true, FL_NOW)
+	testing.expect_value(t, problem, "")
+	_, ok = session_find(&a, kept, FL_NOW)
+	testing.expect(t, !ok)
+	auth_close(&a)
 }
 
 // ---- through the server ----
@@ -298,7 +344,7 @@ test_web_forgejo_login :: proc(t: ^testing.T) {
 	// Forgejo refuses the code, is down, or says nothing useful. After ten of those it is left alone, and
 	// a password can still be tried.
 	n := 0
-	for bad in ([][2]string{{`{"error":"unauthorized_client","error_description":"client is not authorized"}`, ""}, {"<html>", ""}, {`{"access_token":"a\nb"}`, ""}, {`{"access_token":"other"}`, ""}, {TOKEN, "{}"}, {TOKEN, `{"sub":"0","preferred_username":"jim"}`}, {TOKEN, `{"sub":"7","preferred_username":"a b"}`}, {TOKEN, `[]`}}) {
+	for bad in ([][2]string{{`{"error":"unauthorized_client","error_description":"client is not authorized"}`, ""}, {"<html>", ""}, {`{"access_token":"a\nb"}`, ""}, {`{"access_token":"other"}`, ""}, {TOKEN, "{}"}, {TOKEN, `{"sub":"0","preferred_username":"jim"}`}, {TOKEN, `{"sub":"+7","preferred_username":"jim"}`}, {TOKEN, `{"sub":"7","preferred_username":"a b"}`}, {TOKEN, `[]`}}) {
 		answer(bad[0], bad[1])
 		r = get(&s, fmt.tprintf("/login/forgejo/callback?code=c0de&state=%s", state), cookie)
 		has(t, r, "Forgejo did not say who you are")

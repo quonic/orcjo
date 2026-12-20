@@ -80,6 +80,11 @@ auth_open :: proc(data_dir: string, rules := "") -> (a: Auth, err: string) {
 	}
 	a.dummy_hash = strings.clone(dummy)
 	a.rules = strings.clone(rules)
+	// Sessions that began under other rules must not come back when the account signs in under these.
+	// The same id may even be someone else's, at another Forgejo.
+	if _, err = db_run(a.db, "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE forgejo_id IS NOT NULL AND forgejo_rules <> ?)", a.rules); err != "" {
+		return
+	}
 	users: i64
 	if users, err = db_int(a.db, "SELECT count(*) FROM users WHERE forgejo_id IS NULL OR ? <> ''", a.rules); err != "" {
 		return
@@ -261,8 +266,7 @@ auth_setup :: proc(a: ^Auth, client, code, name, password, repeated: string, now
 			log.warnf("web: cannot remove %s (%v): remove it, or the setup page opens again at the next start", a.setup_file, rerr)
 		}
 	}
-	delete(a.setup_code)
-	a.setup_code = ""
+	setup_close(a)
 	log.infof("web: setup made the account %q (from %s)", name, client)
 	return session_start(a, user_id, now)
 }
@@ -312,7 +316,16 @@ auth_forgejo :: proc(a: ^Auth, client: string, u: Forgejo_User, admin: bool, now
 		return "", internal(err)
 	}
 	log.infof("web: %q signed in (%s) from %s", name, ROLE_ADMIN if admin else ROLE_VIEWER, client)
+	if admin && !os.exists(a.setup_file) { // there is an administrator now, who can add others
+		setup_close(a)
+	}
 	return session_start(a, user_id, now)
+}
+
+@(private = "file")
+setup_close :: proc(a: ^Auth) {
+	delete(a.setup_code)
+	a.setup_code = ""
 }
 
 // auth_forgejo_ask asks Forgejo who signs in. Tries that fail count against the address, but not

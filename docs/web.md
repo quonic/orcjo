@@ -125,7 +125,8 @@ People can use their Forgejo account instead of one of OrcJo's own:
 - Names count, not who is behind them. If you list a user and that account is deleted or renamed in
   Forgejo, someone else may take the name: take it out of the list. A team is safer.
 - Where OrcJo asks for your password before a change, it asks these people to have signed in within the
-  last 10 minutes.
+  last 10 minutes. That is less than a password: a browser that is still signed in to Forgejo signs in
+  here again without a question. Lock your screen.
 - OrcJo asks Forgejo who someone is and forgets Forgejo's token right away. It has no password of theirs:
   second factors and locked accounts are Forgejo's business.
 - Accounts of OrcJo's own still work. Keep one administrator's: you need it when Forgejo is down.
