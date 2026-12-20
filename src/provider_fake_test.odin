@@ -413,28 +413,58 @@ test_daemon_keeps_running_job :: proc(t: ^testing.T) {
 }
 
 // Forgejo deletes the runner as soon as its job ends. The machine then gets time to power off, also
-// past assign_timeout.
+// past assign_timeout. If it hangs in its shutdown, the job's result says whether it ended well.
 @(test)
 test_daemon_lets_finished_machine_power_off :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
-	d, f, fj_fake := fake_daemon("poweroff", 0)
-	d.cfg.pools[0].assign_timeout = 0 // the fake's machines are 1 second old
-	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
-	tick(d)
-	clear(&fj_fake.jobs)
-	clear(&fj_fake.runners)
-	tick(d)
-	tick(d)
-	testing.expect_value(t, len(f.machines), 1)
-	testing.expect_value(t, len(d.gone_since), 1)
-
-	// It hangs in its shutdown.
-	for _, &since in d.gone_since {
-		since = time.time_add(since, -GONE_GRACE)
+	How :: enum {
+		Powers_Off,
+		Hangs,
+		Hangs_Result_Unknown,
 	}
-	tick(d)
-	testing.expect_value(t, len(f.machines), 0)
-	testing.expect_value(t, len(d.gone_since), 0)
+	want := [How]End_Kind{.Powers_Off = .Finished, .Hangs = .Finished, .Hangs_Result_Unknown = .Runner_Gone}
+	for how in How {
+		d, f, fj_fake := fake_daemon(fmt.tprintf("poweroff%d", int(how)), 0)
+		d.cfg.pools[0].assign_timeout = 0 // the fake's machines are 1 second old
+		d.history = new(History)
+		d.history.metrics = metrics_make(d.cfg.pools)
+		d.history.batch = new(Event_Batch)
+		db, err := db_open(":memory:")
+		testing.expect_value(t, err, "")
+		d.history.db = db
+		if how != .Hangs_Result_Unknown {
+			fj_fake.done[11] = Fj_Job{id = 11, status = "success"}
+		}
+		append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
+		tick(d)
+		clear(&fj_fake.jobs)
+		runner := pop(&fj_fake.runners)
+		tick(d)
+		tick(d)
+		testing.expect_value(t, len(f.machines), 1)
+		testing.expect_value(t, len(d.gone_since), 1)
+
+		// Forgejo has it after all: the grace starts over if it goes again.
+		append(&fj_fake.runners, runner)
+		fj_fake.runners[0].status = "active"
+		tick(d)
+		testing.expect_value(t, len(d.gone_since), 0)
+		clear(&fj_fake.runners)
+		tick(d)
+		testing.expect_value(t, len(f.machines), 1)
+
+		if how == .Powers_Off {
+			f.machines[0].status = "stopped"
+		} else {
+			for _, &since in d.gone_since {
+				since = time.time_add(since, -GONE_GRACE)
+			}
+		}
+		tick(d)
+		testing.expect_value(t, len(f.machines), 0)
+		testing.expect_value(t, len(d.gone_since), 0)
+		testing.expectf(t, d.history.metrics.pools[0].removed[want[how]] == 1, "%v: removed %v", how, d.history.metrics.pools[0].removed)
+	}
 }
 
 @(test)
