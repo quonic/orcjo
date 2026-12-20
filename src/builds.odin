@@ -117,6 +117,7 @@ Target_View :: struct {
 	failed:           string, // why the last build failed, or ""
 	failed_at:        time.Time,
 	retry_at:         time.Time, // when the schedule tries again
+	waits:            string, // why a build that is due or asked for can't start yet, or ""
 }
 
 build_tags :: proc(definition: string, allocator := context.temp_allocator) -> string {
@@ -379,7 +380,12 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 					// the new template yet, and without it another build would seem due.
 				} else if may_start && tp[pi].ok && !busy[strings.concatenate({pr.name, "/", node}, context.temp_allocator)] {
 					due := t.next != 0 && unix >= t.next && time.diff(now, t.retry_at) <= 0
-					if asked || due {
+					place, need := Mem_Place{pi, node}, build_memory(pr, def)
+					if (asked || due) && !memory_fits(d, place, need) {
+						t.waits = memory_short(d, {place, need})
+						memory_want(d, {{place, need}})
+					} else if asked || due {
+						memory_take(d, place, need)
 						busy[strings.concatenate({pr.name, "/", node}, context.temp_allocator)] = true
 						made := build_start(d, def, pi, node, by)
 						t.building, t.since, t.step = made.handle, made.started, "starting"

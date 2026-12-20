@@ -17,6 +17,7 @@ import "core:strings"
 import "core:time"
 
 WIN_BUILD_MEMORY :: 16384 // MiB: a job VM has its template's memory and CPUs
+LINUX_BUILD_MEMORY :: 4096 // MiB
 WIN_BUILD_CORES :: 8
 WIN_BUILD_DISK :: 120 // GiB
 WIN_UPDATE_ROUNDS :: 6 // Windows Update is asked again after each restart, at most this often

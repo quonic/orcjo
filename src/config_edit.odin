@@ -106,6 +106,9 @@ template_fields := []Config_Field {
 // For providers that reach a socket with host_socket_open.
 SSH_CONFIG_FIELD :: Config_Field{key = "ssh_config", title = "SSH configuration", help = "The path of an ssh_config on the server that defines the host in the address. Only for ssh:// addresses."}
 
+// For every type of provider: config_load reads it.
+MAX_MEMORY_FIELD :: Config_Field{key = "max_memory", title = "Most memory", help = "What OrcJo's machines may use together, such as 48g, over all pools; with several nodes, on each of them. What does not fit waits or goes to another pool. Empty: no limit."}
+
 // config_fields returns the settings a section may have, besides a provider's type.
 config_fields :: proc(m: ini.Map, section: string) -> (fields: []Config_Field, known: bool) {
 	switch section {

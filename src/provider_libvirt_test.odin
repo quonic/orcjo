@@ -162,7 +162,7 @@ test_libvirt_clone_uefi :: proc(t: ^testing.T) {
 // lv_test_dump is what `virsh dumpxml` prints for a job VM.
 @(private = "file")
 lv_test_dump :: proc(uuid, name, attrs, desc, tags: string, started: i64) -> string {
-	return fmt.tprintf("<domain type='kvm'%s>\n  <name>%s</name>\n  <uuid>%s</uuid>\n  <description>%s</description>\n  <metadata>\n    <orcjo:tags xmlns:orcjo=\"urn:orcjo:tags\">%s</orcjo:tags>\n    <orcjo-started:started xmlns:orcjo-started=\"urn:orcjo:started\">%d</orcjo-started:started>\n  </metadata>\n  <devices>\n  </devices>\n</domain>\n\n", attrs, name, uuid, desc, tags, started)
+	return fmt.tprintf("<domain type='kvm'%s>\n  <name>%s</name>\n  <uuid>%s</uuid>\n  <description>%s</description>\n  <metadata>\n    <orcjo:tags xmlns:orcjo=\"urn:orcjo:tags\">%s</orcjo:tags>\n    <orcjo-started:started xmlns:orcjo-started=\"urn:orcjo:started\">%d</orcjo-started:started>\n  </metadata>\n  <memory unit='KiB'>4194304</memory>\n  <currentMemory unit='KiB'>1048576</currentMemory>\n  <devices>\n  </devices>\n</domain>\n\n", attrs, name, uuid, desc, tags, started)
 }
 
 @(test)
@@ -180,12 +180,15 @@ test_libvirt_list :: proc(t: ^testing.T) {
 	tpl := lv_machine(lv_test_dump("u-9", "orcjo-fedora-45", "", "d", "orcjo-template;d-fedora-45;b-100", 0), started)
 	testing.expect(t, tpl.template && tpl.id == "orcjo-fedora-45" && tpl.status == "stopped")
 	testing.expect_value(t, err, "")
-	testing.expect_value(t, len(ms), 2) // u-2 is not OrcJo's, u-4 went away in between
+	testing.expect_value(t, len(ms), 3) // u-4 went away in between
+	testing.expect_value(t, ms[1].tags, "") // not OrcJo's
+	testing.expect_value(t, ms[0].mem, 4 << 30)
+	testing.expect_value(t, ms[1].mem, 0)
 	testing.expect_value(t, ms[0].id, "orcjo-x-1")
 	testing.expect_value(t, ms[0].tags, "orcjo-job;p-x;h-a")
 	testing.expect(t, ms[0].status == "running" && ms[0].uptime >= 100 && ms[0].uptime < 110)
-	testing.expect_value(t, ms[1].tags, "orcjo-job;p-x;rp-a&b")
-	testing.expect(t, ms[1].status == "stopped" && ms[1].uptime == 0)
+	testing.expect_value(t, ms[2].tags, "orcjo-job;p-x;rp-a&b")
+	testing.expect(t, ms[2].status == "stopped" && ms[2].uptime == 0)
 	testing.expect_value(t, lv_seen[1], "dumpxml u-1; dumpxml u-2; dumpxml u-3; dumpxml u-4;  | ")
 
 	// A domain that can't be read must not look like one that is gone.

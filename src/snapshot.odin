@@ -47,6 +47,7 @@ Provider_View :: struct {
 	err:        string, // why it could not be listed, or ""
 	ok_at:      time.Time, // when it last answered ({} if it never has)
 	machines:   int, // OrcJo's machines there
+	memory:     string, // what they use of max_memory, or "" without a limit
 }
 
 Pool_View :: struct {
@@ -139,6 +140,8 @@ Tick_View :: struct {
 	kept:       map[string]Kept, // what was kept when the tick began, by machine key
 	paused:     map[string]bool, // pools that are paused
 	unserved_left_out: int, // jobs no pool can run that are not in jobs
+	memory:     map[Mem_Place]i64, // what OrcJo's machines use, where max_memory is set; main loop only (memory.odin)
+	memory_wants: [dynamic][]Mem_Need, // what waits for memory, each with the places that would do
 	why:        map[string]string, // waiting job -> why no pool took it in this tick
 	targets:    []Target_View, // where templates are built, and how that stands
 }
@@ -231,7 +234,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 
 	s.providers = make([]Provider_View, len(d.cfg.providers), a)
 	for pr, i in d.cfg.providers {
-		s.providers[i] = Provider_View{name = pr.name, type = pr.type.name, err = strings.clone(v.providers[i].err, a), ok_at = d.provider_ok_at[i]}
+		s.providers[i] = Provider_View{name = pr.name, type = pr.type.name, err = strings.clone(v.providers[i].err, a), ok_at = d.provider_ok_at[i], memory = strings.clone(memory_text(d, i), a) if v.providers[i].ok else ""}
 	}
 
 	machines := make([dynamic]Machine_View, 0, 16, a)
@@ -395,6 +398,7 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 		c.building = strings.clone(t.building, a)
 		c.step = strings.clone(t.step, a)
 		c.failed = strings.clone(t.failed, a)
+		c.waits = strings.clone(t.waits, a)
 		s.targets[i] = c
 	}
 	s.at = now

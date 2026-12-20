@@ -199,6 +199,14 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		if pr.data, e = pr.type.open(Provider_Section{section = section, name = pr.name, m = m, getenv = getenv}); e != "" {
 			return {}, e
 		}
+		if size := get(m, section, "max_memory"); size != "" {
+			if pr.max_memory, ok = parse_size(size); !ok || pr.max_memory < 1 << 20 {
+				return {}, fmt.tprintf("config: [%s] max_memory: expected a size such as 48g, got %q", section, size)
+			}
+			if pr.type.memory_each != nil && pr.type.memory_each(&pr) > pr.max_memory {
+				return {}, fmt.tprintf("config: [%s] max_memory: a single machine there has %s", section, gib_text(pr.type.memory_each(&pr)))
+			}
+		}
 		append(&providers, pr)
 	}
 	if len(providers) == 0 {
@@ -407,6 +415,9 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 				if why := pr.type.build_check(pr, def); why != "" {
 					return {}, fmt.tprintf("config: [%s] %s", section, why)
 				}
+			}
+			if need := build_memory(pr, def); pr.max_memory > 0 && need > pr.max_memory {
+				return {}, fmt.tprintf("config: [%s] providers: a build needs %s of memory, more than the max_memory of %s", section, gib_text(need), pr.name)
 			}
 		}
 		append(&defs, def)

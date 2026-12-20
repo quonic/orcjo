@@ -19,7 +19,6 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
-LV_BUILD_MEMORY :: 4096 // MiB: a job VM has its template's memory and CPUs
 LV_BUILD_CORES :: 2
 LV_BUILD_DISK :: "20G"
 LV_UPLOAD_TIMEOUT :: 30 * 60 // seconds
@@ -54,7 +53,7 @@ lv_build_xml :: proc(d: Lv_Build_Domain) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&b, "<domain type='kvm'>\n  <name>%s</name>\n  <uuid>%s</uuid>\n  <description>%s</description>\n", xml_escape(d.name), d.uuid, xml_escape(d.description))
 	fmt.sbprintf(&b, "  <metadata><orcjo:tags xmlns:orcjo='%s'>%s</orcjo:tags></metadata>\n", LV_TAGS, xml_escape(d.tags))
-	fmt.sbprintf(&b, "  <memory unit='MiB'>%d</memory>\n  <vcpu>%d</vcpu>\n", LV_BUILD_MEMORY, LV_BUILD_CORES)
+	fmt.sbprintf(&b, "  <memory unit='MiB'>%d</memory>\n  <vcpu>%d</vcpu>\n", LINUX_BUILD_MEMORY, LV_BUILD_CORES)
 	fmt.sbprintf(&b, "  <sysinfo type='smbios'><system><entry name='serial'>%s</entry></system></sysinfo>\n", xml_escape(d.serial))
 	strings.write_string(&b, "  <os><type arch='x86_64' machine='q35'>hvm</type><boot dev='hd'/><smbios mode='sysinfo'/></os>\n")
 	strings.write_string(&b, "  <features><acpi/><apic/></features>\n  <cpu mode='host-passthrough'/>\n  <devices>\n")

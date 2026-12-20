@@ -36,6 +36,7 @@ libvirt_provider := Provider_Type {
 		SSH_CONFIG_FIELD,
 		{key = "mode", title = "Mode", default = "session", options = {"session", "system"}, help = "A user's own libvirt, or the whole host's."},
 		{key = "storage_pool", title = "Storage pool", default = "orcjo", help = "Where the job machines' disks go."},
+		MAX_MEMORY_FIELD,
 	},
 	open            = lv_open,
 	parse_template  = lv_parse_template,
@@ -155,6 +156,9 @@ lv_machine :: proc(xml: string, now_unix: i64) -> Machine {
 	meta := between(xml, "\n  <metadata>", "\n  </metadata>")
 	m.tags = xml_unescape(lv_metadata(meta, LV_TAGS))
 	m.template = has_template_tag(m.tags)
+	if kib, ok := strconv.parse_i64_of_base(between(xml, "\n  <memory unit='KiB'>", "</memory>"), 10); ok { // dumpxml always writes KiB
+		m.mem = kib << 10
+	}
 	if started, ok := strconv.parse_i64_of_base(lv_metadata(meta, LV_STARTED), 10); ok && m.status == "running" {
 		m.uptime = max(0, now_unix - started)
 	}
@@ -201,9 +205,8 @@ lv_list :: proc(p: ^Provider) -> (machines: []Machine, err: string) {
 		if start < 0 || end < 0 {
 			return nil, fmt.tprintf("libvirt: reading domain %s: unexpected output", uuid)
 		}
-		if m := lv_machine(dumps[start:at + end], now); m.tags != "" {
-			append(&out, m)
-		}
+		// Others' domains too: a pool may name a template that has no tags.
+		append(&out, lv_machine(dumps[start:at + end], now))
 	}
 	return out[:], ""
 }

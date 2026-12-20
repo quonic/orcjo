@@ -21,7 +21,6 @@ import "core:time"
 
 PVE_BUILD_NAME :: "orcjo-build-" // then the definition: the name of a VM that is being built
 
-PVE_BUILD_MEMORY :: 4096 // MiB, as the job VMs get
 PVE_BUILD_CORES :: 2
 PVE_BUILD_DISK :: "20G"
 
@@ -323,7 +322,7 @@ pve_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 		if upid, err = pve_start_task(api, "POST", fmt.tprintf("nodes/%s/qemu", node),
 			{"vmid", fmt.tprint(vmid)}, {"name", fmt.tprintf("%s%s", PVE_BUILD_NAME, def.name)}, {"pool", pp.pool}, {"ostype", "l26"},
 			{"description", fmt.tprintf("OrcJo is building a template here, from %s.", def.base.name)},
-			{"memory", fmt.tprint(PVE_BUILD_MEMORY)}, {"cores", fmt.tprint(PVE_BUILD_CORES)}, {"cpu", "host"}, {"agent", "enabled=1"},
+			{"memory", fmt.tprint(LINUX_BUILD_MEMORY)}, {"cores", fmt.tprint(PVE_BUILD_CORES)}, {"cpu", "host"}, {"agent", "enabled=1"},
 			{"serial0", "socket"}, {"vga", def.vga}, {"net0", fmt.tprintf("virtio,%s", def.net)}, {"scsihw", "virtio-scsi-pci"},
 			{"scsi0", fmt.tprintf("%s:0,import-from=%s,discard=on", def.storage, image)},
 			{"ide2", fmt.tprintf("%s,media=cdrom", seed_volume)}, {"boot", "order=scsi0"}); err != "" {

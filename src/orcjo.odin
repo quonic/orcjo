@@ -18,6 +18,7 @@ package orcjo
 import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -54,6 +55,7 @@ Daemon :: struct {
 	once:      bool, // --once: make no warm VMs
 	filling:       map[string]int, // pool -> warm VMs being cloned (guarded by mu; keys are pool names)
 	filling_vms:   map[string]bool, // keys of warm VMs being cloned (guarded by mu)
+	making:        [dynamic]^Making, // the machines that launches and refills make, for max_memory (guarded by mu)
 	warm_backoff:  map[string]time.Time, // pool -> no new warm VM before this time (guarded by mu)
 	warm_ready:    map[string]bool, // warm VMs whose guest agent has answered (main thread only)
 	handed_out:    map[string]time.Time, // warm VM -> when a job took it (main thread only); see tend_warm
@@ -399,6 +401,7 @@ run_tick :: proc(d: ^Daemon) {
 		d.view.leaving[strings.clone(k, context.temp_allocator)] = true
 	}
 	d.view.kept = kept_now(d)
+	making := making_now(d)
 	failing := make(map[string]bool, len(d.pool_failed), context.temp_allocator)
 	for k, t in d.pool_failed {
 		failing[k] = time.diff(t, now) < POOL_FAILED_HOLD
@@ -440,6 +443,8 @@ run_tick :: proc(d: ^Daemon) {
 	for p, i in d.cfg.pools {
 		d.view.templates[i] = pool_templates(p, tp[p.provider].machines)
 	}
+	d.view.memory = memory_used(d, tp, making)
+	d.view.memory_wants = make([dynamic][]Mem_Need, 0, 4, context.temp_allocator)
 	builds_tick(d, tp, building)
 	if !any_ok {
 		return
@@ -521,6 +526,7 @@ run_tick :: proc(d: ^Daemon) {
 	if !restart_wanted(d) {
 		schedule(d, jobs, inflight, handles, backoff, failing, &in_use, &warm, tp)
 		if !d.once {
+			warm_give_way(d, &warm, tp)
 			refill_warm(d, warm, filling, held, &in_use, tp)
 		}
 	}
@@ -835,8 +841,9 @@ Node_Cache :: struct {
 }
 
 // place picks the template for a new machine in pool and counts it against its node, or
-// returns ok=false (and logs why) when there is none to be had this tick.
-place :: proc(d: ^Daemon, pool: Pool, tp: []Tick_Provider) -> (tpl: Template, ok: bool) {
+// returns ok=false (and logs why) when there is none to be had this tick. If that is only for want
+// of memory (max_memory), short is where it would have gone, the place with most memory free first.
+place :: proc(d: ^Daemon, pool: Pool, tp: []Tick_Provider) -> (tpl: Template, short: []Mem_Need, ok: bool) {
 	t := &tp[pool.provider]
 	pr := &d.cfg.providers[pool.provider]
 	if !t.nodes.loaded {
@@ -849,14 +856,35 @@ place :: proc(d: ^Daemon, pool: Pool, tp: []Tick_Provider) -> (tpl: Template, ok
 		}
 	}
 	if !t.nodes.ok {
-		return {}, false
-	}
-	if tpl, ok = pick_template(pool, t.nodes.nodes); !ok {
-		log.warnf("pool %s: no online node with a template", pool.name)
 		return
 	}
-	reserve_template_mem(t.nodes.nodes, tpl, t.machines)
-	return tpl, true
+	// The best template that fits. One that does not is left out, and the next best is tried.
+	needs := make([dynamic]Mem_Need, 0, 2, context.temp_allocator)
+	p := pool
+	p.templates = slice.clone(pool.templates, context.temp_allocator)
+	for {
+		if tpl, ok = pick_template(p, t.nodes.nodes); !ok {
+			if len(needs) == 0 {
+				log.warnf("pool %s: no online node with a template", pool.name)
+			}
+			return {}, needs[:], false
+		}
+		n := Mem_Need{{pool.provider, tpl.node}, template_memory(pr, tpl, t.machines)}
+		if memory_fits(d, n.place, n.need) {
+			memory_take(d, n.place, n.need)
+			reserve_template_mem(t.nodes.nodes, tpl, t.machines)
+			return tpl, nil, true
+		}
+		append(&needs, n)
+		left := 0
+		for other in p.templates {
+			if other != tpl {
+				p.templates[left] = other
+				left += 1
+			}
+		}
+		p.templates = p.templates[:left]
+	}
 }
 
 // refill_warm starts cloning warm VMs for pools that have fewer than `warm`, in the slots that
@@ -879,12 +907,26 @@ refill_warm :: proc(d: ^Daemon, warm: map[string][dynamic]Owned_Vm, filling, hel
 			have += len(list)
 		}
 		for _ in 0 ..< warm_refills(p, have, in_use[p.name]) {
-			tpl, tok := place(d, p, tp)
+			// What waits for memory comes first, wherever it could go.
+			rest := p
+			rest.templates = make([]Template, len(p.templates), context.temp_allocator)
+			n := 0
+			for tpl in p.templates {
+				if !memory_wanted(d, {p.provider, tpl.node}) {
+					rest.templates[n] = tpl
+					n += 1
+				}
+			}
+			rest.templates = rest.templates[:n]
+			if n == 0 {
+				break
+			}
+			tpl, _, tok := place(d, rest, tp)
 			if !tok {
 				break
 			}
 			in_use[p.name] += 1
-			start_refill(d, pi, tpl)
+			start_refill(d, pi, tpl, template_memory(&d.cfg.providers[p.provider], tpl, tp[p.provider].machines))
 		}
 	}
 }
@@ -893,15 +935,17 @@ Refill_Args :: struct {
 	d:    ^Daemon,
 	pool: int,
 	tpl:  Template,
+	making: ^Making,
 }
 
-start_refill :: proc(d: ^Daemon, pool: int, tpl: Template) {
+start_refill :: proc(d: ^Daemon, pool: int, tpl: Template, mem: i64) {
 	name := d.cfg.pools[pool].name
 	sync.mutex_lock(&d.mu)
 	d.filling[name] += 1
+	making := making_begin(d, d.cfg.pools[pool].provider, tpl.node, mem)
 	sync.mutex_unlock(&d.mu)
 	args := new(Refill_Args)
-	args^ = Refill_Args{d = d, pool = pool, tpl = template_clone(tpl)}
+	args^ = Refill_Args{d = d, pool = pool, tpl = template_clone(tpl), making = making}
 	log.infof("pool %s: cloning a warm VM%s", name, on_node(tpl.node))
 	thread.create_and_start_with_poly_data(args, refill, self_cleanup = true)
 }
@@ -935,6 +979,7 @@ refill :: proc(a: ^Refill_Args) {
 			count_failure(d, pool.name, false) // that it works is only known once its agent answers
 		}
 		d.filling[pool.name] -= 1
+		making_end(d, a.making)
 		if reserved != "" {
 			key_drop(&d.filling_vms, reserved)
 		}
@@ -955,6 +1000,8 @@ refill :: proc(a: ^Refill_Args) {
 		reserved = machine_key(d, pool.provider, new_id)
 		sync.mutex_lock(&d.mu)
 		key_put(&d.filling_vms, reserved, true)
+		delete(a.making.machine)
+		a.making.machine = strings.clone(reserved)
 		sync.mutex_unlock(&d.mu)
 		req := Create_Request {
 			template    = a.tpl,
@@ -980,8 +1027,9 @@ refill :: proc(a: ^Refill_Args) {
 
 // schedule starts a launch for each waiting job that has none. Of the pools that can run it, a
 // job takes the first with a warm VM, else the first with a slot free: so it overflows to the
-// next pool when one is full, its repository has its share there (repo_max), its provider is down or no node has a template. Why a job has to wait
-// goes to d.view.why, for the web interface.
+// next pool when one is full, its repository has its share there (repo_max), its provider is down,
+// the memory is used up (max_memory) or no node has a template. Why a job has to wait goes to
+// d.view.why, for the web interface.
 schedule :: proc(d: ^Daemon, jobs: []Scoped_Job, inflight: map[string]Launch, handles, backoff, failing: map[string]bool, in_use: ^map[string]int, warm: ^map[string][dynamic]Owned_Vm, tp: []Tick_Provider) {
 	for job in jobs {
 		if job.key in handles || job.key in inflight || job.key in backoff {
@@ -1030,7 +1078,7 @@ take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][
 				tpl = t
 			}
 		}
-		start_launch(d, job, pi, tpl, o.id)
+		start_launch(d, job, pi, tpl, o.id, template_memory(&d.cfg.providers[pool.provider], tpl, tp[pool.provider].machines))
 		return true
 	}
 	return false
@@ -1039,6 +1087,7 @@ take_warm :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, warm: ^map[string][
 // take_slot adds to why what is wrong with each pool it passes by.
 @(private = "file")
 take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string]int, repo: ^Job_Repo, tp: []Tick_Provider, why: ^[dynamic]string) -> bool {
+	needs := make([dynamic]Mem_Need, 0, 2, context.temp_allocator)
 	for pi in pools {
 		pool := pool_now(d, pi)
 		reason: string
@@ -1060,15 +1109,22 @@ take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string
 		case !job_allowed(d, pool, job, repo):
 			reason = fmt.tprintf("the pool does not take jobs of %s", repo.name) if repo.name != "" else "the job's repository could not be looked up"
 		case:
-			if tpl, ok := place(d, pool, tp); ok {
+			tpl, short, ok := place(d, pool, tp)
+			if ok {
 				in_use[pool.name] += 1
-				start_launch(d, job, pi, tpl, "")
+				start_launch(d, job, pi, tpl, "", template_memory(&d.cfg.providers[pool.provider], tpl, tp[pool.provider].machines))
 				return true
+			}
+			if len(short) > 0 {
+				reason = memory_short(d, short[0])
+				append(&needs, ..short)
+				break
 			}
 			reason = "there is no template for it on a node that is online" if tp[pool.provider].nodes.ok else "the provider's nodes could not be listed"
 		}
 		append(why, fmt.tprintf("%s: %s", pool.name, reason))
 	}
+	memory_want(d, needs[:])
 	return false
 }
 
@@ -1119,6 +1175,7 @@ Launch_Args :: struct {
 	handle:  string, // heap
 	runs_on: []string, // heap
 	html:    string, // heap
+	making:  ^Making,
 }
 
 // Launch_Stage: the step of a launch that failed. launch_stage_names are names in the history
@@ -1144,7 +1201,7 @@ launch_stage_names := [Launch_Stage]string {
 	.Job    = "job.json",
 }
 
-start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm_id: string) {
+start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm_id: string, mem: i64) {
 	handle := strings.to_lower(job.handle)
 	prov := d.cfg.pools[pool].provider
 	claim := machine_key(d, prov, warm_id, context.allocator) if warm_id != "" else ""
@@ -1152,6 +1209,7 @@ start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm
 	// A warm VM is claimed here, before the thread starts: the main loop chooses it and the
 	// next tick sees it in the launch map, so no second job and no reap can take it.
 	d.launching[handle] = Launch{pool = d.cfg.pools[pool].name, machine = claim, repo_id = job.repo_id}
+	making := making_begin(d, prov, tpl.node, mem, handle, claim)
 	sync.mutex_unlock(&d.mu)
 	d.view.repo_use[{d.cfg.pools[pool].name, job.repo_id}] += 1
 
@@ -1162,7 +1220,7 @@ start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm
 		runs_on[i] = strings.clone(l)
 	}
 	args := new(Launch_Args)
-	args^ = Launch_Args{d = d, pool = pool, tpl = template_clone(tpl), warm = strings.clone(warm_id), job_id = job.id, repo_id = job.repo_id, run_id = job.run_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url)}
+	args^ = Launch_Args{d = d, pool = pool, tpl = template_clone(tpl), warm = strings.clone(warm_id), job_id = job.id, repo_id = job.repo_id, run_id = job.run_id, handle = handle, runs_on = runs_on, html = strings.clone(job.html_url), making = making}
 	if warm_id != "" {
 		log.infof("job %d %v -> pool %s, warm vm %s%s (%s)", job.id, job.runs_on, d.cfg.pools[pool].name, claim, on_node(tpl.node), job.html_url)
 	} else {
@@ -1269,6 +1327,7 @@ launch :: proc(a: ^Launch_Args) {
 			delete(k)
 			delete(l.machine)
 		}
+		making_end(d, a.making)
 		sync.mutex_unlock(&d.mu)
 		for l in a.runs_on {delete(l)}
 		delete(a.runs_on)

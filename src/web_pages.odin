@@ -491,7 +491,11 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		if p.err != "" {
 			html(&b, `{}<small class="error">{}</small></td><td></td>`, badge(.Critical, "Not answering"), p.err)
 		} else {
-			html(&b, `{}</td><td class="num">{}</td>`, badge(.Good, "Working"), p.machines)
+			html(&b, `{}</td><td class="num">{}`, badge(.Good, "Working"), p.machines)
+			if p.memory != "" {
+				html(&b, `<small>memory: {}</small>`, p.memory)
+			}
+			html(&b, `</td>`)
 		}
 		html(&b, `<td>{}</td></tr>`, "never" if p.ok_at == {} else fmt.tprintf("%s ago", short_duration(seconds_since(p.ok_at, now))))
 	}

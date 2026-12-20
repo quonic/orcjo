@@ -21,6 +21,7 @@ fake_provider_type := Provider_Type {
 	open            = proc(s: Provider_Section) -> (rawptr, string) {return new(Fake_Provider), ""},
 	parse_template  = proc(s: string) -> (Template, bool) {return Template{id = s}, s != ""},
 	list            = fake_list,
+	memory_each     = proc(p: ^Provider) -> i64 {return fake_of(p).mem},
 	new_id          = fake_new_id,
 	create          = fake_create,
 	start           = proc(p: ^Provider, node, id: string) -> string {return "fake: start failed" if fake_of(p).fail_start else fake_set_status(p, id, "running")},
@@ -70,6 +71,8 @@ Fake_Provider :: struct {
 	removes:    int, // tries to remove a template
 	end_build_in_list: bool, // the next list lets the build go and waits for its end, after it has read the machines
 	built:      int, // builds that ended
+	mem:        i64, // bytes a machine has, unless mem_of has its template
+	mem_of:     map[string]i64, // template -> bytes
 }
 
 @(private = "file")
@@ -94,6 +97,7 @@ fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
 	out := make([]Machine, len(f.machines), context.temp_allocator)
 	for m, i in f.machines {
 		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(f.old_tags if i == 0 && f.old_tags != "" else m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags)}
+		out[i].mem = f.mem_of[m.template] if m.template in f.mem_of else f.mem_of[m.id]
 	}
 	if f.end_build_in_list {
 		// The list is a moment old by the time the tick uses it: the build ends in between.
@@ -1571,6 +1575,246 @@ test_daemon_keeps_failed_machines :: proc(t: ^testing.T) {
 	tick(d)
 	testing.expect_value(t, len(f.machines), 1) // a new one for the job
 	testing.expect_value(t, f.machines[0].id, "m6")
+}
+
+// ---- max_memory ----
+
+@(private = "file")
+GIB :: 1 << 30
+
+@(private = "file")
+fake_handles :: proc(f: ^Fake_Provider) -> string {
+	sync.guard(&f.mu)
+	out := make([dynamic]string, context.temp_allocator)
+	for m in f.machines {
+		if o, ok := parse_owned(Machine{tags = m.tags}); ok {
+			append(&out, "warm" if o.warm else o.handle)
+		}
+	}
+	slice.sort(out[:])
+	return strings.join(out[:], " ", context.temp_allocator)
+}
+
+@(private = "file")
+fake_stop :: proc(f: ^Fake_Provider, handle: string) {
+	sync.guard(&f.mu)
+	for &m in f.machines {
+		if o, _ := parse_owned(Machine{tags = m.tags}); o.handle == handle {
+			m.status = "stopped"
+		}
+	}
+}
+
+// A job goes where there is memory for it, and waits if that is nowhere.
+@(test)
+test_daemon_max_memory :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("maxmemory", 0)
+	f2 := add_provider(d, nil)
+	d.shared = shared_make(d.cfg)
+	d.cfg.pools[0].max, d.cfg.pools[1].max = 10, 10
+	f.mem, f2.mem = 4 * GIB, 6 * GIB
+	d.cfg.providers[0].max_memory = 8 * GIB
+	d.cfg.providers[1].max_memory = 7 * GIB
+	for i in 0 ..< 4 {
+		append(&fj_fake.jobs, Fj_Job{id = i64(20 + i), repo_id = 5, handle = fmt.aprintf("q-%d", i), runs_on = {"linux"}, status = "waiting"})
+	}
+	for _ in 0 ..< 3 { // the launches of this tick count, and then the machines
+		tick(d)
+		testing.expect_value(t, fake_handles(f), "q-0 q-1")
+		testing.expect_value(t, fake_handles(f2), "q-2")
+		s := d.shared.cur
+		testing.expect_value(t, s.providers[0].memory, "8 GiB of 8 GiB")
+		testing.expect_value(t, s.providers[1].memory, "6 GiB of 7 GiB")
+	}
+	why := ""
+	for j in d.shared.cur.jobs {
+		if j.id == 23 {
+			why = j.why
+		}
+	}
+	testing.expect_value(t, why, "lin: it needs 4 GiB of memory, and OrcJo's machines use 8 GiB of the 8 GiB they may; more: it needs 6 GiB of memory, and OrcJo's machines use 6 GiB of the 7 GiB they may")
+
+	// A machine that is off uses none. This one is destroyed in the same tick; the memory it had is
+	// there at once.
+	ordered_remove(&fj_fake.jobs, 0)
+	fake_stop(f, "q-0")
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-1 q-3")
+	testing.expect_value(t, len(d.making), 0)
+
+	// A launch that fails gives its memory back.
+	ordered_remove(&fj_fake.jobs, 0)
+	fake_stop(f, "q-1")
+	append(&fj_fake.jobs, Fj_Job{id = 30, repo_id = 5, handle = "q-4", runs_on = {"linux"}, status = "waiting"})
+	f.fail_start = true
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	f.fail_start = false
+	testing.expect_value(t, fake_handles(f), "q-3")
+	testing.expect_value(t, len(d.making), 0)
+	append(&fj_fake.jobs, Fj_Job{id = 31, repo_id = 5, handle = "q-5", runs_on = {"linux"}, status = "waiting"})
+	clear(&d.pool_failed)
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-3 q-5")
+}
+
+// A job that waits for memory goes before warm machines: idle ones give way, if that is enough, and
+// no new ones are made until it has its machine.
+@(test)
+test_daemon_warm_gives_way :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("givesway", 2)
+	d.shared = shared_make(d.cfg)
+	f.mem = 4 * GIB
+	f.mem_of = make(map[string]i64)
+	f.mem_of["big"] = 8 * GIB
+	append(&f.machines, Fake_Machine{id = "big", tags = template_tags("big", 1, context.allocator), status = "stopped"})
+	pools := make([]Pool, 2)
+	pools[0], pools[1] = d.cfg.pools[0], d.cfg.pools[0]
+	pools[1].name, pools[1].warm = "big", 0
+	pools[1].labels = make([]string, 1)
+	pools[1].labels[0] = "big"
+	pools[1].templates = make([]Template, 1)
+	pools[1].templates[0] = Template{id = "big"}
+	d.cfg.pools = pools
+	d.cfg.providers[0].max_memory = 12 * GIB
+	d.cfg.pools[0].max = 5
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "warm warm")
+
+	// One of the two is enough; the next tick starts the job.
+	append(&fj_fake.jobs, Fj_Job{id = 20, repo_id = 5, handle = "q-0", runs_on = {"big"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "warm")
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-0 warm")
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-0 warm") // no room for the second
+
+	// It would not help another big job to destroy the one that is left.
+	append(&fj_fake.jobs, Fj_Job{id = 21, repo_id = 5, handle = "q-1", runs_on = {"big"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-0 warm")
+
+	// The first is done: the second is next, and then the warm ones are.
+	ordered_remove(&fj_fake.jobs, 0)
+	fake_stop(f, "q-0")
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-1 warm")
+	clear(&fj_fake.jobs)
+	fake_stop(f, "q-1")
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "warm warm")
+
+	// A job that can never fit takes nobody's machine.
+	d.cfg.providers[0].max_memory = 7 * GIB
+	append(&fj_fake.jobs, Fj_Job{id = 22, repo_id = 5, handle = "q-2", runs_on = {"big"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "warm warm")
+	testing.expect_value(t, d.shared.cur.jobs[0].why, "big: it needs 8 GiB of memory, and OrcJo may use 7 GiB")
+}
+
+// A build that is due waits for memory too, and then gets it before new machines do.
+@(test)
+test_daemon_build_waits_for_memory :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("buildmemory", 0)
+	f.mem = 4 * GIB
+	d.cfg.providers[0].max_memory = 4 * GIB
+	append(&fj_fake.jobs, Fj_Job{id = 20, repo_id = 5, handle = "q-0", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-0")
+	templates := d.cfg.pools[0].templates
+	define(d, Rebuild{every = 3600})
+	d.cfg.pools[0].templates = templates
+	d.cfg.pools[0].warm = 1
+	tick(d)
+	s := d.shared.cur
+	testing.expect(t, s.targets[0].building == "")
+	testing.expect_value(t, s.targets[0].waits, "it needs 4 GiB of memory, and OrcJo's machines use 4 GiB of the 4 GiB they may")
+
+	// The job is done: the build starts, and not a warm machine.
+	clear(&fj_fake.jobs)
+	fake_stop(f, "q-0")
+	sync.atomic_store(&f.hold_build, true)
+	tick(d) // destroys it; what it used is free at once, but builds come before that in a tick
+	tick(d)
+	wait_for_build_start(t, f, 1)
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "")
+	testing.expect(t, d.shared.cur.targets[0].building != "" && d.shared.cur.targets[0].waits == "")
+	testing.expect_value(t, d.shared.cur.providers[0].memory, "4 GiB of 4 GiB")
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "")
+	sync.atomic_store(&f.hold_build, false)
+	wait_for_builds(d)
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "warm")
+
+	// The next one: the warm machine gives way.
+	age(f, "t2", 1)
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "")
+	tick(d)
+	wait_for_builds(d)
+	testing.expect_value(t, f.builds, 2)
+}
+
+// What counts, and where: each node has the limit to itself.
+@(test)
+test_memory_used :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	d, _, _ := fake_daemon("memoryused", 0)
+	d.cfg.providers[0].max_memory = 16 * GIB
+	tags := vm_tags("lin", "h-1", 1, 2, 3, "tpl")
+	machines := []Machine {
+		{id = "1", node = "a", status = "running", tags = tags, mem = 4 * GIB},
+		{id = "2", node = "a", status = "stopped", tags = tags, mem = 4 * GIB}, // done, or kept
+		{id = "3", node = "a", status = "stopped", tags = vm_tags("lin", "h-2", 1, 2, 3, "tpl"), mem = 2 * GIB}, // a launch is about to start it
+		{id = "4", node = "a", status = "running", tags = "someone-else", mem = 64 * GIB},
+		{id = "5", node = "a", status = "stopped", tags = template_tags("lin", 1), template = true, mem = 4 * GIB},
+		{id = "6", node = "b", status = "running", tags = build_tags("lin"), mem = 4 * GIB},
+		{id = "7", node = "b", status = "stopped", tags = warm_tags("lin", "tpl"), mem = 1 * GIB}, // a refill has cloned it
+		{id = "tpl", node = "d", status = "stopped", tags = template_tags("lin", 1), template = true, mem = 5 * GIB},
+		{id = "8", node = "d", status = "stopped", tags = warm_tags("lin", "tpl")}, // started, but the list lags behind
+	}
+	making := []Making {
+		{node = "a", mem = 2 * GIB, handle = "h-2"},
+		{node = "b", mem = 1 * GIB, machine = "fk/7"},
+		{node = "b", mem = 4 * GIB, machine = "fk/6"},
+		{node = "c", mem = 3 * GIB, handle = "h-3"}, // not listed yet
+		{node = "c", mem = 3 * GIB},
+	}
+	used := memory_used(d, {{ok = true, machines = machines}}, making)
+	testing.expect_value(t, used[{0, "a"}], 6 * GIB)
+	testing.expect_value(t, used[{0, "b"}], 5 * GIB)
+	testing.expect_value(t, used[{0, "c"}], 6 * GIB)
+	testing.expect_value(t, used[{0, "d"}], 5 * GIB)
+	d.view.memory = used
+	testing.expect_value(t, memory_text(d, 0), "6 GiB on a, 5 GiB on b, 6 GiB on c, 5 GiB on d of 16 GiB")
+	testing.expect(t, memory_fits(d, {0, "a"}, 10 * GIB) && !memory_fits(d, {0, "a"}, 10 * GIB + 1) && memory_fits(d, {0, "e"}, 16 * GIB))
+
+	// Of two nodes, the one with more memory free is full for OrcJo: the other it is.
+	pool := d.cfg.pools[0]
+	pool.templates = {{node = "a", id = "tpl"}, {node = "b", id = "tpl"}}
+	tp := []Tick_Provider{{ok = true, machines = {{id = "tpl", node = "a", template = true, mem = 12 * GIB}, {id = "tpl", node = "b", template = true, mem = 8 * GIB}}, nodes = {loaded = true, ok = true, nodes = {{name = "a", online = true, maxmem = 100 * GIB}, {name = "b", online = true, maxmem = 50 * GIB}}}}}
+	tpl, _, ok := place(d, pool, tp)
+	testing.expect(t, ok && tpl.node == "b")
+	testing.expect_value(t, d.view.memory[{0, "b"}], 13 * GIB)
+	short: []Mem_Need
+	_, short, ok = place(d, pool, tp)
+	testing.expect(t, !ok && len(short) == 2 && short[0] == {{0, "a"}, 12 * GIB} && short[1] == {{0, "b"}, 8 * GIB})
+	testing.expect_value(t, gib_text(1536 << 20), "1.5 GiB")
+	testing.expect_value(t, gib_text(512 << 20), "512 MiB")
+
+	// Without a limit nothing is counted.
+	d.cfg.providers[0].max_memory = 0
+	testing.expect_value(t, len(memory_used(d, {{ok = true, machines = machines}}, making)), 0)
+	testing.expect(t, memory_fits(d, {0, "a"}, 999 * GIB))
+	testing.expect_value(t, memory_text(d, 0), "")
 }
 
 // ---- template builds ----

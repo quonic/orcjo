@@ -34,7 +34,7 @@ Machine :: struct {
 	uptime:   i64, // seconds since it started (0 when stopped)
 	tags:     string, // OrcJo's tag string as given to create or set_tags; "" if it has none
 	template: bool, // a template: never treated as a job machine
-	mem:      i64, // bytes of memory it uses when running, for placement (0 if unknown)
+	mem:      i64, // bytes of memory it has when running, for placement and max_memory (0 if unknown)
 }
 
 // Node is a place a provider can run machines, for placement: a clone goes to the node with
@@ -70,6 +70,7 @@ Provider :: struct {
 	name: string, // NAME of [provider.NAME]
 	type: ^Provider_Type,
 	data: rawptr, // the provider's own state, made by open
+	max_memory: i64, // bytes OrcJo's machines may use on each node or host (memory.odin); 0 = any
 }
 
 Provider_Type :: struct {
@@ -94,6 +95,9 @@ Provider_Type :: struct {
 	// nodes returns the places machines can run, for placement. Optional (nil): every template
 	// is then equally good, and the first in the pool's list is used.
 	nodes:           proc(p: ^Provider) -> (nodes: []Node, err: string),
+	// memory_each says what every machine has, if that is a setting of the provider rather than of
+	// the template. Optional: without it, list fills in Machine.mem, for templates too.
+	memory_each:     proc(p: ^Provider) -> i64,
 	// new_id chooses the id for the next machine.
 	new_id:          proc(p: ^Provider, pool: string) -> (id: string, err: string),
 	// create makes a stopped machine from a template, already carrying req.tags. On failure it
