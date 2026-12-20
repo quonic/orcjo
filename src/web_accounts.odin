@@ -11,6 +11,9 @@ Account_Form :: struct {
 
 accounts_view :: proc(list: []Account, s: Session, f: Account_Form, now: i64) -> Page {
 	b := page_builder()
+	if f.name == "" {
+		account_problem(&b, f.problem)
+	}
 	html(&b, `<section class="card"><h2>Accounts</h2><div class="scroll"><table><thead><tr><th>User name</th><th>May</th><th>Made</th><th>Last seen</th><th></th></tr></thead><tbody>`)
 	for a in list {
 		html(&b, `<tr><td><strong>{}</strong></td><td>{}</td><td class="time">{} ago</td><td class="time">`, a.name, "change everything (administrator)" if a.admin else "look (viewer)", short_duration(now - a.created))
@@ -26,7 +29,9 @@ accounts_view :: proc(list: []Account, s: Session, f: Account_Form, now: i64) ->
 		}
 	}
 	html(&b, `</tbody></table></div></section><section class="card form"><h2>Add an account</h2>`)
-	account_problem(&b, f.problem)
+	if f.name != "" {
+		account_problem(&b, f.problem)
+	}
 	html(&b, `<form method="post" action="/accounts"><label>User name<input name="name" value="{}" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" required></label>`, f.name)
 	role_field(&b, f.role == ROLE_ADMIN)
 	html(
