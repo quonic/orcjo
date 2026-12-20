@@ -185,6 +185,7 @@ Farewell :: struct {
 	kind:   End_Kind,
 	reason: string, // heap
 	scope:  string, // the config's
+	at:     time.Time, // when the main loop gave up on it
 }
 
 // machine_farewell reads a machine's last words and then removes it, or keeps it for a look, in a
@@ -196,7 +197,7 @@ machine_farewell :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope:
 		key_put(&d.leaving, owned_key(d, o), true)
 	}
 	a := new(Farewell)
-	a^ = {d = d, vm = o, kind = kind, reason = strings.clone(reason), scope = scope}
+	a^ = {d = d, vm = o, kind = kind, reason = strings.clone(reason), scope = scope, at = time.now()}
 	a.vm.id, a.vm.node, a.vm.pool = strings.clone(o.id), strings.clone(o.node), strings.clone(o.pool)
 	a.vm.handle, a.vm.status, a.vm.template = strings.clone(o.handle), strings.clone(o.status), strings.clone(o.template)
 	t := thread.create_and_start_with_poly_data(a, proc(a: ^Farewell) {
@@ -228,14 +229,20 @@ farewell :: proc(a: ^Farewell) {
 			return
 		}
 	}
-	kept := machine_keep(d, p^, o, job_age(o, time.time_to_unix(time.now())))
+	// How old it is at least: what the list said, and the time since. One that is off says nothing, but
+	// while its job waited for its runner it was no older than assign_timeout.
+	age := job_age(o, time.time_to_unix(a.at))
+	if o.status != "running" && o.assigned == 0 {
+		age = i64(p.assign_timeout)
+	}
+	kept := machine_keep(d, p^, o, age + i64(time.duration_seconds(time.since(a.at))))
 	machine_log_keep(d, words, kept = kept)
 	if kept != 0 {
 		record(d, Ended{vm = o, kind = a.kind, reason = a.reason})
 	} else if !remove_job_vm(d, o, a.kind, a.reason, a.scope) {
 		// The main loop tries again, but has heard its last words.
 		sync.guard(&d.mu)
-		key_put(&d.heard, owned_key(d, o), true)
+		key_put(&d.heard, owned_key(d, o), o.runner_id)
 	}
 }
 
