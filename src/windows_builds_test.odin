@@ -26,6 +26,8 @@ Win_Fake :: struct {
 	no_windows:      bool, // the Windows ISO is not there
 	no_virtio:       bool, // nor the drivers'
 	keys_refused:    bool,
+	missed_starts:   int, // how often the VM starts and no key press meets the prompt
+	resets:          int,
 	update_restarts: int, // rounds of Windows Update that end with a restart
 	sysprep_fails:   bool,
 	setup_asks:      int,
@@ -48,6 +50,13 @@ win_fake_reset :: proc() {
 		guest   = make([dynamic]string, context.temp_allocator),
 		results = make(map[int]Win_Result, context.temp_allocator),
 	}
+}
+
+// win_written: what the VM has written to its disk since it started: nothing, if it is still at the
+// prompt of the ISO's loader.
+@(private = "file")
+win_written :: proc() -> i64 {
+	return 4096 if wf.resets < wf.missed_starts else 3 << 30
 }
 
 // win_fake_guest runs a command line in the fake guest. ran is false when the agent is not there.
@@ -339,7 +348,10 @@ win_pve :: proc(req: Http_Request) -> (Http_Response, string) {
 		answer, _ := json.marshal(Status{{1, wf.results[pid].code, wf.results[pid].out}}, allocator = context.temp_allocator)
 		return reply(string(answer))
 	case strings.has_suffix(path, "/status/current"):
-		return reply(`{"data":{"status":"stopped"}}` if wf.off else `{"data":{"status":"running"}}`)
+		return reply(fmt.tprintf(`{{"data":{{"status":"%s","diskwrite":%d}}}}`, "stopped" if wf.off else "running", win_written()))
+	case strings.has_suffix(path, "/status/reset"):
+		wf.resets += 1
+		return reply(`{"data":"UPID:pve3:0001:qmreset"}`)
 	case req.method == "PUT":
 		return reply(`{"data":null}`)
 	}
@@ -463,6 +475,23 @@ test_pve_windows_build_fails :: proc(t: ^testing.T) {
 	win_call(t, "DELETE nodes/pve3/storage/local/content/local:iso/orcjo-unattend-win.iso", at)
 	testing.expect_value(t, len(wf.guest), 0)
 
+	// The key presses miss the prompt: the VM is started again, up to three times in all.
+	presses :: proc() -> int {
+		return strings.count(strings.join(wf.calls[:], "\n", context.temp_allocator), "/sendkey key=ret")
+	}
+	p, b = win_pve_make()
+	wf.missed_starts = 1
+	_, err = pve_build(&p, &b)
+	testing.expect_value(t, err, "")
+	testing.expect(t, presses() == 2 * WIN_KEY_PRESSES && wf.resets == 1)
+	testing.expect(t, strings.contains(strings.join(b.lines[:], "\n", context.temp_allocator), "Starting the VM again"))
+	p, b = win_pve_make()
+	wf.missed_starts = 100
+	_, err = pve_build(&p, &b)
+	testing.expect(t, strings.contains(err, "the Windows installer did not start in 3 tries"), err)
+	testing.expect(t, presses() == 3 * WIN_KEY_PRESSES && wf.resets == 2)
+	win_call(t, "DELETE nodes/pve3/qemu/9301?")
+
 	// Sysprep that comes back has failed: no template, and the log has what it said.
 	p, b = win_pve_make()
 	wf.sysprep_fails = true
@@ -498,6 +527,10 @@ win_virsh :: proc(command: []string, stdin: string, timeout: int) -> (stdout, st
 		return fmt.tprintf("/pool/%s\n", name), "", 0, ""
 	case "domstate":
 		return "shut off\n" if wf.off else "running\n", "", 0, ""
+	case "domblkstat":
+		return fmt.tprintf("vda rd_req 10\nvda rd_bytes 5000\nvda wr_req 2\nvda wr_bytes %d\nvda flush_operations 0\n\n", win_written()), "", 0, ""
+	case "reset":
+		wf.resets += 1
 	case "qemu-agent-command":
 		Exec :: struct {
 			execute:   string,
@@ -654,6 +687,17 @@ test_libvirt_windows_build_fails :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(all, fmt.tprintf("GET %s", VIRTIO_URL)) && !strings.contains(all, "define") && !strings.contains(all, "vol-create-as"), all)
 	files, _ := os.read_all_directory_by_path(dir, context.temp_allocator)
 	testing.expect_value(t, len(files), 0)
+
+	// The key presses miss the prompt once: the VM is started again.
+	p, b, _ = win_lv_make(t)
+	lv_of(&p).scratch = dir
+	wf.missed_starts = 1
+	id: string
+	id, err = lv_build(&p, &b)
+	testing.expect_value(t, err, "")
+	win_call(t, fmt.tprintf("domblkstat %s vda", id))
+	win_call(t, fmt.tprintf("reset %s", id))
+	testing.expect_value(t, strings.count(strings.join(wf.calls[:], "\n", context.temp_allocator), "KEY_ENTER"), 2 * WIN_KEY_PRESSES)
 
 	// Sysprep fails: the domain goes with its disk, and the answer file's image is not left.
 	p, b, _ = win_lv_make(t)

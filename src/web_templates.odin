@@ -267,13 +267,13 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 				html(&b, `{}<span class="nowrap">{}</span>`, ", " if i > 0 else "", name)
 			}
 			html(&b, `</td><td class="num">{}</td><td>`, t.machines)
-			if t.before != "" && t.state == .Used && !leaving && !marked {
+			if t.state == .Used && !leaving && !marked && can_go_back(s, t) {
 				html(&b, `<a href="/templates/back?template={}" aria-label="Go back from template {} to the one before">Go back</a>`, url_escape_string(key), t.id)
 			}
 			if t.rejected && !leaving && !marked {
 				html(&b, `<form method="post" action="/templates/back"><input type="hidden" name="template" value="{}"><input type="hidden" name="again" value="1"><button class="small" aria-label="Use template {} again">Use again</button></form>`, key, t.id)
 			}
-			if removable_template(t) && !leaving {
+			if removable_template(t) && !leaving && !template_next_up(s, t) {
 				html(&b, `<a href="/templates/remove?template={}" aria-label="Remove template {}">Remove</a>`, url_escape_string(key), t.id)
 			}
 			html(&b, `</td></tr>`)
@@ -351,13 +351,31 @@ removable_template :: proc(t: Template_View) -> bool {
 	return t.definition != "" && t.state != .Used && t.machines == 0
 }
 
+// can_go_back: there is a template before this one, and nobody is removing it. The caller holds s.mu.
+can_go_back :: proc(s: ^Shared_Snapshot, t: Template_View) -> bool {
+	return t.before != "" && template_key(t.provider, t.node, t.before) not_in s.template_removals
+}
+
+// template_next_up: someone has just asked to go back to this template, so it must stay. The caller
+// holds s.mu.
+template_next_up :: proc(s: ^Shared_Snapshot, t: Template_View) -> bool {
+	for v in s.cur.templates {
+		if v.before == t.id && v.provider == t.provider && v.node == t.node {
+			if mark, marked := s.template_marks[template_key(v.provider, v.node, v.id)]; marked && mark.reject {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // removable_template_find finds a removable template by its key. The caller holds s.mu.
 removable_template_find :: proc(s: ^Shared_Snapshot, key: string) -> (t: Template_View, ok: bool) {
 	if s.cur == nil {
 		return
 	}
 	for v in s.cur.templates {
-		if removable_template(v) && template_key(v.provider, v.node, v.id) == key {
+		if removable_template(v) && template_key(v.provider, v.node, v.id) == key && !template_next_up(s, v) {
 			return v, true
 		}
 	}
@@ -380,7 +398,7 @@ template_find :: proc(s: ^Shared_Snapshot, key: string) -> (t: Template_View, ok
 // template_back_view asks whether to set a template aside. The caller holds s.mu.
 template_back_view :: proc(s: ^Shared_Snapshot, key: string, z: Zone) -> (page: Page, ok: bool) {
 	t := template_find(s, key) or_return
-	if t.before == "" {
+	if !can_go_back(s, t) {
 		return
 	}
 	before, _ := template_find(s, template_key(t.provider, t.node, t.before))

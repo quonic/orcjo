@@ -550,7 +550,7 @@ template_back_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	reject := rq.form["again"] == ""
 	{
 		sync.guard(&s.mu)
-		if t, found := template_find(s, key); found && (t.rejected if !reject else t.before != "") {
+		if t, found := template_find(s, key); found && (t.rejected if !reject else can_go_back(s, t)) {
 			log.infof("web: %q %s template %s from %s", rq.session.user, "sets aside" if reject else "uses again", key, client_address(ctx))
 			template_mark_ask(s, key, rq.session.user, reject)
 		}

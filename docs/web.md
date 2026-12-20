@@ -136,7 +136,8 @@ it back.
 - The schedule goes on from the last build, the one you set aside, so the next build comes when it
   would have come anyway. That one goes into use when it is finished. If it would have the same
   fault, take `rebuild` out of the definition until that is mended.
-- OrcJo removes the template that is set aside when there is a newer one in use.
+- OrcJo removes the template that is set aside when there is a newer one in use. If you remove it
+  yourself before that, its build no longer counts, and a template with a schedule is soon built again.
 
 While a build runs or waits to start, the configuration can't be saved and OrcJo can't be
 restarted from the web interface: a restart would end the build. The Configuration page then has a

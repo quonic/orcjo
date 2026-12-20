@@ -429,7 +429,7 @@ template_views :: proc(d: ^Daemon, v: ^Tick_View, a: runtime.Allocator) -> []Tem
 	}
 	for tp, pi in v.providers {
 		for m in tp.machines {
-			if !m.template {
+			if !m.template || (has_build_tag(m.tags) && !has_template_tag(m.tags)) { // not finished, or still in its test
 				continue
 			}
 			definition, built, _ := parse_template_tags(m.tags)

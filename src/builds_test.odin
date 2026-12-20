@@ -456,9 +456,15 @@ pod_build_answer: string
 @(private = "file", thread_local)
 pod_build_images: string
 
+@(private = "file", thread_local)
+pod_build_keeps: string // a name that can't be removed
+
 @(private = "file")
 pod_build_fake :: proc(req: Http_Request) -> (Http_Response, string) {
 	append(&pod_build_seen, req)
+	if req.method == "DELETE" && pod_build_keeps != "" && strings.has_suffix(req.url, pod_build_keeps) {
+		return {status = 500, sent = true, body = transmute([]u8)string(`{"message":"it is in use"}`)}, ""
+	}
 	if strings.contains(req.url, "/libpod/build?") {
 		// As Podman sends it: in pieces that end anywhere.
 		if req.stream != nil {
@@ -545,6 +551,14 @@ test_podman_build :: proc(t: ^testing.T) {
 	_, _ = pod_build(&p, &b)
 	testing.expect(t, pod_build_seen[1].method == "DELETE" && strings.has_suffix(pod_build_seen[1].url, ":fedora-45-20261218-213000.untested"), pod_build_seen[1].url)
 
+	// Of any definition, and a marker whose image has lost its name. One that marks something stays.
+	clear(&pod_build_seen)
+	pod_build_images = `[{"Id":"a","RepoTags":["h/i:other.untested"],"Labels":{"orcjo.tags":"orcjo-template;d-gone;b-1"}},{"Id":"b","RepoTags":["h/i:b.rejected"],"Labels":{"orcjo.tags":"orcjo-template;d-x;b-1"}},{"Id":"c","RepoTags":["h/i:c","h/i:c.rejected"],"Labels":{"orcjo.tags":"orcjo-template;d-x;b-1"}}]`
+	_, _ = pod_build(&p, &b)
+	testing.expect(t, pod_build_seen[1].method == "DELETE" && strings.has_suffix(pod_build_seen[1].url, "/images/h/i:other.untested"), pod_build_seen[1].url)
+	testing.expect(t, pod_build_seen[2].method == "DELETE" && strings.has_suffix(pod_build_seen[2].url, "/images/h/i:b.rejected"), pod_build_seen[2].url)
+	testing.expect(t, strings.contains(pod_build_seen[3].url, "/libpod/build?"), pod_build_seen[3].url)
+
 	// Setting one aside and taking that back: a second name.
 	clear(&pod_build_seen)
 	testing.expect_value(t, pod_mark_image(&p, "", "localhost/orcjo-runner:f-1", "", true), "")
@@ -555,8 +569,15 @@ test_podman_build :: proc(t: ^testing.T) {
 	// Removing: by name, and one that is gone is no error.
 	clear(&pod_build_seen)
 	testing.expect_value(t, pod_remove_image(&p, "", "localhost/orcjo-runner:fedora-45-20261218-213000"), "")
-	testing.expect(t, strings.has_suffix(pod_build_seen[0].url, ":fedora-45-20261218-213000.rejected"), pod_build_seen[0].url)
-	testing.expect(t, pod_build_seen[1].method == "DELETE" && strings.has_suffix(pod_build_seen[1].url, "/libpod/images/localhost/orcjo-runner:fedora-45-20261218-213000"), pod_build_seen[1].url)
+	testing.expect(t, pod_build_seen[0].method == "DELETE" && strings.has_suffix(pod_build_seen[0].url, "/libpod/images/localhost/orcjo-runner:fedora-45-20261218-213000"), pod_build_seen[0].url)
+	testing.expect(t, pod_build_seen[1].method == "DELETE" && strings.has_suffix(pod_build_seen[1].url, ":fedora-45-20261218-213000.rejected"), pod_build_seen[1].url)
+	// One that was set aside and can't go keeps its name: it stays in the list, as set aside.
+	clear(&pod_build_seen)
+	pod_build_keeps = ":f-1.rejected"
+	defer pod_build_keeps = ""
+	err = pod_remove_image(&p, "", "localhost/orcjo-runner:f-1")
+	testing.expect(t, strings.contains(err, "it is in use"), err)
+	testing.expect(t, len(pod_build_seen) == 3 && strings.has_suffix(pod_build_seen[2].url, "/images/localhost/orcjo-runner:f-1.rejected/tag?repo=localhost%2Forcjo-runner&tag=f-1"), pod_build_seen[2].url)
 }
 
 // ---- the pages ----
@@ -665,7 +686,19 @@ test_template_removal_page :: proc(t: ^testing.T) {
 	testing.expect(t, !back_ok)
 	s.template_marks = make(map[string]Template_Mark, context.temp_allocator)
 	s.template_marks["pve/pve3/9141"] = {reject = true}
-	testing.expect(t, strings.contains(render_templates(&s, nil, Zone{}, time.now()), "Being set aside"))
+	page = render_templates(&s, nil, Zone{}, time.now())
+	testing.expect(t, strings.contains(page, "Being set aside"))
+	// What pools go back to can't be removed, and they can't go back to what is being removed.
+	testing.expect(t, !strings.contains(page, "/templates/remove?template=pve%2Fpve3%2F9137"), page)
+	_, found := removable_template_find(&s, "pve/pve3/9137")
+	testing.expect(t, !found)
+	clear(&s.template_marks)
+	s.template_removals = make(map[string]Template_Removal, context.temp_allocator)
+	s.template_removals["pve/pve3/9137"] = {user = "jo"}
+	testing.expect(t, !strings.contains(render_templates(&s, nil, Zone{}, time.now()), "Go back"))
+	_, back_ok = template_back_view(&s, "pve/pve3/9141", Zone{})
+	testing.expect(t, !back_ok)
+	clear(&s.template_removals)
 
 	view, ok := template_removal_view(&s, "pve/pve3/9137", Zone{})
 	testing.expect(t, ok && strings.contains(view.live, "Remove template 9137?") && strings.contains(view.live, "A newer template has replaced it") && strings.contains(view.live, `name="template" value="pve/pve3/9137"`), view.live)

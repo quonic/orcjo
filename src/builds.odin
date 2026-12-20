@@ -443,9 +443,11 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 		resize(&s.build_asks, kept)
 	}
 
+	marked := make([]bool, len(d.cfg.providers), context.temp_allocator)
 	if !d.once {
-		tidy_templates(d, tp, removals)
-		mark_templates(d, tp)
+		// Going back comes first: what pools go back to must not be removed in the same breath.
+		marked = mark_templates(d, tp, removals)
+		tidy_templates(d, tp, removals, marked)
 		remove_leftovers(d, tp, before, current)
 	}
 	if d.shared != nil {
@@ -454,7 +456,7 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 		for key in removals {
 			provider, _, _ := strings.partition(key, "/")
 			for pr, i in d.cfg.providers {
-				if pr.name == provider && tp[i].ok {
+				if pr.name == provider && tp[i].ok && !marked[i] {
 					if r, found := d.shared.template_removals[key]; found {
 						key_drop(&d.shared.template_removals, key)
 						delete(r.user)
@@ -628,7 +630,7 @@ build_run :: proc(b: ^Build) {
 // definition's tags, that no pool uses and that no machine is made from. One in a tick: a
 // removal can take a while, and the jobs wait for the tick.
 @(private = "file")
-tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]string) {
+tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]string, marked: []bool) {
 	in_use :: proc(d: ^Daemon, tp: []Tick_Provider, pi: int, m: Machine) -> bool {
 		for p, i in d.cfg.pools {
 			if p.provider != pi {
@@ -662,11 +664,12 @@ tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]str
 			key_put(&d.remove_failed, key, time.time_add(time.now(), REMOVE_RETRY))
 		} else {
 			key_drop(&d.remove_failed, key)
+			key_put(&d.removed, key, time.now())
 		}
 	}
 
 	for pr, pi in d.cfg.providers {
-		if !tp[pi].ok || pr.type.remove_template == nil {
+		if !tp[pi].ok || pr.type.remove_template == nil || marked[pi] { // marked: the next tick knows what pools use now
 			continue
 		}
 		for m in tp[pi].machines {
@@ -698,7 +701,7 @@ tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]str
 	for def in d.cfg.definitions {
 		for pi in def.providers {
 			pr := &d.cfg.providers[pi]
-			if !tp[pi].ok || pr.type.remove_template == nil || making[pi] {
+			if !tp[pi].ok || pr.type.remove_template == nil || making[pi] || marked[pi] {
 				continue
 			}
 			for node in definition_nodes(def, pr) {

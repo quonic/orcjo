@@ -2662,3 +2662,69 @@ test_daemon_goes_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, fake_ids(f), "a t2")
 	testing.expect_value(t, used(d), "t2")
 }
+
+// Removing a template and going back to it in the same tick, in any order of asking: the pool must
+// not be left without one.
+@(test)
+test_daemon_goes_back_and_removes :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	state :: proc(d: ^Daemon, id: string) -> Template_State {
+		for v in d.shared.cur.templates {
+			if v.id == id {
+				return v.state
+			}
+		}
+		return .Unused
+	}
+	setup :: proc(d: ^Daemon, f: ^Fake_Provider) {
+		define(d, Rebuild{every = 3600 * 24}, keep = 1)
+		now := time.time_to_unix(time.now())
+		for id, i in ([]string{"a", "c"}) {
+			append(&f.machines, Fake_Machine{id = strings.clone(id), tags = template_tags("lin", now - 3000 + i64(i) * 1000, context.allocator), status = "stopped"})
+		}
+		d.cfg.definitions[0].keep = 2
+		tick(d)
+	}
+
+	// Both asked for: a goes, and c stays in use.
+	d, f, _ := fake_daemon("back-remove", 0)
+	setup(d, f)
+	template_removal_ask(d.shared, "fk//a", "jo")
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "c")
+	// A list that still shows a a moment later: pools don't go back to it.
+	append(&f.machines, Fake_Machine{id = strings.clone("a"), tags = template_tags("lin", 1000, context.allocator), status = "stopped"})
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	tick(d)
+	testing.expect_value(t, state(d, "c"), Template_State.Used)
+	testing.expect_value(t, len(d.shared.template_marks) + len(d.shared.template_removals), 0)
+	// After a minute it is a template like any other.
+	key_put(&d.removed, "fk//a", time.time_add(time.now(), -2 * TEMPLATE_GONE_HOLD))
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(d.removed), 0)
+	testing.expect_value(t, state(d, "a"), Template_State.Used)
+
+	// keep = 0: the older one would go in this tick, but pools go back to it.
+	e, g, _ := fake_daemon("back-keep", 0)
+	setup(e, g)
+	e.cfg.definitions[0].keep = 0
+	template_mark_ask(e.shared, "fk//c", "jo", true)
+	tick(e)
+	testing.expect_value(t, fake_ids(g), "a c")
+	for _ in 0 ..< 3 {
+		tick(e)
+	}
+	testing.expect_value(t, fake_ids(g), "a c")
+	testing.expect_value(t, state(e, "a"), Template_State.Used)
+	testing.expect_value(t, state(e, "c"), Template_State.Rejected)
+}

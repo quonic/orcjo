@@ -526,7 +526,9 @@ three CDs and gives those steps a `Win_Guest`, which runs a program in the VM an
 VM is powered off.
 
 - **Return the id only when the template is finished**: `list` then has it with `template` set
-  and with `template_tags(def.name, now)`. Set those tags last.
+  and with `template_tags(def.name, now)`. Until then it carries only `build_tags(def.name)`. Call
+  `build_trial(p, b, template)` once machines can be made from it, then set the template's tags last,
+  with `build_tag`, or in a way of your own if the platform can't change tags.
 - **The machine a build works on carries `build_tags(def.name)`** from the moment it exists
   until it is a template. Name it with `build_machine(b, id)` before you make it, and choose its
   id and make it between `build_lock(b)` and `build_unlock(b)`. OrcJo removes a machine with build
