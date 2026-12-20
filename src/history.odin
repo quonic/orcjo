@@ -190,7 +190,7 @@ note_waiting :: proc(d: ^Daemon, v: ^Tick_View) {
 	now := time.now()
 	d.forgejo_ok_at = now
 	v.jobs_known = true
-	if d.history == nil {
+	if d.history == nil && d.notifier == nil {
 		return
 	}
 	waiting := make(map[string]bool, len(v.jobs), context.temp_allocator)

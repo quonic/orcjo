@@ -27,7 +27,7 @@ fake_provider_type := Provider_Type {
 	destroy         = fake_destroy,
 	status          = fake_status,
 	set_tags        = fake_set_tags,
-	agent_ping      = proc(p: ^Provider, node, id: string) -> bool {st, err := fake_status(p, node, id); return err == "" && st.status == "running"},
+	agent_ping      = proc(p: ^Provider, node, id: string) -> bool {st, err := fake_status(p, node, id); return err == "" && st.status == "running" && !fake_of(p).mute},
 	write_file      = fake_write_file,
 	build           = fake_build,
 	remove_template = proc(p: ^Provider, node, id: string) -> string {
@@ -55,6 +55,9 @@ Fake_Provider :: struct {
 	fail_build: bool,
 	hold_build: bool, // a build waits while this is set (atomic)
 	fail_remove: bool,
+	mute:        bool, // no guest agent answers
+	uptime:      i64, // of the machines that run; 0 = 1 s
+	fail_write:  string, // the path of a file that can't be written
 	removes:    int, // tries to remove a template
 	end_build_in_list: bool, // the next list lets the build go and waits for its end, after it has read the machines
 	built:      int, // builds that ended
@@ -81,7 +84,7 @@ fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
 	}
 	out := make([]Machine, len(f.machines), context.temp_allocator)
 	for m, i in f.machines {
-		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(m.tags, context.temp_allocator), uptime = 1 if m.status == "running" else 0, template = has_template_tag(m.tags)}
+		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags)}
 	}
 	if f.end_build_in_list {
 		// The list is a moment old by the time the tick uses it: the build ends in between.
@@ -168,6 +171,9 @@ fake_write_file :: proc(p: ^Provider, node, id, path, content: string) -> string
 	if i < 0 || f.machines[i].status != "running" {
 		return "fake: not running"
 	}
+	if path == f.fail_write {
+		return "fake: can't write"
+	}
 	if f.machines[i].files == nil {
 		f.machines[i].files = make(map[string]string)
 	}
@@ -217,6 +223,7 @@ Fj_Fake :: struct {
 	runners: [dynamic]Fj_Runner,
 	next:    i64,
 	deleted: [dynamic]i64,
+	down:    bool, // it answers HTTP 503
 	done:    map[i64]Fj_Job, // jobs by ID, as repos/quonic/trusted/actions/jobs/ID has them
 }
 
@@ -239,6 +246,9 @@ fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 	fj_fake := fj_fakes[host]
 	sync.mutex_unlock(&fj_fakes_mu)
 	sync.guard(&fj_fake.mu)
+	if fj_fake.down {
+		return {status = 503, sent = true}, ""
+	}
 	// Repository IDs: 5 is quonic/trusted, 6 is mallory/evil, others can't be looked up.
 	if strings.has_suffix(req.url, "/repositories/5") {
 		return {status = 200, sent = true, body = transmute([]u8)string(`{"full_name":"quonic/trusted"}`)}, ""
@@ -348,6 +358,26 @@ tick :: proc(d: ^Daemon) {
 	free_all(context.temp_allocator)
 	wait_for_launches(d)
 	wait_for_refills(d)
+}
+
+// said checks the messages OrcJo made since the last call, and that nothing in them is secret.
+@(private = "file")
+said :: proc(t: ^testing.T, d: ^Daemon, want: string, loc := #caller_location) {
+	out := strings.builder_make(context.temp_allocator)
+	for m in d.notifier.queue {
+		for bad in ([]string{"fake:", "quonic", "mallory", "secret job"}) {
+			testing.expectf(t, !strings.contains(m.title, bad) && !strings.contains(m.text, bad), "%q in %v", bad, m, loc = loc)
+		}
+		fmt.sbprintf(&out, "%s%s. ", "over: " if m.over else "", m.title)
+	}
+	clear(&d.notifier.queue)
+	testing.expect_value(t, strings.to_string(out), want, loc = loc)
+}
+
+@(private = "file")
+quiet_tick :: proc(d: ^Daemon) { // the test runner counts a logged error as a failure
+	context.logger = log.nil_logger()
+	tick(d)
 }
 
 @(test)
@@ -681,6 +711,134 @@ test_daemon_says_why_jobs_wait :: proc(t: ^testing.T) {
 		tick(d)
 	}
 	says(t, d, 3, .Waiting, "lin: provider fk does not answer; more: the pool is paused")
+}
+
+// What the notifier is told, tick by tick, and what the messages must not have in them.
+@(test)
+test_daemon_notifies :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("notify", 0)
+	d.notifier = notifier_make({url = "https://hook.example.com/", delay = 0, job_waits = 60}) // no thread: the messages stay in the queue
+	tick(d)
+	said(t, d, "")
+	f.fail_list = true
+	quiet_tick(d)
+	quiet_tick(d)
+	said(t, d, "Provider fk does not answer. ")
+	f.fail_list = false
+	tick(d)
+	said(t, d, "over: Provider fk answers again. ")
+
+	// Three launches in a row fail; then one works.
+	f.fail_create = true
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, name = "secret job", handle = "n-1", runs_on = {"linux"}, status = "waiting"})
+	for i in 1 ..= 4 {
+		quiet_tick(d)
+		key_drop(&d.backoff, "n-1")
+		testing.expect_value(t, d.pool_failures["lin"], i)
+	}
+	said(t, d, "Launches in pool lin keep failing. ")
+	f.fail_create = false
+	tick(d)
+	tick(d)
+	said(t, d, "over: Launches in pool lin work again. ")
+
+	// Forgejo is away. While no provider answers OrcJo does not ask it: that changes nothing.
+	fj_fake.down = true
+	quiet_tick(d)
+	said(t, d, "Forgejo does not answer. ")
+	fj_fake.down = false
+	f.fail_list = true
+	quiet_tick(d)
+	said(t, d, "Provider fk does not answer. ")
+	f.fail_list = false
+	tick(d)
+	said(t, d, "over: Forgejo answers again. over: Provider fk answers again. ")
+
+	// No template.
+	templates := d.cfg.pools[0].templates
+	d.cfg.pools[0].templates = nil
+	quiet_tick(d)
+	said(t, d, "Pool lin has no template. ")
+	f.fail_list = true
+	quiet_tick(d) // it can't tell now
+	f.fail_list = false
+	d.cfg.pools[0].templates = templates
+	tick(d)
+	said(t, d, "Provider fk does not answer. over: Provider fk answers again. over: Pool lin has a template again. ")
+
+	// Jobs that wait too long. The one with a machine on its way is not one of them.
+	d.cfg.pools[0].max = 1
+	append(&fj_fake.jobs, Fj_Job{id = 2, repo_id = 6, name = "secret job", handle = "n-2", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 3, repo_id = 6, name = "secret job", handle = "n-3", runs_on = {"gpu"}, status = "waiting"})
+	tick(d)
+	said(t, d, "")
+	for _, &since in d.first_seen {
+		since = time.time_add(since, -time.Minute)
+	}
+	tick(d)
+	said(t, d, "Jobs wait for more than 1 min. Jobs that no pool can run wait for more than 1 min. ")
+	clear(&fj_fake.jobs)
+	tick(d)
+	said(t, d, "over: No job without a pool waits for more than 1 min any more. over: No job waits for more than 1 min any more. ")
+}
+
+// What OrcJo counts as a failed launch, for the notifier.
+@(test)
+test_daemon_counts_failures :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("notifywarm", 1)
+	d.shared = shared_make(d.cfg)
+	d.notifier = notifier_make({url = "https://hook.example.com/", delay = 3600})
+
+	// Warm machines that start, but whose agent never answers: that the clone works says nothing.
+	f.mute = true
+	tick(d)
+	f.uptime = 1000
+	for i in 1 ..= 3 {
+		testing.expect_value(t, d.pool_failures["lin"], i - 1)
+		tick(d)
+	}
+	testing.expect_value(t, d.pool_failures["lin"], 3)
+	said(t, d, "") // it must last
+
+	// It has lasted, but nothing tries while the pool is paused.
+	problem := &d.notifier.problems["launch/lin"]
+	problem.there = time.Hour
+	d.shared.paused["lin"] = Pause{user = "jo", at = 5}
+	tick(d)
+	tick(d)
+	said(t, d, "")
+	testing.expect_value(t, d.pool_failures["lin"], 4) // with the one that was there at the pause
+	delete_key(&d.shared.paused, "lin")
+	tick(d)
+	said(t, d, "Launches in pool lin keep failing. ")
+	testing.expect_value(t, d.pool_failures["lin"], 4) // the new one is not yet known
+
+	// Its agent answers.
+	f.mute = false
+	d.notifier.cfg.delay = 0
+	tick(d)
+	testing.expect_value(t, d.pool_failures["lin"], 0)
+	said(t, d, "over: Launches in pool lin work again. ")
+
+	// A warm machine that takes a job and then fails is a failure. One that was off is not.
+	f.fail_write = "/run/orcjo/job.json"
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, handle = "c-1", runs_on = {"linux"}, status = "waiting"})
+	quiet_tick(d)
+	testing.expect_value(t, d.pool_failures["lin"], 1)
+	f.fail_write = ""
+	quiet_tick(d) // the job is tried again
+	testing.expect_value(t, d.pool_failures["lin"], 0)
+
+	// A refill that can't make a machine counts too.
+	clear(&d.warm_backoff)
+	clear(&fj_fake.jobs)
+	d.cfg.pools[0].max = 9
+	d.cfg.pools[0].warm = 3
+	f.fail_create = true
+	quiet_tick(d)
+	testing.expect(t, d.pool_failures["lin"] > 0)
 }
 
 // A pool paused in the web interface gets no jobs and keeps no warm machines.
@@ -1188,6 +1346,7 @@ test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	d, f, _ := fake_daemon("buildfails", 0)
 	define(d, Rebuild{every = 3600})
+	d.notifier = notifier_make({url = "https://hook.example.com/"})
 	f.fail_build = true
 	{
 		context.logger = log.nil_logger()
@@ -1200,6 +1359,7 @@ test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.builds, 1)
 	testing.expect_value(t, fake_ids(f), "")
 	testing.expect(t, s.targets[0].failed == "fake: build failed" && s.targets[0].building == "" && time.diff(time.now(), s.targets[0].retry_at) > 5 * time.Minute, s.targets[0].failed)
+	said(t, d, "Pool lin has no template. The build of template lin failed (fk). ")
 	overview := render_overview(d.shared, time.now())
 	testing.expect(t, strings.contains(overview, "The last build of template lin on fk failed") && !strings.contains(overview, "Everything is working"))
 
@@ -1232,6 +1392,7 @@ test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.builds, 2)
 	testing.expect_value(t, fake_ids(f), "")
 	testing.expect(t, s.targets[0].building == "" && s.targets[0].failed == "" && time.diff(time.now(), s.targets[0].retry_at) > 30 * time.Minute)
+	said(t, d, "") // stopping a build mends nothing
 	testing.expect_value(t, len(d.shared.build_stops), 0)
 
 	// A restart is wanted: no build starts, an ask is dropped, and a build that runs gives way.

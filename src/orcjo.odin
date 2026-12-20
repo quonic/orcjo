@@ -63,7 +63,9 @@ Daemon :: struct {
 	view:          Tick_View, // what this tick saw, for shared (main thread only)
 	forgejo_ok_at: time.Time, // when Forgejo last listed the waiting jobs of every scope (main thread only)
 	history:       ^History, // what happened to jobs, for the web interface; nil if it is off
-	first_seen:    map[string]time.Time, // waiting job -> when it was first listed, for history (main thread only)
+	first_seen:    map[string]time.Time, // waiting job -> when it was first listed, for history and notifier (main thread only)
+	notifier:      ^Notifier, // tells people what needs attention; nil if it is off
+	pool_failures: map[string]int, // pool -> launches and warm machines that failed since the last one that worked (guarded by mu; keys are pool names)
 	// Template builds (builds.odin).
 	builds:          [dynamic]^Build, // the ones that run (guarded by mu)
 	build_failed:    map[string]Build_Failure, // target -> its last build, if that failed (guarded by mu; keys heap-owned)
@@ -124,6 +126,7 @@ main :: proc() {
 	config_path := "orcjo.ini"
 	env_file := ""
 	once := false
+	test_notify := false
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
@@ -135,8 +138,10 @@ main :: proc() {
 			if i < len(args) {env_file = args[i]}
 		case "--once":
 			once = true
+		case "--test-notify":
+			test_notify = true
 		case "-h", "--help":
-			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once]")
+			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --test-notify]")
 			return
 		case:
 			fmt.eprintfln("orcjo: unknown argument %q", args[i])
@@ -176,6 +181,19 @@ main :: proc() {
 		os.exit(1)
 	}
 
+	if test_notify {
+		if cfg.notify.url == "" {
+			fmt.eprintln("orcjo: the configuration has no [notify] section")
+			os.exit(1)
+		}
+		if err := notify_test(cfg.notify); err != "" {
+			fmt.eprintln("orcjo: test message not sent:", err)
+			os.exit(1)
+		}
+		fmt.println("test message sent")
+		return
+	}
+
 	d := daemon_make(cfg, once)
 	// systemd sets INVOCATION_ID, and starts OrcJo again when it ends with EXIT_RESTART.
 	d.file = Config_File{path = config_path, text = strings.clone(normal_text(string(src))), editable = config_editable(config_path), supervised = os.get_env("INVOCATION_ID", context.temp_allocator) != ""}
@@ -194,6 +212,11 @@ main :: proc() {
 	}
 	if cfg.web.enabled && !once {
 		web_start(d)
+	}
+	if cfg.notify.url != "" && !once {
+		d.notifier = notifier_make(cfg.notify)
+		notify_start(d.notifier)
+		log.infof("notifications are on (format %s)", notify_format_names[cfg.notify.format])
 	}
 	log.infof("orcjo started; polling every %ds", cfg.poll_interval)
 
@@ -276,6 +299,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.handed_out = make(map[string]time.Time)
 	d.first_seen = make(map[string]time.Time)
 	d.pool_failed = make(map[string]time.Time)
+	d.pool_failures = make(map[string]int)
 	d.build_failed = make(map[string]Build_Failure)
 	d.build_leftovers = make(map[string]bool)
 	d.remove_failed = make(map[string]time.Time)
@@ -303,6 +327,7 @@ run_tick :: proc(d: ^Daemon) {
 	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator), why = make(map[string]string, 8, context.temp_allocator), paused = paused_now(d)}
 	defer {
 		history_tick(d, &d.view)
+		notify_tick(d, &d.view)
 		publish(d, &d.view)
 		d.view = {} // its memory goes with the temp allocator
 	}
@@ -705,7 +730,13 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 		if reason == "" && !d.warm_ready[key] && o.uptime > i64(p.boot_timeout) {
 			if pr.type.agent_ping(pr, o.node, o.id) {
 				key_put(&d.warm_ready, key, true)
+				sync.guard(&d.mu)
+				count_failure(d, p.name, true)
 			} else {
+				{
+					sync.guard(&d.mu)
+					count_failure(d, p.name, false)
+				}
 				reason = fmt.tprintf("guest agent did not answer within boot_timeout (%ds)", p.boot_timeout)
 			}
 		}
@@ -848,6 +879,7 @@ refill :: proc(a: ^Refill_Args) {
 		sync.mutex_lock(&d.mu)
 		if !ok {
 			d.warm_backoff[pool.name] = time.time_add(time.now(), RETRY_BACKOFF)
+			count_failure(d, pool.name, false) // that it works is only known once its agent answers
 		}
 		d.filling[pool.name] -= 1
 		if reserved != "" {
@@ -1069,6 +1101,17 @@ start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm
 	thread.create_and_start_with_poly_data(args, launch, self_cleanup = true)
 }
 
+// count_failure counts the failures of a pool in a row, for the notifier. A machine works once its
+// guest agent has answered. The caller holds d.mu.
+@(private = "file")
+count_failure :: proc(d: ^Daemon, pool: string, ok: bool) {
+	if ok {
+		delete_key(&d.pool_failures, pool)
+	} else {
+		d.pool_failures[pool] += 1
+	}
+}
+
 // launch runs in its own thread: runner, clone (or take a warm VM), boot, mailbox. On failure it
 // undoes what it made. A warm VM that fails before it is re-tagged stays warm; one that fails
 // after is destroyed, and then the job is retried on the next tick without RETRY_BACKOFF.
@@ -1103,6 +1146,9 @@ launch :: proc(a: ^Launch_Args) {
 		sync.mutex_lock(&d.mu)
 		if machine_failed && !ok {
 			d.pool_failed[pool.name] = time.now()
+		}
+		if ok || !retry_now || stage != .Assign { // that a warm VM is off says little about the pool
+			count_failure(d, pool.name, ok)
 		}
 		if !ok && !retry_now && a.handle not_in d.backoff {
 			d.backoff[strings.clone(a.handle)] = Backoff{until = time.time_add(time.now(), RETRY_BACKOFF), err = strings.clone(err)}

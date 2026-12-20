@@ -218,6 +218,31 @@ test_config_forms :: proc(t: ^testing.T) {
 	testing.expect(t, len(list) == 1 && strings.contains(list[0], "another scope, and the 2 jobs"))
 }
 
+// The [notify] section: the form makes it, and it can be removed again.
+@(test)
+test_config_notify_form :: proc(t: ^testing.T) {
+	file := Config_File{path = "/x/orcjo.ini", editable = true, supervised = true}
+	c := Config_State{file = &file, text = TEST_INI}
+	c.m, _ = ini.load_map_from_string(TEST_INI, context.temp_allocator)
+	page, ok := form_view(c, {section = "notify"})
+	testing.expect(t, ok && strings.contains(page.live, `name="f_url_env"`) && strings.contains(page.live, "json (default)") && !strings.contains(page.live, `name="remove"`), page.live)
+	sent := make(map[string]string, context.temp_allocator)
+	sent["f_url_env"] = "NOTIFY_URL"
+	sent["f_format"] = "ntfy"
+	text, problem := form_apply(c, {section = "notify", sent = sent})
+	testing.expect(t, problem == "" && text == TEST_INI + "\n[notify]\nurl_env = NOTIFY_URL\nformat = ntfy\n", text)
+	testing.expect(t, config_needs_password(TEST_INI, text))
+
+	c.text = text
+	c.m, _ = ini.load_map_from_string(text, context.temp_allocator)
+	page, ok = form_view(c, {section = "notify"})
+	testing.expect(t, ok && strings.contains(page.live, `name="remove"`), page.live)
+	sent["remove"] = "1"
+	text, problem = form_apply(c, {section = "notify", sent = sent})
+	testing.expect(t, problem == "" && !strings.contains(text, "notify"), text)
+	testing.expect(t, config_needs_password(c.text, text))
+}
+
 // A [template.NAME] section: added and changed with a form like a pool, but not without the
 // password, and not while a build runs.
 @(test)

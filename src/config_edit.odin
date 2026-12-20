@@ -54,6 +54,16 @@ web_fields := []Config_Field {
 	{key = "metrics_token_file", title = "Metrics token: file", help = "Or the path of a file on the server that holds it."},
 }
 
+notify_fields := []Config_Field {
+	{key = "url_env", title = "Address: environment variable", help = "The name of the variable that holds the address to send to, never the address itself: who has it can send messages there."},
+	{key = "url_file", title = "Address: file", help = "Or the path of a file on the server that holds it."},
+	{key = "format", title = "Format", default = "json", options = {"json", "ntfy", "slack", "discord"}, help = "What the receiver understands. slack also suits Mattermost, Rocket.Chat and Matrix (hookshot)."},
+	{key = "token_env", title = "Token: environment variable", help = "The name of the variable that holds a token for the receiver, if it wants one."},
+	{key = "token_file", title = "Token: file", help = "Or the path of a file on the server that holds it."},
+	{key = "delay", title = "Delay", default = "120", help = "Seconds a problem must be there before a message says so, and be gone before one says that it is over."},
+	{key = "job_waits", title = "Longest wait", default = "3600", help = "Seconds a job may wait for a machine before a message says so. 0: any time."},
+}
+
 pool_fields := []Config_Field {
 	{key = "provider", title = "Provider", help = "Where its machines run."},
 	{key = "os", title = "System", default = "linux", options = {"linux", "windows"}},
@@ -93,6 +103,7 @@ config_fields :: proc(m: ini.Map, section: string) -> (fields: []Config_Field, k
 	case "orcjo": return orcjo_fields, true
 	case "forgejo": return forgejo_fields, true
 	case "web": return web_fields, true
+	case "notify": return notify_fields, true
 	}
 	if strings.has_prefix(section, "pool.") {
 		return pool_fields, true
