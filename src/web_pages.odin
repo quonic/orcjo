@@ -403,6 +403,9 @@ render_overview :: proc(s: ^Shared_Snapshot, now: time.Time) -> string {
 		if p.warm_want > 0 && p.provider_ok {
 			html(&b, `<small>{} of {} warm</small>`, p.warm, p.warm_want)
 		}
+		if p.warm_hours != "" {
+			html(&b, `<small>none warm now, only {}</small>`, p.warm_hours)
+		}
 		if p.kept > 0 {
 			html(&b, `<small>{} failed, kept</small>`, p.kept)
 		}

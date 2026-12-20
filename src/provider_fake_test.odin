@@ -1577,6 +1577,67 @@ test_daemon_keeps_failed_machines :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.machines[0].id, "m6")
 }
 
+// ---- warm_hours ----
+
+@(test)
+test_warm_hours :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	// 1 January 1970 was a Thursday.
+	at :: proc(days, hour, minute: i64) -> i64 {return days * 86400 + hour * 3600 + minute * 60}
+	h, ok := parse_warm_hours({"Mon-Fri 08:00-18:00", "sat 10:00-14:30"})
+	testing.expect(t, ok && len(h) == 2 && h[0] == {{1, 2, 3, 4, 5}, 480, 1080} && h[1] == {{6}, 600, 870})
+	testing.expect_value(t, warm_hours_text(h), "Mon-Fri 08:00-18:00, Sat 10:00-14:30")
+	testing.expect(t, !warm_hours_now(h, at(0, 7, 59), 0) && warm_hours_now(h, at(0, 8, 0), 0) && warm_hours_now(h, at(0, 17, 59), 0) && !warm_hours_now(h, at(0, 18, 0), 0))
+	testing.expect(t, !warm_hours_now(h, at(2, 9, 0), 0) && warm_hours_now(h, at(2, 14, 29), 0) && !warm_hours_now(h, at(3, 12, 0), 0))
+	// The server is 6 hours behind UTC: 13:59 UTC is 07:59 there, and Saturday 01:00 UTC is Friday.
+	testing.expect(t, !warm_hours_now(h, at(0, 13, 59), -6 * 3600) && warm_hours_now(h, at(0, 14, 0), -6 * 3600))
+	testing.expect(t, warm_hours_now({{{5}, 0, 1440}}, at(2, 1, 0), -6 * 3600))
+
+	// Into the next day, over the end of the week, and every day.
+	h, ok = parse_warm_hours({"Fri-Sun 22:00-6:00"})
+	testing.expect(t, ok && h[0] == {{5, 6, 0}, 1320, 360})
+	testing.expect_value(t, warm_hours_text(h), "Fri-Sun 22:00-06:00")
+	testing.expect(t, !warm_hours_now(h, at(1, 5, 0), 0) && warm_hours_now(h, at(1, 22, 0), 0) && warm_hours_now(h, at(4, 5, 59), 0) && !warm_hours_now(h, at(4, 22, 0), 0))
+	h, ok = parse_warm_hours({"00:00-24:00"})
+	testing.expect(t, ok && warm_hours_now(h, at(5, 0, 0), 0) && warm_hours_now(h, at(5, 23, 59), 0))
+	testing.expect_value(t, warm_hours_text(h), "00:00-24:00")
+	h, ok = parse_warm_hours({})
+	testing.expect(t, ok && warm_hours_now(h, 0, 0))
+
+	for bad in ([]string{"", "Mon", "Mon-Fri", "8-18", "08:00", "08:00-", "08:00-08:00", "24:00-06:00", "08:00-24:01", "08:60-09:00", "-8:00-18:00", "Mon- 08:00-18:00", "Mon-Fry 08:00-18:00", "Mon Tue 08:00-18:00", "Mon-Fri 08:00 - 18:00", "08:00-18:00-20:00", "+8:00-18:00", "08:00:00-18:00"}) {
+		_, ok = parse_warm_hours({bad})
+		testing.expectf(t, !ok, "%q was taken", bad)
+	}
+}
+
+@(test)
+test_daemon_warm_hours :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("warmhours", 1)
+	d.shared = shared_make(d.cfg)
+	hours :: proc(d: ^Daemon, days_on: i64) { // one day, so many from today
+		now := time.time_to_unix(time.now())
+		h := make([]Warm_Hours, 1)
+		h[0] = {{int(((now + server_offset(d, now)) / 86400 + days_on + 4) % 7)}, 0, 1440}
+		d.cfg.pools[0].warm_hours = h
+	}
+	hours(d, 0)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "warm")
+	testing.expect(t, d.shared.cur.pools[0].warm_want == 1 && d.shared.cur.pools[0].warm_hours == "")
+
+	// The hours are over: it goes, and no other comes. A job still gets a machine.
+	hours(d, 3)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "")
+	testing.expect(t, d.shared.cur.pools[0].warm_want == 0 && strings.has_suffix(d.shared.cur.pools[0].warm_hours, " 00:00-24:00"))
+	append(&fj_fake.jobs, Fj_Job{id = 20, repo_id = 5, handle = "q-0", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, fake_handles(f), "q-0")
+}
+
 // ---- max_memory ----
 
 @(private = "file")

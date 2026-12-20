@@ -32,6 +32,7 @@ Pool :: struct {
 	assign_timeout: int, // seconds a VM may wait without its runner becoming active
 	max_lifetime:   int, // seconds before a job VM is killed regardless
 	warm:           int, // VMs kept cloned, booted and waiting for a job (0 = none); counts against max
+	warm_hours:     []Warm_Hours, // when it keeps them (empty: always)
 	warm_max_age:   int, // seconds before a warm VM is replaced
 	keep_failed:    int, // seconds to keep a VM that failed at its job (0 = not at all), one at a time; counts against max
 }
@@ -312,6 +313,9 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		}
 		if !cfg.warm {
 			p.warm = 0
+		}
+		if p.warm_hours, ok = parse_warm_hours(split_list(get(m, section, "warm_hours"))); !ok {
+			return {}, fmt.tprintf("config: [%s] warm_hours: expected times such as Mon-Fri 08:00-18:00, Sat 10:00-14:00, got %q", section, get(m, section, "warm_hours"))
 		}
 		if p.warm_max_age, e = get_int(m, section, "warm_max_age", 3600); e != "" {return {}, e}
 		if p.keep_failed, e = get_int(m, section, "keep_failed", 0); e != "" {return {}, e}
