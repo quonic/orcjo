@@ -11,7 +11,7 @@ Send an email to <security@spyingwind.com>. It goes to the owner of the reposito
 
 Please include:
 
-- the commit of OrcJo you run (`git rev-parse HEAD` in the checkout you built from);
+- the version of OrcJo you run (`orcjo --version`);
 - the provider type (Proxmox, libvirt or Podman) and anything else about your setup that matters;
 - the steps that show the bug, and what someone could do with it;
 - the lines of `orcjo.ini` and of the log that matter. Take tokens, keys, passwords and the setup
@@ -20,7 +20,7 @@ Please include:
 OrcJo has one maintainer and no bug bounty. You get an answer as soon as the maintainer has read
 your report. Please keep the bug to yourself until a fix is out. If you want it, the fix names you.
 
-OrcJo has no releases yet. Fixes go to the `main` branch, and only `main` gets them.
+Fixes go to the `main` branch and into the next release. Older releases get none.
 
 A bug that is not about security goes in the issue tracker as usual. If you are not sure which
 kind it is, report it by email.
