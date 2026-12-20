@@ -11,10 +11,9 @@ if [ -n "${RELEASE:-}" ]; then
 	dir=$(mktemp -d)
 	trap 'rm -rf "$dir"' EXIT
 	for file in "$name" "$name.sha256"; do
-		# The token goes in a file of curl's, so it is not in the list of processes.
-		curl -fsSL --retry 3 -o "$dir/$file" -K - "${RELEASE_REPO:-https://git.spyingwind.com/quonic/orcjo}/releases/download/$RELEASE/$file" <<-END
-			${RELEASE_TOKEN:+header = "Authorization: token $RELEASE_TOKEN"}
-		END
+		# The token goes in through a pipe, so it is not in the list of processes.
+		if [ -n "${RELEASE_TOKEN:-}" ]; then printf 'header = "Authorization: token %s"\n' "$RELEASE_TOKEN"; fi |
+			curl -fsSL --retry 3 -o "$dir/$file" -K - "${RELEASE_REPO:-https://git.spyingwind.com/quonic/orcjo}/releases/download/$RELEASE/$file"
 	done
 	(cd "$dir" && sha256sum --quiet -c "$name.sha256")
 	install -m 0755 "$dir/$name" build/orcjo
