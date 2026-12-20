@@ -5,6 +5,7 @@
 build
 out
 dist
+.cache
 
 # Local config
 orcjo.ini

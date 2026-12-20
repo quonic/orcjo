@@ -131,6 +131,9 @@ RETRY_BACKOFF :: 60 * time.Second // after a failed launch, wait this long befor
 CACHE_TRY_TIMEOUT :: 3 // seconds to wait for the cache server before a job starts without it
 POOL_FAILED_HOLD :: 5 * time.Minute // after a failed launch, prefer other pools for this long
 
+// VERSION is set by deploy/get-orcjo.sh and deploy/build-release.sh.
+VERSION :: #config(ORCJO_VERSION, "dev")
+
 main :: proc() {
 	config_path := "orcjo.ini"
 	env_file := ""
@@ -153,7 +156,10 @@ main :: proc() {
 		case "--cache-server":
 			cache_server = true
 		case "-h", "--help":
-			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --test-notify | --cache-server]")
+			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --test-notify | --cache-server | --version]")
+			return
+		case "--version":
+			fmt.println("orcjo", VERSION)
 			return
 		case:
 			fmt.eprintfln("orcjo: unknown argument %q", args[i])
@@ -247,7 +253,7 @@ main :: proc() {
 		notify_start(d.notifier)
 		log.infof("notifications are on (format %s)", notify_format_names[cfg.notify.format])
 	}
-	log.infof("orcjo started; polling every %ds", cfg.poll_interval)
+	log.infof("orcjo %s started; polling every %ds", VERSION, cfg.poll_interval)
 
 	for {
 		start := time.now()

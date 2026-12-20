@@ -3,12 +3,12 @@
 # Usage: deploy/install-cache.sh USER@HOST CONFIG.ini ENV_FILE
 #   CONFIG.ini, with a [cache-server] section, goes to /etc/orcjo/orcjo-cache.ini.
 #   ENV_FILE (CACHE_KEY=...) goes to /etc/orcjo/orcjo-cache.env, mode 0600.
-# Builds build/orcjo first, with the compiler named in ODIN (default: odin). Needs passwordless
+# Builds build/orcjo first, with the compiler named in ODIN (default: odin), or with RELEASE=v0.1.0
+# downloads that release instead: see deploy/get-orcjo.sh. Needs passwordless
 # sudo on the host, and libcurl and SQLite there (Debian, Ubuntu: libcurl4 and libsqlite3-0).
 set -euo pipefail
 HOST=${1:?user@host} CONF=${2:?config} ENVF=${3:?env file}
-mkdir -p build
-"${ODIN:-odin}" build src -o:speed -out:build/orcjo
+"$(dirname "$0")/get-orcjo.sh"
 tmp=$(ssh "$HOST" mktemp -d)
 trap 'ssh "$HOST" rm -rf "$tmp"' EXIT
 scp -q build/orcjo deploy/orcjo-cache.service "$HOST:$tmp/"

@@ -248,6 +248,7 @@ scrape_configs:
 | `orcjo_provider_up` | `provider` | 1 if it answered in the last poll |
 | `orcjo_last_job_list_time_seconds` | | When Forgejo last listed the waiting jobs |
 | `orcjo_last_poll_time_seconds`, `orcjo_last_poll_duration_seconds` | | The last poll, whether it worked or not |
+| `orcjo_build_info` | `version` | Always 1 |
 | `orcjo_start_time_seconds` | | When OrcJo started. The counters start at 0 then |
 
 Good things to be alerted about:

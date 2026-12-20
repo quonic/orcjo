@@ -198,6 +198,8 @@ write_gauges :: proc(b: ^strings.Builder, s: ^Shared_Snapshot) {
 	}
 	gauge(b, "orcjo_start_time_seconds", "When OrcJo started, as a unix time.")
 	fmt.sbprintfln(b, "orcjo_start_time_seconds %d", time.time_to_unix(s.started))
+	gauge(b, "orcjo_build_info", "The version of OrcJo. Always 1.")
+	fmt.sbprintfln(b, `orcjo_build_info{{version="%s"}} 1`, VERSION)
 	cur := s.cur
 	if cur == nil {
 		return

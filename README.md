@@ -17,6 +17,21 @@ See [docs/research.md](docs/research.md) for the design research and spike resul
 To report a security bug, see [SECURITY.md](SECURITY.md). It also says what is yours to keep safe
 when you run OrcJo, and what is the project's.
 
+## Install
+
+A [release](https://git.spyingwind.com/quonic/orcjo/releases) has a binary for Linux on x86-64, with
+its checksum. It needs the system's libcurl and SQLite (Debian and Ubuntu: `libcurl4` and
+`libsqlite3-0`) and glibc 2.34 or newer: RHEL 9, Ubuntu 22.04, Debian 12 or later. To install or
+update OrcJo on a server over SSH, from a checkout of the same version:
+
+```sh
+RELEASE=v0.1.0 deploy/install.sh USER@HOST orcjo.ini .env
+```
+
+`orcjo --version` says which version it is, and so do the log at each start and the foot of the web
+interface's pages. The numbers follow [semantic versioning](https://semver.org/): before 1.0, a new
+minor version may need a change to `orcjo.ini`, and its release notes say so.
+
 ## Build
 
 Needs the [Odin](https://odin-lang.org/) compiler, libcurl and SQLite (Fedora: `sqlite-devel`,

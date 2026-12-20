@@ -7,12 +7,12 @@
 #   REPLACE_CONFIG=1; the host's file is then kept as orcjo.ini.old.
 #   ENV_FILE (FORGEJO_TOKEN=..., PROXMOX_TOKEN_ID=..., PROXMOX_TOKEN_SECRET=...) goes to
 #   /etc/orcjo/orcjo.env, mode 0600.
-# Builds build/orcjo first, with the compiler named in ODIN (default: odin). Needs passwordless
+# Builds build/orcjo first, with the compiler named in ODIN (default: odin), or with RELEASE=v0.1.0
+# downloads that release instead: see deploy/get-orcjo.sh. Needs passwordless
 # sudo on the host, and libcurl and SQLite there (Debian, Ubuntu: libcurl4 and libsqlite3-0).
 set -euo pipefail
 HOST=${1:?user@host} CONF=${2:?config} ENVF=${3:?env file}
-mkdir -p build
-"${ODIN:-odin}" build src -o:speed -out:build/orcjo
+"$(dirname "$0")/get-orcjo.sh"
 tmp=$(ssh "$HOST" mktemp -d)
 scp -q build/orcjo deploy/orcjo.service deploy/needrestart.conf "$HOST:$tmp/"
 scp -q "$CONF" "$HOST:$tmp/orcjo.ini"
