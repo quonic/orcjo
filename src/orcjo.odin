@@ -354,7 +354,7 @@ wait_for_launches :: proc(d: ^Daemon) {
 run_tick :: proc(d: ^Daemon) {
 	d.tick += 1
 	tp := make([]Tick_Provider, len(d.cfg.providers), context.temp_allocator)
-	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator), why = make(map[string]string, 8, context.temp_allocator), paused = paused_now(d)}
+	d.view = Tick_View{start = time.now(), providers = tp, destroyed = make(map[string]bool, 8, context.temp_allocator), why = make(map[string]string, 8, context.temp_allocator), paused = paused_now(d), warm_off = warm_off_now(d)}
 	defer {
 		history_tick(d, &d.view)
 		notify_tick(d, &d.view)
@@ -542,6 +542,9 @@ pool_now :: proc(d: ^Daemon, i: int) -> Pool {
 	p := d.cfg.pools[i]
 	if i < len(d.view.templates) {
 		p.templates = d.view.templates[i]
+	}
+	if i < len(d.view.warm_off) && d.view.warm_off[i] {
+		p.warm = 0
 	}
 	return p
 }
@@ -810,14 +813,14 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 	}
 	for pool, &list in out {
 		warm_order(list[:])
-		p, _ := pool_by_name(d.cfg.pools, pool)
+		p, _ := pool_now_by_name(d, pool)
 		if d.view.paused[pool] {
 			for len(list) > 0 {
 				destroy_warm(d, pop(&list), "the pool is paused")
 			}
 		}
 		for len(list) > p.warm {
-			destroy_warm(d, pop(&list), fmt.tprintf("above the pool's warm count (%d)", p.warm))
+			destroy_warm(d, pop(&list), fmt.tprintf("above the pool's warm count (%d)", p.warm) if p.warm > 0 || len(p.warm_hours) == 0 else "outside the pool's warm_hours")
 		}
 		in_use[pool] += len(list)
 	}

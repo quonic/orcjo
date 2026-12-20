@@ -58,6 +58,7 @@ Pool_View :: struct {
 	scope:          string,
 	max:            int,
 	warm_want:      int,
+	warm_hours:     string, // when it keeps warm machines, if that is not now
 	jobs:           int, // machines running a job
 	starting:       int, // machines being made, for a job or to keep warm
 	warm:           int, // machines ready and waiting
@@ -139,6 +140,7 @@ Tick_View :: struct {
 	repo_use:   map[Repo_Use]int, // job machines, those being made included
 	kept:       map[string]Kept, // what was kept when the tick began, by machine key
 	paused:     map[string]bool, // pools that are paused
+	warm_off:   []bool, // per pool, in the order of Config.pools: it is outside its warm_hours
 	unserved_left_out: int, // jobs no pool can run that are not in jobs
 	memory:     map[Mem_Place]i64, // what OrcJo's machines use, where max_memory is set; main loop only (memory.odin)
 	memory_wants: [dynamic][]Mem_Need, // what waits for memory, each with the places that would do
@@ -325,7 +327,8 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 				labels      = p.labels,
 				scope       = p.scope,
 				max         = p.max,
-				warm_want   = p.warm,
+				warm_want   = 0 if v.warm_off[i] else p.warm,
+				warm_hours  = strings.clone(warm_hours_text(p.warm_hours), a) if v.warm_off[i] && p.warm > 0 else "",
 				failing     = found && time.diff(failed, now) < POOL_FAILED_HOLD,
 				no_template = v.providers[p.provider].ok && i < len(v.templates) && len(v.templates[i]) == 0,
 				definitions = make([]string, len(p.named), a),

@@ -129,6 +129,10 @@ pool's (it left `templates`, or a newer one was built for the definition the poo
 the pool has more than `warm` (also after `warm` is lowered or `[orcjo] warm = off`). `--once`
 never makes warm VMs.
 
+`warm_hours = Mon-Fri 08:00-18:00, Sat 10:00-14:00` keeps them only then, by the server's clock:
+outside these hours the pool's warm VMs are destroyed, and its jobs get a new clone. Without a day the
+hours are for every day, and `Mon-Fri 22:00-06:00` ends the next morning.
+
 ## Looking at a VM that failed
 
 The job's page in the web interface shows the end of what a VM that failed at its job wrote
