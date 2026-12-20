@@ -71,6 +71,7 @@ Fake_Provider :: struct {
 	logs_read:   int,
 	removes:    int, // tries to remove a template
 	end_build_in_list: bool, // the next list lets the build go and waits for its end, after it has read the machines
+	list_lags:  bool, // the list does not show yet that a machine is a template, as Proxmox's right after a build
 	built:      int, // builds that ended
 	mem:        i64, // bytes a machine has, unless mem_of has its template
 	mem_of:     map[string]i64, // template -> bytes
@@ -97,7 +98,7 @@ fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
 	}
 	out := make([]Machine, len(f.machines), context.temp_allocator)
 	for m, i in f.machines {
-		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(f.old_tags if i == 0 && f.old_tags != "" else m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags)}
+		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(f.old_tags if i == 0 && f.old_tags != "" else m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags) && !f.list_lags}
 		out[i].mem = f.mem_of[m.template] if m.template in f.mem_of else f.mem_of[m.id]
 	}
 	if f.end_build_in_list {
@@ -2160,6 +2161,14 @@ test_daemon_builds_templates :: proc(t: ^testing.T) {
 	wait_for_builds(d)
 	testing.expect_value(t, f.builds, 1)
 	testing.expect_value(t, f.built, 1)
+	// Nor while the platform does not say yet that it is one.
+	f.list_lags = true
+	for _ in 0 ..< 3 {
+		tick(d)
+	}
+	testing.expect_value(t, f.builds, 1)
+	testing.expect_value(t, fake_ids(f), "t1")
+	f.list_lags = false
 	tick(d)
 	s = d.shared.cur
 	testing.expect(t, s.targets[0].building == "" && s.targets[0].template == "t1" && s.targets[0].failed == "")
