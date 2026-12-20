@@ -40,6 +40,7 @@ Daemon :: struct {
 	launching: map[string]Launch, // job handle -> in-flight launch (keys heap-owned)
 	backoff:   map[string]time.Time, // job handle -> no new launch before this time (guarded by mu; keys heap-owned)
 	idle_since: map[string]time.Time, // job VM key -> when its runner was first seen idle with its job gone (main thread only)
+	gone_since: map[string]time.Time, // job VM key -> when its runner was first seen to be gone (main thread only)
 	repo_names: map[i64]string, // repository ID -> "owner/name" (main thread only; values heap-owned)
 	clone_mu:  sync.Mutex, // serializes new_id + create (new_id is not a reservation)
 	tick:      int,
@@ -260,6 +261,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.launching = make(map[string]Launch)
 	d.backoff = make(map[string]time.Time)
 	d.idle_since = make(map[string]time.Time)
+	d.gone_since = make(map[string]time.Time)
 	d.repo_names = make(map[i64]string)
 	d.filling = make(map[string]int)
 	d.filling_vms = make(map[string]bool)
@@ -427,6 +429,7 @@ run_tick :: proc(d: ^Daemon) {
 			}
 		}
 		forget_gone(&d.idle_since, live)
+		forget_gone(&d.gone_since, live)
 		forget_gone(&d.warm_ready, live)
 		gone := make([dynamic]string, 0, 4, context.temp_allocator)
 		for k, t in d.handed_out {
@@ -556,16 +559,18 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 			f.runner_found = found
 			f.runner_status = r.status
 			if found && r.status == "idle" && f.jobs_known && !f.job_waiting {
-				now := time.now()
-				since, seen := d.idle_since[key]
-				if !seen {
-					key_put(&d.idle_since, key, now)
-					since = now
-				}
-				f.idle_for = time.diff(since, now)
+				f.idle_for = seen_for(&d.idle_since, key)
 				f.job_status = job_status(d, o)
 			} else {
 				key_drop(&d.idle_since, key)
+			}
+			if !found {
+				f.gone_for = seen_for(&d.gone_since, key)
+				if f.gone_for >= GONE_GRACE && f.uptime > i64(p.assign_timeout) {
+					f.job_status = job_status(d, o)
+				}
+			} else {
+				key_drop(&d.gone_since, key)
 			}
 		}
 		kind, reason = stuck_reason(p^, f)
@@ -578,12 +583,24 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
 	d.view.destroyed[key] = true
 	key_drop(&d.idle_since, key)
+	key_drop(&d.gone_since, key)
 	if o.runner_id != 0 {
 		if err := fj_delete_runner(d.fj, scope, o.runner_id); err != "" {
 			log.warnf("deleting runner %d: %s", o.runner_id, err)
 		}
 	}
 	return true
+}
+
+// seen_for returns how long key has been in m, and puts it there if it is not.
+@(private = "file")
+seen_for :: proc(m: ^map[string]time.Time, key: string) -> time.Duration {
+	now := time.now()
+	if since, seen := m[key]; seen {
+		return time.diff(since, now)
+	}
+	key_put(m, key, now)
+	return 0
 }
 
 // job_status asks Forgejo for the status of a job VM's job, or "" if that can't be known (a VM

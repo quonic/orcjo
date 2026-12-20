@@ -412,6 +412,31 @@ test_daemon_keeps_running_job :: proc(t: ^testing.T) {
 	wait_for_launches(d)
 }
 
+// Forgejo deletes the runner as soon as its job ends. The machine then gets time to power off, also
+// past assign_timeout.
+@(test)
+test_daemon_lets_finished_machine_power_off :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("poweroff", 0)
+	d.cfg.pools[0].assign_timeout = 0 // the fake's machines are 1 second old
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	clear(&fj_fake.jobs)
+	clear(&fj_fake.runners)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(f.machines), 1)
+	testing.expect_value(t, len(d.gone_since), 1)
+
+	// It hangs in its shutdown.
+	for _, &since in d.gone_since {
+		since = time.time_add(since, -GONE_GRACE)
+	}
+	tick(d)
+	testing.expect_value(t, len(f.machines), 0)
+	testing.expect_value(t, len(d.gone_since), 0)
+}
+
 @(test)
 test_daemon_warm_handout :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()

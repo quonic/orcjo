@@ -476,7 +476,11 @@ test_stuck_reason :: proc(t: ^testing.T) {
 	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "offline"}, .Offline, "offline")
 	// Job done, ephemeral runner removed, VM about to power off.
 	keep(t, p, {uptime = 120, jobs_known = true, runner_checked = true, runner_found = false})
-	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = false}, .Runner_Gone, "runner gone")
+	keep(t, p, {uptime = 5000, jobs_known = true, runner_checked = true, runner_found = false, gone_for = 10 * time.Second})
+	keep(t, p, {uptime = 120, jobs_known = true, runner_checked = true, runner_found = false, gone_for = GONE_GRACE})
+	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = false, gone_for = GONE_GRACE}, .Runner_Gone, "runner gone")
+	// It hangs in its shutdown: the job ended as it should all the same.
+	reap(t, p, {uptime = 601, jobs_known = true, runner_checked = true, runner_found = false, gone_for = GONE_GRACE, job_status = "success"}, .Finished, "did not power off")
 	reap(t, p, {uptime = 10801, jobs_known = true, runner_checked = true, runner_found = true, runner_status = "active"}, .Max_Lifetime, "max_lifetime")
 }
 
