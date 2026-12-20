@@ -274,6 +274,14 @@ test_pick_template :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(ns), 1)
 	tpl, ok = pick_template(single, ns)
 	testing.expect(t, ok && tpl.id == "ubuntu")
+	// Its memory is not known. A second job in the same poll goes there too.
+	reserve_template_mem(ns, tpl, {{id = "ubuntu", mem = 4 << 30, template = true}})
+	tpl, ok = pick_template(single, ns)
+	testing.expect(t, ok && tpl.id == "ubuntu")
+	// Of nodes that are all too full, the least full one.
+	full := []Node{{name = "pve1", online = true, mem = 80, maxmem = 64}, {name = "pve3", online = true, mem = 70, maxmem = 64}}
+	tpl, ok = pick_template(pool, full)
+	testing.expect(t, ok && tpl.node == "pve3")
 }
 
 @(test)
