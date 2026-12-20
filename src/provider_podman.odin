@@ -55,6 +55,7 @@ podman_provider := Provider_Type {
 	remove_template = pod_remove_image,
 	mark_template   = pod_mark_image,
 	check_template  = pod_check_template,
+	forget          = proc(p: ^Provider) {host_socket_forget(&(^Podman)(p.data).socket)},
 }
 
 POD_LABEL_TAGS :: "orcjo.tags"

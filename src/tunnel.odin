@@ -91,6 +91,14 @@ host_socket_path :: proc(hs: ^Host_Socket) -> (path: string, err: string) {
 	return tunnel_socket(&hs.tunnel)
 }
 
+// host_socket_forget takes away what a tunnel keeps on the disk, when OrcJo is about to end. ssh ends
+// with OrcJo by itself.
+host_socket_forget :: proc(hs: ^Host_Socket) {
+	if hs.tunnel.dir != "" {
+		_ = os.remove_all(hs.tunnel.dir)
+	}
+}
+
 @(private = "file")
 tunnel_path :: proc(t: ^Ssh_Tunnel, name: string) -> string {
 	return fmt.tprintf("%s/%s", t.dir, name)

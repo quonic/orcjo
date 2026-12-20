@@ -587,7 +587,14 @@ pve_check :: proc(p: ^Provider, defs: []Definition, c: ^Checks) {
 		return
 	}
 	good := pve_check_rights(p, c, .Failed, pool, "which every job needs", ..PVE_JOB_RIGHTS[:])
-	good &= pve_check_rights(p, c, .Failed, "/nodes", "to choose the node with the most free memory", "Sys.Audit")
+	nodes, nerr := pve_nodes(pp.api)
+	if nerr != "" {
+		check_note(c, .Failed, what, "the nodes can't be listed: %s", nerr)
+		good = false
+	}
+	for n in nodes {
+		good &= pve_check_rights(p, c, .Failed, fmt.tprintf("/nodes/%s", n.node), "to choose the node with the most free memory", "Sys.Audit")
+	}
 	if len(defs) == 0 {
 		good &= pve_check_rights(p, c, .Warning, pool, "to read what a machine that failed wrote last", "VM.GuestAgent.Unrestricted")
 	}
@@ -702,7 +709,8 @@ pve_check_template :: proc(p: ^Provider, t: Template, listed: bool, c: ^Checks) 
 	seen := make(map[string]bool, 4, context.temp_allocator)
 	for key, value in config {
 		text := value.(json.String) or_continue
-		if pve_is_disk(key) {
+		// A clone gets a cloud-init drive of its own, but shares the image in a CD drive.
+		if pve_is_disk(key) && (!strings.contains(text, "media=cdrom") || strings.contains(text, "cloudinit")) {
 			storage, colon, _ := strings.partition(text, ":")
 			if path := fmt.tprintf("/storage/%s", storage); colon != "" && !seen[path] {
 				seen[path] = true

@@ -491,6 +491,8 @@ test_pve_windows_build_fails :: proc(t: ^testing.T) {
 	_, err = pve_build(&p, &b)
 	testing.expect(t, strings.contains(err, "the Windows installer did not start in 3 tries"), err)
 	testing.expect(t, presses() == 3 * WIN_KEY_PRESSES && wf.resets == 2)
+	looks := strings.count(strings.join(wf.calls[:], "\n", context.temp_allocator), "GET nodes/pve3/qemu/9301/status/current")
+	testing.expect(t, looks >= (1 + 2 + 3) * WIN_BOOT_CHECKS, "a later try allows more time")
 	win_call(t, "DELETE nodes/pve3/qemu/9301?")
 
 	// Where nobody says what is written, the build goes on as if all were well.

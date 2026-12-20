@@ -4,6 +4,7 @@ package orcjo
 // finds out. It changes nothing, so it can run beside a working OrcJo.
 
 import "core:fmt"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 
@@ -132,7 +133,17 @@ check_forgejo :: proc(c: ^Checks, cfg: ^Config, fj: Forgejo) {
 	}
 	// To tell a job's repository: for `repos`, the history, and the links on the pages.
 	if status, err = fj_call(fj, "GET", "repos/search?limit=1", cast(^int)nil); err != "" {
-		check_note(c, .Failed, "Forgejo, repositories", "they can't be read: %s. The token needs read:repository", err)
+		listed := false
+		for pool in cfg.pools {
+			listed |= len(pool.repos) > 0
+		}
+		lost := "The results and run times of jobs stay unknown"
+		if listed {
+			lost = "Pools with a `repos` list take no jobs"
+		} else if cfg.cache.url != "" {
+			lost = "The results and run times of jobs stay unknown, and jobs run without the cache"
+		}
+		check_note(c, .Failed if listed else .Warning, "Forgejo, repositories", "they can't be read: %s. %s. The token needs read:repository", err, lost)
 	} else {
 		check_note(c, .Ok, "Forgejo, repositories", "the token can read them")
 	}
@@ -200,14 +211,6 @@ check_pool :: proc(c: ^Checks, cfg: ^Config, pool: Pool, machines: []Machine, no
 		for m in machines { // on libvirt, a domain without OrcJo's tags may be a template too
 			listed |= m.id == t.id && m.node == t.node && (m.template || pr.type.nodes == nil)
 		}
-		if pr.type.check_template != nil {
-			listed = pr.type.check_template(pr, t, listed, c)
-		} else if !listed {
-			check_note(c, .Failed, what, "there is no template %s. Build it, or change `templates`", name)
-		}
-		if !listed {
-			continue
-		}
 		if pr.type.nodes != nil {
 			online := false
 			for n in nodes {
@@ -218,15 +221,23 @@ check_pool :: proc(c: ^Checks, cfg: ^Config, pool: Pool, machines: []Machine, no
 				continue
 			}
 		}
-		append(&places, name)
+		if pr.type.check_template != nil {
+			listed = pr.type.check_template(pr, t, listed, c)
+		} else if !listed {
+			check_note(c, .Failed, what, "there is no template %s. Build it, or change `templates`", name)
+		}
+		if listed {
+			append(&places, name)
+		}
 	}
 	for ref in pool.named {
 		if _, _, found := check_newest(machines, ref); !found {
 			planned := false
 			for def in cfg.definitions {
-				planned |= def.name == ref.name && def.rebuild != {}
+				planned |= def.name == ref.name && def.rebuild != {} && slice.contains(def.providers, pool.provider) && (ref.node == "" || slice.contains(def.nodes, ref.node))
 			}
-			check_note(c, .Warning if planned else .Failed, what, "no template is built for @%s%s%s", ref.name, on_node(ref.node), " yet. OrcJo builds it once it runs" if planned else ". Build it on the Templates page or with the scripts in templates/")
+			// With another template the pool runs all the same.
+			check_note(c, .Warning if planned || len(places) > 0 else .Failed, what, "no template is built for @%s%s%s", ref.name, on_node(ref.node), " yet. OrcJo builds it once it runs" if planned else ". Build it on the Templates page or with the scripts in templates/")
 		}
 	}
 	if len(places) > 0 {

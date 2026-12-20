@@ -148,6 +148,8 @@ Provider_Type :: struct {
 	// check_template says whether machines can be made from a template, and notes why not. listed:
 	// list has it. Without it, a template is good if it is listed.
 	check_template:  proc(p: ^Provider, t: Template, listed: bool, c: ^Checks) -> bool,
+	// forget removes the files that the provider keeps on OrcJo's own disk, once the check is done.
+	forget:          proc(p: ^Provider),
 }
 
 // provider_types: every provider type OrcJo knows. Add new ones here.
