@@ -180,13 +180,13 @@ fake_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	f := fake_of(p)
 	sync.mutex_lock(&f.mu)
 	f.next += 1
-	f.builds += 1
 	id = fmt.tprintf("t%d", f.next)
 	fail := f.fail_build
 	sync.mutex_unlock(&f.mu)
 	build_machine(b, id)
 	sync.mutex_lock(&f.mu)
 	append(&f.machines, Fake_Machine{id = strings.clone(id), tags = strings.clone(build_tags(b.def.name)), status = strings.clone("running")})
+	f.builds += 1 // with its machine, so that a test that waits for the one finds the other
 	sync.mutex_unlock(&f.mu)
 	build_log(b, "fake build of %s", b.def.name)
 	build_output(b, "output <b>\n")
