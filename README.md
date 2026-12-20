@@ -134,6 +134,8 @@ its console, or run commands in it through its guest agent (`qm guest exec` on t
 `virsh qemu-agent-command` on a libvirt host). A VM counts as failed if its launch failed once it ran, if its runner never took
 the job or went away, or if it switched itself off before its job began.
 
+`--once` keeps none, and taking `keep_failed` out of a pool removes what it keeps.
+
 OrcJo deletes the VM's runner first, so the VM takes no job any more, and the job gets another VM. A
 pool keeps one VM at a time, and never past `max_lifetime`. The VM counts against `max`, which must be
 2 or more. It goes by itself when its time is over; the Machines page can remove it earlier. Podman
