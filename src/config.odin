@@ -81,6 +81,7 @@ Config :: struct {
 	pools:          []Pool, // sorted by name
 	definitions:    []Definition, // sorted by name
 	web:            Web_Config,
+	notify:         Notify_Config,
 }
 
 // Web_Config: the [web] section. Without `listen` there is no web interface.
@@ -146,6 +147,30 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		}
 	} else if "web" in m {
 		return {}, "config: [web] listen is required"
+	}
+
+	if "notify" in m {
+		if cfg.notify.url, e = secret(m, "notify", "url", getenv); e != "" {return {}, e}
+		if !strings.has_prefix(cfg.notify.url, "https://") && !strings.has_prefix(cfg.notify.url, "http://") {
+			return {}, "config: [notify] the address must start with https:// or http://" // without it: it is a secret
+		}
+		cfg.notify.url = strings.clone(cfg.notify.url)
+		if get(m, "notify", "token_env") != "" || get(m, "notify", "token_file") != "" {
+			if cfg.notify.token, e = secret(m, "notify", "token", getenv); e != "" {return {}, e}
+			cfg.notify.token = strings.clone(cfg.notify.token)
+		}
+		known := false
+		for name, f in notify_format_names {
+			if name == get(m, "notify", "format", "json") {
+				cfg.notify.format, known = f, true
+			}
+		}
+		if !known {
+			return {}, "config: [notify] format must be json, ntfy, slack or discord"
+		}
+		if cfg.notify.delay, e = get_int(m, "notify", "delay", 120); e != "" {return {}, e}
+		if cfg.notify.job_waits, e = get_int(m, "notify", "job_waits", 3600); e != "" {return {}, e}
+		cfg.notify.link = cfg.web.url
 	}
 
 	if "proxmox" in m {

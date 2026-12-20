@@ -683,6 +683,68 @@ test_daemon_says_why_jobs_wait :: proc(t: ^testing.T) {
 	says(t, d, 3, .Waiting, "lin: provider fk does not answer; more: the pool is paused")
 }
 
+// What the notifier is told, tick by tick, and what the messages must not have in them.
+@(test)
+test_daemon_notifies :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("notify", 0)
+	d.notifier = notifier_make({url = "https://hook.example.com/", delay = 0, job_waits = 60}) // no thread: the messages stay in the queue
+	said :: proc(t: ^testing.T, d: ^Daemon, want: string, loc := #caller_location) {
+		out := strings.builder_make(context.temp_allocator)
+		for m in d.notifier.queue {
+			for bad in ([]string{"fake:", "quonic", "mallory", "secret job"}) {
+				testing.expectf(t, !strings.contains(m.title, bad) && !strings.contains(m.text, bad), "%q in %v", bad, m, loc = loc)
+			}
+			fmt.sbprintf(&out, "%s%s. ", "over: " if m.over else "", m.title)
+		}
+		clear(&d.notifier.queue)
+		testing.expect_value(t, strings.to_string(out), want, loc = loc)
+	}
+	tick(d)
+	said(t, d, "")
+
+	quiet_tick :: proc(d: ^Daemon) { // the test runner counts a logged error as a failure
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	f.fail_list = true
+	quiet_tick(d)
+	quiet_tick(d)
+	said(t, d, "Provider fk does not answer. ")
+	f.fail_list = false
+	tick(d)
+	said(t, d, "over: Provider fk answers again. ")
+
+	// Three launches in a row fail; then one works.
+	f.fail_create = true
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, name = "secret job", handle = "n-1", runs_on = {"linux"}, status = "waiting"})
+	for i in 1 ..= 4 {
+		quiet_tick(d)
+		key_drop(&d.backoff, "n-1")
+		testing.expect_value(t, d.pool_failures["lin"], i)
+	}
+	said(t, d, "Machines of pool lin fail to start. ")
+	f.fail_create = false
+	tick(d)
+	tick(d)
+	said(t, d, "over: Machines of pool lin start again. ")
+
+	// Jobs that wait too long. The one with a machine on its way is not one of them.
+	d.cfg.pools[0].max = 1
+	append(&fj_fake.jobs, Fj_Job{id = 2, repo_id = 6, name = "secret job", handle = "n-2", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 3, repo_id = 6, name = "secret job", handle = "n-3", runs_on = {"gpu"}, status = "waiting"})
+	tick(d)
+	said(t, d, "")
+	for _, &since in d.first_seen {
+		since = time.time_add(since, -time.Minute)
+	}
+	tick(d)
+	said(t, d, "Jobs wait for more than 1 min. Jobs that no pool can run wait for more than 1 min. ")
+	clear(&fj_fake.jobs)
+	tick(d)
+	said(t, d, "over: No job without a pool waits for more than 1 min any more. over: No job waits for more than 1 min any more. ")
+}
+
 // A pool paused in the web interface gets no jobs and keeps no warm machines.
 @(test)
 test_daemon_paused_pool :: proc(t: ^testing.T) {

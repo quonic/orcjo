@@ -166,6 +166,9 @@ sudo systemctl daemon-reload && sudo systemctl restart orcjo
 
 ## Monitoring
 
+To get a message when something needs attention, without a monitoring system, see
+[notifications.md](notifications.md).
+
 `/metrics` has OrcJo's numbers in Prometheus' text format. Signed-in users can open it in the
 browser. For Prometheus, make a token and name it in the `[web]` section:
 

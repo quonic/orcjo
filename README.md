@@ -69,6 +69,12 @@ configuration there too, pause pools, remove machines, and build templates, whic
 do on a schedule.
 [docs/web.md](docs/web.md) explains how to set it up.
 
+## Notifications
+
+With a `[notify]` section in the config, OrcJo sends a message through a webhook (ntfy, Slack,
+Mattermost, Matrix, Discord or plain JSON) when something needs attention, such as a provider that
+does not answer. See [docs/notifications.md](docs/notifications.md).
+
 ## How OrcJo tracks VMs
 
 OrcJo needs no database to find its jobs and VMs (the web interface has one, for its accounts and
