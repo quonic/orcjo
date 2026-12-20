@@ -75,6 +75,13 @@ With a `[notify]` section in the config, OrcJo sends a message through a webhook
 Mattermost, Matrix, Discord or plain JSON) when something needs attention, such as a provider that
 does not answer. See [docs/notifications.md](docs/notifications.md).
 
+## Job cache
+
+Job machines live for one job, so what `actions/cache` saves would be lost with them. With a
+`[cache]` section in the config it goes to a cache server: the same program, run with
+`--cache-server` on a machine with disk space. [docs/cache.md](docs/cache.md) explains how to set it
+up, and what keeps the repositories apart.
+
 ## How OrcJo tracks VMs
 
 OrcJo needs no database to find its jobs and VMs (the web interface has one, for its accounts and

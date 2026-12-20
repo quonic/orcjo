@@ -1,0 +1,26 @@
+# OrcJo's cache server as a systemd service (docs/cache.md). deploy/install-cache.sh installs it.
+[Unit]
+Description=OrcJo cache server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/orcjo -c /etc/orcjo/orcjo-cache.ini --cache-server
+EnvironmentFile=/etc/orcjo/orcjo-cache.env
+Restart=on-failure
+RestartSec=3s
+DynamicUser=yes
+# /var/lib/orcjo-cache: the entries, and the database that says what they are.
+StateDirectory=orcjo-cache
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

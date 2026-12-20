@@ -2,7 +2,8 @@
 # OrcJo mailbox bootstrap, container edition: the container's entrypoint. The protocol is the one
 # in templates/linux/cloud-config.yml. OrcJo writes:
 #   /run/orcjo/token     the ephemeral runner's token (first)
-#   /run/orcjo/job.json  {"url","uuid","label","labels":[...],"handle"} (last: the trigger)
+#   /run/orcjo/job.json  {"url","uuid","label","labels":[...],"handle","cache_url"} (last: the
+#                        trigger); cache_url is optional
 # When this script ends the container stops, and OrcJo removes stopped job containers.
 set -uo pipefail
 MB=/run/orcjo
@@ -18,14 +19,20 @@ if [[ -z $url || -z $uuid || ! $handle =~ ^[A-Za-z0-9-]+$ || ${#labels[@]} -eq 0
 	echo "job.json is incomplete" >&2
 	exit 1
 fi
+cache=$(jq -r '.cache_url // empty' "$MB/job.json")
 args=()
 for l in "${labels[@]}"; do args+=(--label "$l:host"); done
 install -d -o runner -g runner -m 0700 /home/runner/.orcjo
 install -o runner -g runner -m 0600 "$MB/token" /home/runner/.orcjo/token
 rm -f "$MB/token"
+# The job's own address at OrcJo's cache server. The runner's own cache would end with the container.
+config=/home/runner/.orcjo/config.yml
+: >"$config"
+ok='^https?://[][A-Za-z0-9.:/_-]+$'
+[[ $cache =~ $ok ]] && printf 'cache:\n  enabled: false\nrunner:\n  envs:\n    ACTIONS_CACHE_URL: "%s"\n' "$cache" >"$config"
 echo "job $handle labels ${labels[*]}: starting forgejo-runner one-job"
 cd /home/runner/work || exit 1
 export HOME=/home/runner USER=runner LOGNAME=runner
-runuser -u runner -- /usr/local/bin/forgejo-runner one-job --url "$url" --uuid "$uuid" \
+runuser -u runner -- /usr/local/bin/forgejo-runner --config "$config" one-job --url "$url" --uuid "$uuid" \
 	--token-url file:/home/runner/.orcjo/token "${args[@]}" --handle "$handle" --wait
 echo "forgejo-runner exited with $?"

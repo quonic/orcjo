@@ -143,8 +143,9 @@ migrations := [?]cstring {
 	CREATE INDEX builds_started ON builds(started);`,
 }
 
-// db_open opens (or makes) the database and brings its schema up to date.
-db_open :: proc(path: string) -> (db: Db, err: string) {
+// db_open opens (or makes) the database and brings its schema up to date: the web interface's, or
+// another one, whose changes follow the same rule.
+db_open :: proc(path: string, schema: []cstring = nil) -> (db: Db, err: string) {
 	if path != ":memory:" && !os.exists(path) {
 		// Make the file first, so only its owner can read it; SQLite gives its side files (-wal,
 		// -shm) the same mode.
@@ -169,10 +170,11 @@ db_open :: proc(path: string) -> (db: Db, err: string) {
 	if version, err = db_int(db, "PRAGMA user_version"); err != "" {
 		return
 	}
-	if version > len(migrations) {
-		return db, fmt.tprintf("%s was made by a newer OrcJo (schema %d, this one knows %d)", path, version, len(migrations))
+	schema := schema if schema != nil else migrations[:]
+	if int(version) > len(schema) {
+		return db, fmt.tprintf("%s was made by a newer OrcJo (schema %d, this one knows %d)", path, version, len(schema))
 	}
-	for m, i in migrations[version:] {
+	for m, i in schema[version:] {
 		sql := fmt.ctprintf("BEGIN IMMEDIATE; %s PRAGMA user_version = %d; COMMIT;", m, int(version) + i + 1)
 		if err = db_exec(db, sql); err != "" {
 			return db, fmt.tprintf("%s: updating the schema: %s", path, err)

@@ -64,6 +64,12 @@ notify_fields := []Config_Field {
 	{key = "job_waits", title = "Longest wait", default = "3600", help = "Seconds a job may wait for a machine before a message says so. 0: any time."},
 }
 
+cache_fields := []Config_Field {
+	{key = "url", title = "Address", required = true, help = "Of the cache server, as the job machines reach it. Such as http://cache.example.com:8090"},
+	{key = "key_env", title = "Key: environment variable", help = "The name of the variable that holds the key OrcJo shares with the cache server, never the key itself."},
+	{key = "key_file", title = "Key: file", help = "Or the path of a file on the server that holds it."},
+}
+
 pool_fields := []Config_Field {
 	{key = "provider", title = "Provider", help = "Where its machines run."},
 	{key = "os", title = "System", default = "linux", options = {"linux", "windows"}},
@@ -104,6 +110,7 @@ config_fields :: proc(m: ini.Map, section: string) -> (fields: []Config_Field, k
 	case "forgejo": return forgejo_fields, true
 	case "web": return web_fields, true
 	case "notify": return notify_fields, true
+	case "cache": return cache_fields, true
 	}
 	if strings.has_prefix(section, "pool.") {
 		return pool_fields, true
@@ -117,6 +124,12 @@ config_fields :: proc(m: ini.Map, section: string) -> (fields: []Config_Field, k
 		}
 	}
 	return nil, false
+}
+
+// section_optional: a section without a name of its own that may be left out, for what it sets to be
+// off or at its default.
+section_optional :: proc(section: string) -> bool {
+	return section == "orcjo" || section == "notify" || section == "cache"
 }
 
 // ---- the file's lines ----

@@ -1,7 +1,7 @@
 package orcjo
 
-// The web interface's HTTP side: the server, its routes, sign-in and request checks. This is the
-// only file that uses core:http/server. The pages themselves are in web_pages.odin, accounts and
+// The web interface's HTTP side: the server, its routes, sign-in and request checks. Only
+// this file and cache_server.odin use core:http/server. The pages themselves are in web_pages.odin, accounts and
 // sessions in auth.odin, and what the pages show comes from snapshot.odin.
 //
 // One thread runs the server and every handler, so handlers need no locks among themselves. It has

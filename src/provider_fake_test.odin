@@ -224,6 +224,8 @@ Fj_Fake :: struct {
 	next:    i64,
 	deleted: [dynamic]i64,
 	down:    bool, // it answers HTTP 503
+	run:     Fj_Run, // every run of quonic/trusted
+	cache:   int, // how the cache server at http://cache.HOST answers; 0: not at all
 	done:    map[i64]Fj_Job, // jobs by ID, as repos/quonic/trusted/actions/jobs/ID has them
 }
 
@@ -241,11 +243,14 @@ fj_fake_reply :: proc(status: int, v: any) -> (Http_Response, string) {
 @(private = "file")
 fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 	_, _, rest := strings.partition(req.url, "://")
-	host, _, _ := strings.partition(rest, "/")
+	host, _, _ := strings.partition(strings.trim_prefix(rest, "cache."), "/")
 	sync.mutex_lock(&fj_fakes_mu)
 	fj_fake := fj_fakes[host]
 	sync.mutex_unlock(&fj_fakes_mu)
 	sync.guard(&fj_fake.mu)
+	if strings.has_prefix(req.url, "http://cache.") {
+		return {status = fj_fake.cache, sent = true}, "" if fj_fake.cache != 0 else "cache: Connection refused"
+	}
 	if fj_fake.down {
 		return {status = 503, sent = true}, ""
 	}
@@ -262,6 +267,9 @@ fj_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 			return fj_fake_reply(200, job)
 		}
 		return {status = 404, sent = true}, ""
+	}
+	if strings.contains(req.url, "/repos/quonic/trusted/actions/runs/") {
+		return fj_fake_reply(200, fj_fake.run)
 	}
 	_, _, path := strings.partition(req.url, "/api/v1/admin/actions/runners")
 	switch {
@@ -1584,4 +1592,57 @@ test_daemon_writes_builds :: proc(t: ^testing.T) {
 	testing.expect_value(t, history_prune(d.history.db, time.time_to_unix(time.now()) + 10), "")
 	list, _ = builds_recent(d.history.db, 10)
 	testing.expect_value(t, len(list), 0)
+}
+
+// Each job gets an address of its own at the cache server, or none if anything is unclear.
+@(test)
+test_daemon_gives_cache_address :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("joba", 0)
+	KEY :: "0123456789abcdef0123456789abcdef"
+	d.cfg.pools[0].max = 20
+	// address runs one job, and returns what its job.json has.
+	address :: proc(t: ^testing.T, d: ^Daemon, f: ^Fake_Provider, fj_fake: ^Fj_Fake, id, repo: i64) -> string {
+		clear(&fj_fake.jobs)
+		append(&fj_fake.jobs, Fj_Job{id = id, run_id = 9, repo_id = repo, handle = fmt.aprintf("k-%d", id), runs_on = d.cfg.pools[0].labels, status = "waiting"})
+		n := len(f.machines)
+		{
+			context.logger = log.nil_logger()
+			tick(d)
+		}
+		testing.expect_value(t, len(f.machines), n + 1)
+		m: Job_Message
+		testing.expect(t, json.unmarshal_string(f.machines[n].files["/run/orcjo/job.json"], &m, allocator = context.temp_allocator) == nil)
+		return m.cache_url
+	}
+	fj_fake.run = {"push", "main", false}
+	fj_fake.cache = 200
+	testing.expect_value(t, address(t, d, f, fj_fake, 1, 5), "") // there is no [cache]
+	testing.expect(t, !strings.contains(f.machines[0].files["/run/orcjo/job.json"], "cache_url"))
+
+	d.cfg.cache = {url = "http://cache.joba", key = KEY}
+	now := time.time_to_unix(time.now())
+	read :: proc(t: ^testing.T, url: string, now: i64, loc := #caller_location) -> Cache_Pass {
+		testing.expect(t, strings.has_prefix(url, "http://cache.joba/") && strings.has_suffix(url, "/") && cache_url_valid(url), url, loc = loc)
+		p, ok := cache_pass_read(strings.trim_suffix(strings.trim_prefix(url, "http://cache.joba/"), "/"), KEY, now)
+		testing.expect(t, ok, url, loc = loc)
+		return p
+	}
+	p := read(t, address(t, d, f, fj_fake, 2, 5), now)
+	testing.expect(t, p.repo == 5 && p.pr == 0 && p.expires >= now + 3600 + 600 && p.expires < now + 3600 + 660)
+	fj_fake.run = {"pull_request", "#12", true}
+	p = read(t, address(t, d, f, fj_fake, 3, 5), now)
+	testing.expect(t, p.repo == 5 && p.pr == 12)
+
+	// The job still runs if it can't have one.
+	fj_fake.run = {"pull_request", "main", true}
+	testing.expect_value(t, address(t, d, f, fj_fake, 4, 5), "")
+	fj_fake.run = {"push", "main", false}
+	fj_fake.cache = 0
+	testing.expect_value(t, address(t, d, f, fj_fake, 5, 5), "")
+	fj_fake.cache = 502
+	testing.expect_value(t, address(t, d, f, fj_fake, 6, 5), "")
+	fj_fake.cache = 200
+	testing.expect_value(t, address(t, d, f, fj_fake, 7, 99), "") // a repository that can't be looked up
+	read(t, address(t, d, f, fj_fake, 8, 5), now)
 }

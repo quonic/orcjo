@@ -3,7 +3,8 @@
 #
 # It waits for OrcJo to deliver, through the QEMU guest agent (agent/file-write):
 #   C:\orcjo\token      the ephemeral runner's token (written first)
-#   C:\orcjo\job.json   {"url", "uuid", "label", "labels": [...], "handle"} (written last: the trigger)
+#   C:\orcjo\job.json   {"url", "uuid", "label", "labels": [...], "handle", "cache_url"} (written
+#                      last: the trigger); cache_url is optional
 # then runs `forgejo-runner one-job` for exactly that job attempt and powers the VM off. OrcJo
 # sees the VM stop and destroys it. The template itself idles here forever, which is harmless.
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,10 @@ Say "job handle $($job.handle) labels $($labels -join ', ')"
 # One YAML entry per label, single-quoted (a quote inside is doubled).
 $labelYaml = ($labels | ForEach-Object { "    - '" + ($_ -replace "'", "''") + ":host'" }) -join "`n"
 
+# The job's own address at OrcJo's cache server.
+$envs = ''
+if ($job.cache_url -match '^https?://[A-Za-z0-9.:/_\[\]-]+$') { $envs = "  envs:`n    ACTIONS_CACHE_URL: `"$($job.cache_url)`"" }
+
 # The runner config: host mode in this session, work under C:\runner (excluded from Defender by
 # runepad's provision.ps1). --handle and --wait can only be given on the command line.
 $config = @"
@@ -50,6 +55,7 @@ runner:
   fetch_interval: 2s
   labels:
 $labelYaml
+$envs
 cache:
   enabled: false
 host:

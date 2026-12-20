@@ -432,10 +432,11 @@ Job_Message :: struct {
 	label:  string, // first runs-on label (what the Windows bootstrap reads)
 	labels: []string, // every runs-on label
 	handle: string,
+	cache_url: string `json:"cache_url,omitempty"`, // the job's own address at the cache server (cache.odin)
 }
 
-job_message_json :: proc(url, uuid, handle: string, runs_on: []string, allocator := context.temp_allocator) -> string {
-	msg := Job_Message{url = url, uuid = uuid, label = runs_on[0], labels = runs_on, handle = handle}
+job_message_json :: proc(url, uuid, handle: string, runs_on: []string, cache_url := "", allocator := context.temp_allocator) -> string {
+	msg := Job_Message{url = url, uuid = uuid, label = runs_on[0], labels = runs_on, handle = handle, cache_url = cache_url}
 	data, err := json.marshal(msg, allocator = allocator)
 	assert(err == nil)
 	return string(data)
