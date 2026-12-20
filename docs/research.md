@@ -46,8 +46,8 @@ Important semantics (from Forgejo docs and the [autoscaling write-up][aahlenst])
 - **Scope inheritance:** the admin (global) jobs list includes jobs from org/user/repo scopes.
   A global ephemeral runner can take any job.
 - **Label filter is a superset match:** the `labels` query must contain *every* label in a
-  job's `runs-on`, otherwise the job is filtered out. Query with the union of all labels a
-  pool offers, then match each job to a pool locally (`job.runs_on ⊆ pool.labels`).
+  job's `runs-on`, otherwise the job is filtered out. Without `labels` the list has every job, so
+  OrcJo leaves it out and matches each job to a pool itself (`job.runs_on ⊆ pool.labels`).
 - **A job stays in the list while it runs**, with `status: running` (seen on 17.0.2), so being
   listed does not mean that no runner has taken it.
 - **Only "active" jobs are listed** (not jobs blocked by a concurrency group), but

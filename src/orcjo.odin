@@ -65,7 +65,7 @@ Daemon :: struct {
 	history:       ^History, // what happened to jobs, for the web interface; nil if it is off
 	first_seen:    map[string]time.Time, // waiting job -> when it was first listed, for history and notifier (main thread only)
 	notifier:      ^Notifier, // tells people what needs attention; nil if it is off
-	pool_failures: map[string]int, // pool -> launches and warm machines that failed in a row (guarded by mu; keys are pool names)
+	pool_failures: map[string]int, // pool -> launches and warm machines that failed since the last one that worked (guarded by mu; keys are pool names)
 	// Template builds (builds.odin).
 	builds:          [dynamic]^Build, // the ones that run (guarded by mu)
 	build_failed:    map[string]Build_Failure, // target -> its last build, if that failed (guarded by mu; keys heap-owned)
@@ -730,7 +730,13 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 		if reason == "" && !d.warm_ready[key] && o.uptime > i64(p.boot_timeout) {
 			if pr.type.agent_ping(pr, o.node, o.id) {
 				key_put(&d.warm_ready, key, true)
+				sync.guard(&d.mu)
+				count_failure(d, p.name, true)
 			} else {
+				{
+					sync.guard(&d.mu)
+					count_failure(d, p.name, false)
+				}
 				reason = fmt.tprintf("guest agent did not answer within boot_timeout (%ds)", p.boot_timeout)
 			}
 		}
@@ -873,8 +879,8 @@ refill :: proc(a: ^Refill_Args) {
 		sync.mutex_lock(&d.mu)
 		if !ok {
 			d.warm_backoff[pool.name] = time.time_add(time.now(), RETRY_BACKOFF)
+			count_failure(d, pool.name, false) // that it works is only known once its agent answers
 		}
-		count_failure(d, pool.name, ok)
 		d.filling[pool.name] -= 1
 		if reserved != "" {
 			key_drop(&d.filling_vms, reserved)
@@ -1095,7 +1101,8 @@ start_launch :: proc(d: ^Daemon, job: Scoped_Job, pool: int, tpl: Template, warm
 	thread.create_and_start_with_poly_data(args, launch, self_cleanup = true)
 }
 
-// count_failure counts the failures of a pool in a row, for the notifier. The caller holds d.mu.
+// count_failure counts the failures of a pool in a row, for the notifier. A machine works once its
+// guest agent has answered. The caller holds d.mu.
 @(private = "file")
 count_failure :: proc(d: ^Daemon, pool: string, ok: bool) {
 	if ok {
@@ -1140,7 +1147,7 @@ launch :: proc(a: ^Launch_Args) {
 		if machine_failed && !ok {
 			d.pool_failed[pool.name] = time.now()
 		}
-		if ok || !retry_now { // a warm VM's own failure says little about the pool
+		if ok || !retry_now || stage != .Assign { // that a warm VM is off says little about the pool
 			count_failure(d, pool.name, ok)
 		}
 		if !ok && !retry_now && a.handle not_in d.backoff {

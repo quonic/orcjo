@@ -60,7 +60,7 @@ notify_fields := []Config_Field {
 	{key = "format", title = "Format", default = "json", options = {"json", "ntfy", "slack", "discord"}, help = "What the receiver understands. slack also suits Mattermost, Rocket.Chat and Matrix (hookshot)."},
 	{key = "token_env", title = "Token: environment variable", help = "The name of the variable that holds a token for the receiver, if it wants one."},
 	{key = "token_file", title = "Token: file", help = "Or the path of a file on the server that holds it."},
-	{key = "delay", title = "Delay", default = "120", help = "Seconds a problem must last before a message says so, and be gone before one says that it is over."},
+	{key = "delay", title = "Delay", default = "120", help = "Seconds a problem must be there before a message says so, and be gone before one says that it is over."},
 	{key = "job_waits", title = "Longest wait", default = "3600", help = "Seconds a job may wait for a machine before a message says so. 0: any time."},
 }
 

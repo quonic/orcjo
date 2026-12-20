@@ -21,6 +21,7 @@ import "core:time"
 NOTIFY_FAILURES :: 3 // launches of a pool that fail in a row before it counts as a problem
 NOTIFY_QUEUE :: 50 // messages that wait to be sent, at most; then the oldest go
 NOTIFY_TIMEOUT :: 20 // seconds for one request
+NOTIFY_LATE :: 5 * time.Minute // a message sent this long after it was made says so
 
 @(rodata)
 NOTIFY_RETRIES := []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute} // pauses before the next tries
@@ -45,7 +46,7 @@ Notify_Config :: struct {
 	url:       string, // a secret: whoever has it can send messages there
 	token:     string, // sent as "Authorization: Bearer", if set
 	format:    Notify_Format,
-	delay:     int, // seconds a problem must last, and be gone, before a message says so
+	delay:     int, // seconds a problem must be there, and then be gone, before a message says so
 	job_waits: int, // seconds a job may wait before it is a problem; 0 = any time
 	link:      string, // the web interface, or ""
 }
@@ -63,6 +64,7 @@ Problem :: struct {
 // Problem_State: a problem from the first tick that saw it until it has been gone for a while.
 Problem_State :: struct {
 	since: time.Time,
+	there: time.Duration, // how long it was there in all, as far as the ticks can tell
 	gone:  time.Time, // since when it is gone, {} while it is there
 	told:  bool, // a message said so
 	over:  string, // heap
@@ -78,6 +80,7 @@ Notifier :: struct {
 	cfg:       Notify_Config,
 	transport: proc(req: Http_Request) -> (Http_Response, string), // http_do; tests replace it
 	problems:  map[string]Problem_State, // main thread only; keys heap-owned
+	last:      time.Time, // the last notify_update (main thread only)
 	mu:        sync.Mutex, // guards queue
 	ready:     sync.Cond,
 	queue:     [dynamic]Notify_Message, // heap, with its strings
@@ -113,7 +116,6 @@ notify_start :: proc(n: ^Notifier) {
 	}, self_cleanup = true)
 }
 
-@(private = "file")
 notify_message_free :: proc(m: Notify_Message) {
 	delete(m.key)
 	delete(m.title)
@@ -128,14 +130,21 @@ notify_tick :: proc(d: ^Daemon, v: ^Tick_View) {
 	}
 	for m in notify_update(n, problems_now(d, v), time.now()) {
 		log.infof("notification: %s", m.title)
-		sync.guard(&n.mu)
-		if len(n.queue) >= NOTIFY_QUEUE {
-			notify_message_free(n.queue[0])
-			ordered_remove(&n.queue, 0)
-		}
-		append(&n.queue, Notify_Message{key = strings.clone(m.key), title = strings.clone(m.title), text = strings.clone(m.text), over = m.over, at = m.at})
-		sync.cond_signal(&n.ready)
+		notify_enqueue(n, m)
 	}
+}
+
+// notify_enqueue leaves a message for the thread that sends. If it can't keep up, the oldest
+// messages go.
+notify_enqueue :: proc(n: ^Notifier, m: Notify_Message) {
+	sync.guard(&n.mu)
+	if len(n.queue) >= NOTIFY_QUEUE {
+		log.warnf("notification %q not sent: too many wait", n.queue[0].title)
+		notify_message_free(n.queue[0])
+		ordered_remove(&n.queue, 0)
+	}
+	append(&n.queue, Notify_Message{key = strings.clone(m.key), title = strings.clone(m.title), text = strings.clone(m.text), over = m.over, at = m.at})
+	sync.cond_signal(&n.ready)
 }
 
 // problems_now lists what needs attention, as far as this tick can tell.
@@ -193,15 +202,15 @@ problems_now :: proc(d: ^Daemon, v: ^Tick_View) -> []Problem {
 		if count >= NOTIFY_FAILURES {
 			append(&out, Problem {
 				key     = fmt.tprintf("launch/%s", pool),
-				title   = fmt.tprintf("Machines of pool %s fail to start", pool),
-				text    = fmt.tprintf("The last %d tries failed. OrcJo goes on trying.", NOTIFY_FAILURES),
-				over    = fmt.tprintf("Machines of pool %s start again", pool),
-				at_once = true,
+				title   = fmt.tprintf("Launches in pool %s keep failing", pool),
+				text    = fmt.tprintf("The last %d or more failed. The Statistics page and the log say why.", NOTIFY_FAILURES),
+				over    = fmt.tprintf("Launches in pool %s work again", pool),
+				unknown = v.paused[pool], // nothing tries while it is paused
 			})
 		}
 	}
 	for target, f in d.build_failed {
-		if f.err == "" { // someone stopped it
+		if !f.failing { // someone stopped it
 			continue
 		}
 		parts := strings.split(target, "/", context.temp_allocator) // target_key
@@ -215,8 +224,8 @@ problems_now :: proc(d: ^Daemon, v: ^Tick_View) -> []Problem {
 		})
 	}
 	launching := make(map[string]bool, len(d.launching), context.temp_allocator)
-	for h in d.launching {
-		launching[h] = true
+	for h in d.launching { // a launch frees its key when it ends
+		launching[strings.clone(h, context.temp_allocator)] = true
 	}
 	sync.mutex_unlock(&d.mu)
 
@@ -261,11 +270,14 @@ problems_now :: proc(d: ^Daemon, v: ^Tick_View) -> []Problem {
 }
 
 // notify_update compares what is wrong now with what was, and returns the messages to send, temp-
-// allocated. A problem that comes and goes stays one problem: it is over once it has been gone for
-// `delay`. One that went before anyone was told ends without a message.
+// allocated. A problem that comes and goes stays one problem: people are told once it has been there
+// for `delay` in all, and it is over once it has been gone for `delay` at a stretch. One that went
+// before anyone was told ends without a message.
 notify_update :: proc(n: ^Notifier, now_wrong: []Problem, now: time.Time) -> []Notify_Message {
 	out := make([dynamic]Notify_Message, 0, 4, context.temp_allocator)
 	delay := time.Duration(n.cfg.delay) * time.Second
+	step := time.diff(n.last, now) // only for problems that an earlier update saw
+	n.last = now
 	seen := make(map[string]bool, len(now_wrong), context.temp_allocator)
 	for p in now_wrong {
 		seen[p.key] = true
@@ -273,14 +285,15 @@ notify_update :: proc(n: ^Notifier, now_wrong: []Problem, now: time.Time) -> []N
 			if p.unknown {
 				continue
 			}
-			key_put(&n.problems, p.key, Problem_State{since = now, over = strings.clone(p.over)})
+			key_put(&n.problems, p.key, Problem_State{since = now, there = -step, over = strings.clone(p.over)})
 		}
 		s := &n.problems[p.key]
 		if p.unknown {
 			continue
 		}
 		s.gone = {}
-		if !s.told && (p.at_once || time.diff(s.since, now) >= delay) {
+		s.there += step
+		if !s.told && (p.at_once || s.there >= delay) {
 			s.told = true
 			append(&out, Notify_Message{key = p.key, title = p.title, text = p.text, at = time.time_to_unix(now)})
 		}
@@ -362,8 +375,12 @@ to_json :: proc(v: any) -> string {
 
 // notify_deliver sends one message, and tries again if the receiver may only be busy or away. The
 // error never has the address in it.
-notify_deliver :: proc(n: ^Notifier, m: Notify_Message, retries: []time.Duration) -> (err: string) {
+notify_deliver :: proc(n: ^Notifier, message: Notify_Message, retries: []time.Duration) -> (err: string) {
 	for try := 0;; try += 1 {
+		m := message
+		if late := time.since(time.unix(m.at, 0)); late > NOTIFY_LATE {
+			m.text = fmt.tprintf("%s (This was %s ago.)", m.text, short_duration(i64(time.duration_seconds(late))))
+		}
 		resp, herr := n.transport(notify_request(n.cfg, m))
 		switch {
 		case herr != "":

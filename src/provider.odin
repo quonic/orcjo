@@ -228,8 +228,22 @@ ini_get_int :: proc(m: ini.Map, section, key: string, def: int) -> (int, string)
 	return n, ""
 }
 
+// ini_secret reads a secret from the variable or file that KEY_env or KEY_file names. The errors
+// repeat only what can be the name of a variable: someone may have put the secret itself there.
 ini_secret :: proc(m: ini.Map, section, key: string, getenv: proc(key: string) -> string) -> (string, string) {
 	if name := ini_get(m, section, fmt.tprintf("%s_env", key)); name != "" {
+		for c, i in name {
+			switch c {
+			case 'a' ..= 'z', 'A' ..= 'Z', '_':
+			case '0' ..= '9':
+				if i > 0 {
+					continue
+				}
+				fallthrough
+			case:
+				return "", fmt.tprintf("config: [%s] %s_env must be the name of an environment variable, not the secret itself", section, key)
+			}
+		}
 		v := strings.trim_space(getenv(name))
 		if v == "" {
 			return "", fmt.tprintf("config: [%s] %s_env: environment variable %s is empty", section, key, name)
@@ -239,9 +253,13 @@ ini_secret :: proc(m: ini.Map, section, key: string, getenv: proc(key: string) -
 	if path := ini_get(m, section, fmt.tprintf("%s_file", key)); path != "" {
 		data, rerr := os.read_entire_file_from_path(path, context.allocator)
 		if rerr != nil {
-			return "", fmt.tprintf("config: [%s] %s_file: cannot read %s", section, key, path)
+			return "", fmt.tprintf("config: [%s] %s_file: cannot read the file it names: %v", section, key, rerr)
 		}
-		return strings.trim_space(string(data)), ""
+		v := strings.trim_space(string(data))
+		if v == "" {
+			return "", fmt.tprintf("config: [%s] %s_file: the file it names is empty", section, key)
+		}
+		return v, ""
 	}
 	return "", fmt.tprintf("config: [%s] needs %s_env or %s_file", section, key, key)
 }

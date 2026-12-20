@@ -1,6 +1,8 @@
 package orcjo
 
 import "core:encoding/json"
+import "core:fmt"
+import "core:log"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -21,6 +23,9 @@ at :: proc(seconds: i64) -> time.Time {
 
 @(private = "file")
 notifier_free :: proc(n: ^Notifier) {
+	for m in n.queue {
+		notify_message_free(m)
+	}
 	for k, s in n.problems {
 		delete(k)
 		delete(s.over)
@@ -62,15 +67,24 @@ test_notify_update :: proc(t: ^testing.T) {
 	step(t, n, unknown, 5300, "") // and not a problem because of that
 	testing.expect_value(t, len(n.problems), 0)
 
-	// Coming and going is a problem too.
-	for s := i64(6000); s < 6120; s += 20 {
+	// Two blips are not a problem, also if they are `delay` apart.
+	step(t, n, down, 5400, "")
+	step(t, n, nil, 5405, "")
+	step(t, n, nil, 5515, "")
+	step(t, n, down, 5520, "")
+	step(t, n, nil, 5525, "")
+	step(t, n, nil, 5650, "")
+	testing.expect_value(t, len(n.problems), 0)
+
+	// Coming and going all the time is one: half the time there takes twice as long.
+	for s := i64(6000); s < 6240; s += 20 {
 		step(t, n, down if s % 40 == 0 else nil, s, "")
 	}
-	step(t, n, down, 6120, "pve down")
+	step(t, n, down, 6240, "pve down")
 
 	// What does not come and go is told at once.
 	failed := []Problem{{key = "provider/pve"}, {key = "build/x", title = "build failed", over = "fine", at_once = true}}
-	step(t, n, failed, 6125, "build failed")
+	step(t, n, failed, 6245, "build failed")
 }
 
 @(test)
@@ -107,17 +121,20 @@ test_notify_request :: proc(t: ^testing.T) {
 test_notify_deliver :: proc(t: ^testing.T) {
 	@(static) tries: int
 	@(static) answer: int // HTTP status; 0 = no connection
+	@(static) late: bool // the last message says that it is
 	tries = 0
 	n := Notifier{cfg = {url = "https://hook.example.com/s3cret"}}
 	n.transport = proc(req: Http_Request) -> (Http_Response, string) {
 		tries += 1
+		late = strings.contains(string(req.body), "Text. (This was 10 min ago.)")
 		if answer == 0 {
 			return {}, strings.concatenate({"POST ", req.url, ": Connection refused"}, context.temp_allocator)
 		}
 		return {status = answer}, ""
 	}
 	again := []time.Duration{0, 0}
-	err := notify_deliver(&n, {}, again)
+	m := Notify_Message{text = "Text.", at = time.time_to_unix(time.now())}
+	err := notify_deliver(&n, m, again)
 	testing.expect_value(t, err, "POST the address in [notify]: Connection refused")
 	testing.expect_value(t, tries, 3)
 	tries, answer = 0, 503
@@ -127,8 +144,26 @@ test_notify_deliver :: proc(t: ^testing.T) {
 	testing.expect_value(t, notify_deliver(&n, {}, again), "the receiver answered HTTP 404")
 	testing.expect_value(t, tries, 1)
 	tries, answer = 0, 204
-	testing.expect_value(t, notify_deliver(&n, {}, again), "")
+	testing.expect_value(t, notify_deliver(&n, m, again), "")
 	testing.expect_value(t, tries, 1)
+	testing.expect(t, !late)
+	m.at -= 600
+	testing.expect_value(t, notify_deliver(&n, m, again), "")
+	testing.expect(t, late)
+}
+
+// When the receiver can't keep up, the oldest messages go.
+@(test)
+test_notify_queue :: proc(t: ^testing.T) {
+	context.logger = log.nil_logger()
+	n := notifier_make({url = "https://x"})
+	defer notifier_free(n)
+	for i in 0 ..< NOTIFY_QUEUE + 2 {
+		notify_enqueue(n, {key = "k", title = fmt.tprintf("m%d", i), text = "t"})
+	}
+	testing.expect_value(t, len(n.queue), NOTIFY_QUEUE)
+	testing.expect_value(t, n.queue[0].title, "m2")
+	testing.expect_value(t, n.queue[NOTIFY_QUEUE - 1].title, fmt.tprintf("m%d", NOTIFY_QUEUE + 1))
 }
 
 @(test)
@@ -150,7 +185,7 @@ test_notify_config :: proc(t: ^testing.T) {
 	testing.expect(t, err == "" && cfg.notify.url == "https://hook.example.com/s3cret" && cfg.notify.format == .Json && cfg.notify.delay == 120 && cfg.notify.job_waits == 3600 && cfg.notify.token == "", err)
 	cfg, err = load(base, "[notify]\nurl_env = U\nformat = ntfy\ntoken_env = X\ndelay = 0\njob_waits = 0\n", getenv)
 	testing.expect(t, err == "" && cfg.notify.format == .Ntfy && cfg.notify.delay == 0 && cfg.notify.job_waits == 0 && cfg.notify.token == "x", err)
-	for bad in ([][2]string{{"format = ntfy\n", "url_env or url_file"}, {"url = https://x\n", "url_env or url_file"}, {"url_env = U\nformat = mail\n", "format must be"}, {"url_env = U\ndelay = soon\n", "delay"}, {"url_env = BAD\n", "must start with"}}) {
+	for bad in ([][2]string{{"format = ntfy\n", "url_env or url_file"}, {"url = https://x\n", "url_env or url_file"}, {"url_env = U\nformat = mail\n", "format must be"}, {"url_env = U\ndelay = soon\n", "delay"}, {"url_env = BAD\n", "must start with"}, {"url_env = https://hook.example.com/s3cret\n", "not the secret itself"}, {"url_file = https://hook.example.com/s3cret\n", "cannot read the file"}, {"url_file = /dev/null\n", "is empty"}}) {
 		_, err = load(base, strings.concatenate({"[notify]\n", bad[0]}, context.temp_allocator), getenv)
 		testing.expectf(t, strings.contains(err, bad[1]) && !strings.contains(err, "s3cret"), "%q: got %q", bad[0], err)
 	}

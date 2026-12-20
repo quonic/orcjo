@@ -68,10 +68,11 @@ build_result_names := [Build_Result]string {
 // Build_Failure: why a target's last build failed, and when the schedule tries again. Also for a
 // build that someone stopped, without err: the schedule would start it again at once otherwise.
 Build_Failure :: struct {
-	count: int,
-	at:    time.Time,
-	until: time.Time,
-	err:   string, // heap
+	count:   int,
+	at:      time.Time,
+	until:   time.Time,
+	err:     string, // heap
+	failing: bool, // the last build that ran to its end failed, also if a later one was stopped
 }
 
 // Build_Ask: a build someone asked for in the web interface (Shared_Snapshot.build_asks).
@@ -573,7 +574,7 @@ build_run :: proc(b: ^Build) {
 		}
 		switch {
 		case result == .Failed:
-			f := Build_Failure{count = old.count + 1, at = time.now(), err = strings.clone(err)}
+			f := Build_Failure{count = old.count + 1, at = time.now(), err = strings.clone(err), failing = true}
 			wait := BUILD_RETRY
 			for _ in 1 ..< f.count {
 				wait = min(2 * wait, BUILD_RETRY_MAX)
@@ -581,7 +582,7 @@ build_run :: proc(b: ^Build) {
 			f.until = time.time_add(f.at, wait)
 			key_put(&d.build_failed, key, f)
 		case result == .Stopped && !restart_wanted(d):
-			key_put(&d.build_failed, key, Build_Failure{at = time.now(), until = time.time_add(time.now(), BUILD_STOP_HOLD)})
+			key_put(&d.build_failed, key, Build_Failure{at = time.now(), until = time.time_add(time.now(), BUILD_STOP_HOLD), failing = old.failing})
 		case had:
 			key_drop(&d.build_failed, key)
 		}
