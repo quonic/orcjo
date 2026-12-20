@@ -789,7 +789,7 @@ test_daemon_counts_failures :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	d, f, fj_fake := fake_daemon("notifywarm", 1)
 	d.shared = shared_make(d.cfg)
-	d.notifier = notifier_make({url = "https://hook.example.com/"})
+	d.notifier = notifier_make({url = "https://hook.example.com/", delay = 3600})
 
 	// Warm machines that start, but whose agent never answers: that the clone works says nothing.
 	f.mute = true
@@ -800,19 +800,24 @@ test_daemon_counts_failures :: proc(t: ^testing.T) {
 		tick(d)
 	}
 	testing.expect_value(t, d.pool_failures["lin"], 3)
-	said(t, d, "Launches in pool lin keep failing. ")
+	said(t, d, "") // it must last
 
-	// Paused, nothing tries: it is not over, nor is it told anew.
+	// It has lasted, but nothing tries while the pool is paused.
+	problem := &d.notifier.problems["launch/lin"]
+	problem.there = time.Hour
 	d.shared.paused["lin"] = Pause{user = "jo", at = 5}
 	tick(d)
 	tick(d)
 	said(t, d, "")
+	testing.expect_value(t, d.pool_failures["lin"], 4) // with the one that was there at the pause
 	delete_key(&d.shared.paused, "lin")
-
-	// The agent of a new one answers.
-	f.mute = false
 	tick(d)
-	testing.expect_value(t, d.pool_failures["lin"], 4) // with the one that was there at the pause; the new one is not yet known
+	said(t, d, "Launches in pool lin keep failing. ")
+	testing.expect_value(t, d.pool_failures["lin"], 4) // the new one is not yet known
+
+	// Its agent answers.
+	f.mute = false
+	d.notifier.cfg.delay = 0
 	tick(d)
 	testing.expect_value(t, d.pool_failures["lin"], 0)
 	said(t, d, "over: Launches in pool lin work again. ")
