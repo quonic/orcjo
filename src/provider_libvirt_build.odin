@@ -16,6 +16,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -359,13 +360,18 @@ lv_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	}
 
 	// The template's definition takes the build's place (the same UUID): no seed, the serial
-	// number that job VMs need, and the tags that make pools use it.
+	// number that job VMs need. The tags that make pools use it come last, after the test.
 	domain.description = fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)
-	domain.tags = template_tags(def.name, time.time_to_unix(time.now()))
 	domain.serial = LV_TEMPLATE_SERIAL
 	domain.seed = ""
 	if _, err = virsh(p, "define", "/dev/stdin", stdin = lv_build_xml(domain)); err != "" {
 		return "", fmt.tprintf("turning the VM into a template: %s", err)
+	}
+	if err = build_trial(p, b, name); err != "" {
+		return
+	}
+	if err = build_tag(p, b, name, ""); err != "" {
+		return
 	}
 	done = true
 	return name, ""
@@ -607,15 +613,6 @@ lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	if err = lv_start(p, "", name); err != "" {
 		return
 	}
-	// The ISO's loader waits for a key ("Press any key to boot from CD or DVD").
-	for _ in 0 ..< WIN_KEY_PRESSES {
-		virsh(p, "send-key", name, "KEY_ENTER")
-		if !build_wait(b, time.Second) {
-			return "", BUILD_STOPPED
-		}
-	}
-	build_log(b, "VM %s started; Windows installs itself (15 to 30 minutes)", name)
-
 	g := Win_Guest {
 		b = b,
 		p = p,
@@ -627,7 +624,28 @@ lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 			state, serr := virsh(g.p, "domstate", g.id)
 			return serr == "" && strings.trim_space(state) == "shut off"
 		},
+		press = proc(g: ^Win_Guest) -> string {
+			_, err := virsh(g.p, "send-key", g.id, "KEY_ENTER")
+			return err
+		},
+		written = proc(g: ^Win_Guest) -> (bytes: i64, ok: bool) {
+			stats, serr := virsh(g.p, "domblkstat", g.id, "vda")
+			if serr != "" {
+				return
+			}
+			text := strings.trim_space(between(strings.concatenate({stats, "\n"}, context.temp_allocator), "wr_bytes ", "\n"))
+			bytes, ok = strconv.parse_i64(text, 10)
+			return
+		},
+		reset = proc(g: ^Win_Guest) -> string {
+			_, err := virsh(g.p, "reset", g.id)
+			return err
+		},
 	}
+	if err = windows_boot_installer(&g); err != "" {
+		return
+	}
+	build_log(b, "VM %s started; Windows installs itself (15 to 30 minutes)", name)
 	if err = windows_wait_install(&g); err != "" {
 		return
 	}
@@ -644,11 +662,16 @@ lv_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	}
 
 	// The template's definition takes the build's place: the same UUID, so the firmware's
-	// variables stay, no CDs, and the tags that make pools use it.
+	// variables stay, and no CDs. The tags that make pools use it come last, after the test.
 	domain.description = fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)
-	domain.tags = template_tags(def.name, time.time_to_unix(time.now()))
 	if _, err = virsh(p, "define", "/dev/stdin", stdin = lv_windows_xml(domain, nil)); err != "" {
 		return "", fmt.tprintf("turning the VM into a template: %s", err)
+	}
+	if err = build_trial(p, b, name); err != "" {
+		return
+	}
+	if err = build_tag(p, b, name, ""); err != "" {
+		return
 	}
 	done = true
 	return name, ""

@@ -26,6 +26,8 @@ Win_Fake :: struct {
 	no_windows:      bool, // the Windows ISO is not there
 	no_virtio:       bool, // nor the drivers'
 	keys_refused:    bool,
+	missed_starts:   int, // how often the VM starts and no key press meets the prompt
+	resets:          int,
 	update_restarts: int, // rounds of Windows Update that end with a restart
 	sysprep_fails:   bool,
 	setup_asks:      int,
@@ -48,6 +50,13 @@ win_fake_reset :: proc() {
 		guest   = make([dynamic]string, context.temp_allocator),
 		results = make(map[int]Win_Result, context.temp_allocator),
 	}
+}
+
+// win_written: what the VM has written to its disk since it started: nothing, if it is still at the
+// prompt of the ISO's loader.
+@(private = "file")
+win_written :: proc() -> i64 {
+	return 4096 if wf.resets < wf.missed_starts else 3 << 30
 }
 
 // win_fake_guest runs a command line in the fake guest. ran is false when the agent is not there.
@@ -339,7 +348,10 @@ win_pve :: proc(req: Http_Request) -> (Http_Response, string) {
 		answer, _ := json.marshal(Status{{1, wf.results[pid].code, wf.results[pid].out}}, allocator = context.temp_allocator)
 		return reply(string(answer))
 	case strings.has_suffix(path, "/status/current"):
-		return reply(`{"data":{"status":"stopped"}}` if wf.off else `{"data":{"status":"running"}}`)
+		return reply(fmt.tprintf(`{{"data":{{"status":"%s","diskwrite":%d}}}}`, "stopped" if wf.off else "running", win_written()))
+	case strings.has_suffix(path, "/status/reset"):
+		wf.resets += 1
+		return reply(`{"data":"UPID:pve3:0001:qmreset"}`)
 	case req.method == "PUT":
 		return reply(`{"data":null}`)
 	}
@@ -403,8 +415,8 @@ test_pve_windows_build :: proc(t: ^testing.T) {
 	// The media go, and it becomes a template, tagged as one last.
 	at = win_call(t, "GET nodes/pve3/qemu/9301/status/current", at)
 	at = win_call(t, "PUT nodes/pve3/qemu/9301/config delete=sata0,sata1,sata2&boot=order=scsi0&name=orcjo-win&description=OrcJo windows-2025 template, built by OrcJo on 20", at)
-	contains(t, wf.calls[at], "&tags=orcjo;template;windows;orcjo-template;d-win;b-1")
-	contains(t, wf.calls[at], ";orcjo-build")
+	contains(t, wf.calls[at], "&tags=orcjo;template;windows;orcjo-build;d-win")
+	testing.expect(t, !strings.contains(wf.calls[at], "orcjo-template"))
 	at = win_call(t, "POST nodes/pve3/qemu/9301/template", at)
 	at = win_call(t, "PUT nodes/pve3/qemu/9301/config tags=orcjo;template;windows;orcjo-template;d-win;b-1", at)
 	testing.expect(t, !strings.contains(wf.calls[at], "orcjo-build"))
@@ -463,6 +475,23 @@ test_pve_windows_build_fails :: proc(t: ^testing.T) {
 	win_call(t, "DELETE nodes/pve3/storage/local/content/local:iso/orcjo-unattend-win.iso", at)
 	testing.expect_value(t, len(wf.guest), 0)
 
+	// The key presses miss the prompt: the VM is started again, up to three times in all.
+	presses :: proc() -> int {
+		return strings.count(strings.join(wf.calls[:], "\n", context.temp_allocator), "/sendkey key=ret")
+	}
+	p, b = win_pve_make()
+	wf.missed_starts = 1
+	_, err = pve_build(&p, &b)
+	testing.expect_value(t, err, "")
+	testing.expect(t, presses() == 2 * WIN_KEY_PRESSES && wf.resets == 1)
+	testing.expect(t, strings.contains(strings.join(b.lines[:], "\n", context.temp_allocator), "Starting the VM again"))
+	p, b = win_pve_make()
+	wf.missed_starts = 100
+	_, err = pve_build(&p, &b)
+	testing.expect(t, strings.contains(err, "the Windows installer did not start in 3 tries"), err)
+	testing.expect(t, presses() == 3 * WIN_KEY_PRESSES && wf.resets == 2)
+	win_call(t, "DELETE nodes/pve3/qemu/9301?")
+
 	// Sysprep that comes back has failed: no template, and the log has what it said.
 	p, b = win_pve_make()
 	wf.sysprep_fails = true
@@ -498,6 +527,10 @@ win_virsh :: proc(command: []string, stdin: string, timeout: int) -> (stdout, st
 		return fmt.tprintf("/pool/%s\n", name), "", 0, ""
 	case "domstate":
 		return "shut off\n" if wf.off else "running\n", "", 0, ""
+	case "domblkstat":
+		return fmt.tprintf("vda rd_req 10\nvda rd_bytes 5000\nvda wr_req 2\nvda wr_bytes %d\nvda flush_operations 0\n\n", win_written()), "", 0, ""
+	case "reset":
+		wf.resets += 1
 	case "qemu-agent-command":
 		Exec :: struct {
 			execute:   string,
@@ -603,19 +636,20 @@ test_libvirt_windows_build :: proc(t: ^testing.T) {
 	at = win_call(t, "vol-delete orcjo-unattend-win.iso --pool pool1", at)
 	testing.expect_value(t, win_stages(), "update RESTART update provision install RESTART check settle settle sysprep")
 	at = win_call(t, fmt.tprintf("domstate %s", id), at)
-	// The template's definition: the same UUID, no CDs, template tags.
+	// The template's definition: the same UUID, no CDs, the build's tags until the very end.
 	at = win_call(t, "define /dev/stdin | <domain type='kvm'>", at)
 	template := wf.calls[at]
 	for want in ([]string {
 		fmt.tprintf("<name>%s</name>", id),
 		fmt.tprintf("<uuid>%s</uuid>", uuid),
-		"<orcjo:tags xmlns:orcjo='urn:orcjo:tags'>orcjo-template;d-win;b-1",
+		"<orcjo:tags xmlns:orcjo='urn:orcjo:tags'>orcjo-build;d-win<",
 		"<description>OrcJo windows-2025 template, built by OrcJo on 20",
 		fmt.tprintf("<source file='/pool/%s'/>", disk),
 	}) {
 		testing.expectf(t, strings.contains(template, want), "%q is not in %q", want, template)
 	}
-	testing.expect(t, !strings.contains(template, "cdrom") && !strings.contains(template, "orcjo-build") && !strings.contains(template, ".iso"), template)
+	testing.expect(t, !strings.contains(template, "cdrom") && !strings.contains(template, "orcjo-template") && !strings.contains(template, ".iso"), template)
+	at = win_call(t, fmt.tprintf("metadata %s urn:orcjo:tags --live --config --key orcjo --set <tags>orcjo-template;d-win;b-1", id), at)
 	testing.expect_value(t, strings.count(all, "vol-delete orcjo-unattend-win.iso"), 2)
 	testing.expect(t, !strings.contains(all, "undefine") && !strings.contains(all, "destroy") && !strings.contains(all, fmt.tprintf("vol-delete %s", disk)) && !strings.contains(all, "GET https://"), all)
 	log := strings.join(b.lines[:], "\n", context.temp_allocator)
@@ -624,9 +658,8 @@ test_libvirt_windows_build :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !strings.contains(log, "Oj-") && strings.count(all, "Oj-") == 0, "the password is in neither the log nor a command line")
 	// A pool can use it as it is.
-	parsed := lv_machine(strings.concatenate({"<domain type='kvm'>\n  <name>x</name>\n  <metadata>\n    <orcjo:tags xmlns:orcjo=\"urn:orcjo:tags\">", between(template, "urn:orcjo:tags'>", "</orcjo:tags>"), "</orcjo:tags>\n  </metadata>\n"}, context.temp_allocator), 0)
-	definition, built, tagged := parse_template_tags(parsed.tags)
-	testing.expect(t, parsed.template && tagged && definition == "win" && abs(built - time.time_to_unix(time.now())) < 60, parsed.tags)
+	definition, built, tagged := parse_template_tags(between(wf.calls[at], "<tags>", "</tags>"))
+	testing.expect(t, tagged && definition == "win" && abs(built - time.time_to_unix(time.now())) < 60, wf.calls[at])
 
 	// The host's own libvirt: a network of the host.
 	system := lv_windows_xml({name = "a", system = true, disk = "/d"}, nil)
@@ -654,6 +687,17 @@ test_libvirt_windows_build_fails :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(all, fmt.tprintf("GET %s", VIRTIO_URL)) && !strings.contains(all, "define") && !strings.contains(all, "vol-create-as"), all)
 	files, _ := os.read_all_directory_by_path(dir, context.temp_allocator)
 	testing.expect_value(t, len(files), 0)
+
+	// The key presses miss the prompt once: the VM is started again.
+	p, b, _ = win_lv_make(t)
+	lv_of(&p).scratch = dir
+	wf.missed_starts = 1
+	id: string
+	id, err = lv_build(&p, &b)
+	testing.expect_value(t, err, "")
+	win_call(t, fmt.tprintf("domblkstat %s vda", id))
+	win_call(t, fmt.tprintf("reset %s", id))
+	testing.expect_value(t, strings.count(strings.join(wf.calls[:], "\n", context.temp_allocator), "KEY_ENTER"), 2 * WIN_KEY_PRESSES)
 
 	// Sysprep fails: the domain goes with its disk, and the answer file's image is not left.
 	p, b, _ = win_lv_make(t)

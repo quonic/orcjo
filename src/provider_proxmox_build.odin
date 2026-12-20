@@ -414,23 +414,25 @@ pve_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	if err = pve_task(api, b, node, "PUT", config, time.Minute, {"delete", "ide2"}); err != "" {
 		return
 	}
-	// The template's tags make pools use it, but only once it is a template. Until then the
-	// build's tag stays, so that a VM left here by a crash is still found and removed.
+	// The template's tags make pools use it, so they come last, after the test. Until then the
+	// build's tag stays, so that what a crash leaves here is still found and removed.
 	year, month, day := time.date(now)
-	tags := fmt.tprintf("orcjo;template;%s", template_tags(def.name, time.time_to_unix(time.now())))
 	if err = pve_task(api, b, node, "PUT", config, time.Minute,
 		{"ide2", fmt.tprintf("%s:cloudinit", def.storage)}, {"ipconfig0", "ip=dhcp"}, {"ciupgrade", "0"}, {"name", fmt.tprintf("orcjo-%s", def.name)},
 		{"description", fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)},
-		{"tags", fmt.tprintf("%s;%s", tags, TAG_BUILD)}); err != "" {
+		{"tags", fmt.tprintf("orcjo;template;%s", build_tags(def.name))}); err != "" {
 		return
 	}
 	if err = pve_task(api, b, node, "POST", fmt.tprintf("nodes/%s/qemu/%d/template", node, vmid), 5 * time.Minute); err != "" {
 		return "", fmt.tprintf("turning the VM into a template: %s", err)
 	}
-	done = true
-	if terr := pve_set_config(api, node, vmid, {"tags", tags}); terr != "" {
-		build_log(b, "the template keeps the tag %s: %s", TAG_BUILD, terr)
+	if err = build_trial(p, b, fmt.tprint(vmid)); err != "" {
+		return
 	}
+	if err = build_tag(p, b, fmt.tprint(vmid), "orcjo;template;"); err != "" {
+		return
+	}
+	done = true
 	return fmt.tprint(vmid), ""
 }
 
@@ -538,24 +540,6 @@ pve_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) 
 	if err = pve_task(api, b, node, "POST", fmt.tprintf("nodes/%s/qemu/%d/status/start", node, vmid), 2 * time.Minute); err != "" {
 		return
 	}
-	// The ISO's loader waits for a key ("Press any key to boot from CD or DVD").
-	pressed := false
-	key_err: string
-	for _ in 0 ..< WIN_KEY_PRESSES {
-		if kerr := pve_call(api, "PUT", fmt.tprintf("nodes/%s/qemu/%d/sendkey", node, vmid), cast(^int)nil, {"key", "ret"}); kerr == "" {
-			pressed = true
-		} else {
-			key_err = kerr
-		}
-		if !build_wait(b, time.Second) {
-			return "", BUILD_STOPPED
-		}
-	}
-	if !pressed {
-		return "", fmt.tprintf("could not press a key at the installer's prompt (the token needs VM.Console): %s", key_err)
-	}
-	build_log(b, "VM %d started; Windows installs itself (15 to 30 minutes)", vmid)
-
 	g := Win_Guest {
 		b = b,
 		p = p,
@@ -570,7 +554,23 @@ pve_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) 
 			st, serr := pve_vm_status(pve_of(g.p).api, g.node, vmid)
 			return serr == "" && st.status == "stopped"
 		},
+		press = proc(g: ^Win_Guest) -> string {
+			err := pve_call(pve_of(g.p).api, "PUT", fmt.tprintf("nodes/%s/qemu/%s/sendkey", g.node, g.id), cast(^int)nil, {"key", "ret"})
+			return fmt.tprintf("%s (the token needs VM.Console)", err) if err != "" else ""
+		},
+		written = proc(g: ^Win_Guest) -> (bytes: i64, ok: bool) {
+			vmid, _ := strconv.parse_int(g.id, 10)
+			st, serr := pve_vm_status(pve_of(g.p).api, g.node, vmid)
+			return st.diskwrite, serr == ""
+		},
+		reset = proc(g: ^Win_Guest) -> string {
+			return pve_task(pve_of(g.p).api, g.b, g.node, "POST", fmt.tprintf("nodes/%s/qemu/%s/status/reset", g.node, g.id), 2 * time.Minute)
+		},
 	}
+	if err = windows_boot_installer(&g); err != "" {
+		return
+	}
+	build_log(b, "VM %d started; Windows installs itself (15 to 30 minutes)", vmid)
 	if err = windows_wait_install(&g); err != "" {
 		return
 	}
@@ -591,19 +591,21 @@ pve_build_windows :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) 
 	// pve_build).
 	config := fmt.tprintf("nodes/%s/qemu/%d/config", node, vmid)
 	year, month, day := time.date(now)
-	tags := fmt.tprintf("orcjo;template;windows;%s", template_tags(def.name, time.time_to_unix(time.now())))
 	if err = pve_task(api, b, node, "PUT", config, time.Minute, {"delete", "sata0,sata1,sata2"}, {"boot", "order=scsi0"},
 		{"name", fmt.tprintf("orcjo-%s", def.name)},
 		{"description", fmt.tprintf("OrcJo %s template, built by OrcJo on %04d-%02d-%02d.", def.base.name, year, int(month), day)},
-		{"tags", fmt.tprintf("%s;%s", tags, TAG_BUILD)}); err != "" {
+		{"tags", fmt.tprintf("orcjo;template;windows;%s", build_tags(def.name))}); err != "" {
 		return
 	}
 	if err = pve_task(api, b, node, "POST", fmt.tprintf("nodes/%s/qemu/%d/template", node, vmid), 10 * time.Minute); err != "" {
 		return "", fmt.tprintf("turning the VM into a template: %s", err)
 	}
-	done = true
-	if terr := pve_set_config(api, node, vmid, {"tags", tags}); terr != "" {
-		build_log(b, "the template keeps the tag %s: %s", TAG_BUILD, terr)
+	if err = build_trial(p, b, fmt.tprint(vmid)); err != "" {
+		return
 	}
+	if err = build_tag(p, b, fmt.tprint(vmid), "orcjo;template;windows;"); err != "" {
+		return
+	}
+	done = true
 	return fmt.tprint(vmid), ""
 }

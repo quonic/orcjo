@@ -66,7 +66,7 @@ making_now :: proc(d: ^Daemon) -> []Making {
 		append(&out, Making{m.provider, strings.clone(m.node, context.temp_allocator), m.mem, strings.clone(m.handle, context.temp_allocator), strings.clone(m.machine, context.temp_allocator)})
 	}
 	for b in d.builds {
-		append(&out, Making{provider = b.provider, node = b.node, mem = build_memory(&d.cfg.providers[b.provider], b.def), machine = machine_key(d, b.provider, b.machine) if b.machine != "" else ""})
+		append(&out, Making{provider = b.provider, node = b.node, mem = build_memory(&d.cfg.providers[b.provider], b.def), machine = machine_key(d, b.provider, b.trial if b.trial != "" else b.machine) if b.machine != "" else ""}) // never both at once
 	}
 	return out[:]
 }

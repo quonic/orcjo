@@ -130,11 +130,14 @@ Provider_Type :: struct {
 	// build makes one template and returns its id. It runs in a thread of its own and may take
 	// long. It writes what it does with build_log, gives up when build_stopped says so, and names
 	// the machine it builds on with build_machine before it makes it. That machine carries
-	// build_tags until the template is finished; only then does it get template_tags, which is
+	// build_tags until the template is finished and build_trial has tested it; only then does it get template_tags, which is
 	// what makes pools use it. On failure build removes what it made.
 	build:           proc(p: ^Provider, b: ^Build) -> (id: string, err: string),
 	// remove_template removes a template nothing is made from any more. With build.
 	remove_template: proc(p: ^Provider, node, id: string) -> (err: string),
+	// mark_template sets a finished template aside (rejected), or takes that back: from then on list
+	// gives it with TAG_REJECTED, or without. tags is its tag string, changed so. With build.
+	mark_template:   proc(p: ^Provider, node, id, tags: string, rejected: bool) -> (err: string),
 }
 
 // provider_types: every provider type OrcJo knows. Add new ones here.

@@ -45,6 +45,7 @@ Build :: struct {
 	stop:     bool, // someone stopped it (atomic)
 	// Guarded by d.mu:
 	machine:  string, // the id of the machine it builds on, once chosen (heap)
+	trial:    string, // the id of the machine it tests its template with, or "" (heap); see build_trial
 	step:     string, // what it is doing (heap)
 	// The build thread's own:
 	quick:    bool, // tests: nothing waits
@@ -257,6 +258,9 @@ builds_snapshot :: proc(d: ^Daemon) -> (s: Build_Snapshot) {
 		if b.machine != "" {
 			s.machines[machine_key(d, b.provider, b.machine)] = true
 		}
+		if b.trial != "" {
+			s.machines[machine_key(d, b.provider, b.trial)] = true
+		}
 	}
 	return
 }
@@ -275,11 +279,23 @@ server_offset :: proc(d: ^Daemon, at: i64) -> i64 {
 	return local(d.zone, at) - at
 }
 
-// newest_template finds the newest finished template of a definition on a provider's node.
+// last_build is when a definition's newest template on a provider's node was built, also if it was set
+// aside; 0 if there is none.
+last_build :: proc(machines: []Machine, definition, node: string) -> (built: i64) {
+	for m in machines {
+		if name, at := template_of(m) or_continue; name == definition && m.node == node {
+			built = max(built, at)
+		}
+	}
+	return
+}
+
+// newest_template finds the template of a definition on a provider's node that pools use: the newest
+// finished one that nobody set aside.
 newest_template :: proc(machines: []Machine, definition, node: string) -> (id: string, built: i64, found: bool) {
 	for m in machines {
 		name, at := template_of(m) or_continue
-		if name == definition && m.node == node && (!found || at >= built) {
+		if name == definition && m.node == node && !template_rejected(m.tags) && (!found || at >= built) {
 			id, built, found = m.id, at, true
 		}
 	}
@@ -337,6 +353,9 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 		if b.machine != "" {
 			current[machine_key(d, b.provider, b.machine)] = true
 		}
+		if b.trial != "" {
+			current[machine_key(d, b.provider, b.trial)] = true
+		}
 	}
 	failures := make(map[string]Build_Failure, len(d.build_failed), context.temp_allocator)
 	for k, f in d.build_failed {
@@ -360,7 +379,8 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 				t := Target_View{definition = def.name, base = def.base.name, provider = pr.name, node = node, schedule = rebuild_text(def.rebuild)}
 				if tp[pi].ok {
 					t.template, t.built, _ = newest_template(tp[pi].machines, def.name, node)
-					t.next = rebuild_next(def.rebuild, t.built, server_offset(d, t.built))
+					last := last_build(tp[pi].machines, def.name, node)
+					t.next = rebuild_next(def.rebuild, last, server_offset(d, last))
 				}
 				if f, failed := failures[key]; failed {
 					t.failed, t.failed_at, t.retry_at = f.err, f.at, f.until
@@ -423,8 +443,11 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 		resize(&s.build_asks, kept)
 	}
 
+	marked := make([]bool, len(d.cfg.providers), context.temp_allocator)
 	if !d.once {
-		tidy_templates(d, tp, removals)
+		// Going back comes first: what pools go back to must not be removed in the same breath.
+		marked = mark_templates(d, tp, removals)
+		tidy_templates(d, tp, removals, marked)
 		remove_leftovers(d, tp, before, current)
 	}
 	if d.shared != nil {
@@ -433,7 +456,7 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 		for key in removals {
 			provider, _, _ := strings.partition(key, "/")
 			for pr, i in d.cfg.providers {
-				if pr.name == provider && tp[i].ok {
+				if pr.name == provider && tp[i].ok && !marked[i] {
 					if r, found := d.shared.template_removals[key]; found {
 						key_drop(&d.shared.template_removals, key)
 						delete(r.user)
@@ -596,6 +619,7 @@ build_run :: proc(b: ^Build) {
 	delete(b.handle)
 	delete(b.why)
 	delete(b.machine)
+	delete(b.trial)
 	delete(b.step)
 	free(b)
 	free_all(context.temp_allocator)
@@ -606,7 +630,7 @@ build_run :: proc(b: ^Build) {
 // definition's tags, that no pool uses and that no machine is made from. One in a tick: a
 // removal can take a while, and the jobs wait for the tick.
 @(private = "file")
-tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]string) {
+tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]string, marked: []bool) {
 	in_use :: proc(d: ^Daemon, tp: []Tick_Provider, pi: int, m: Machine) -> bool {
 		for p, i in d.cfg.pools {
 			if p.provider != pi {
@@ -640,11 +664,12 @@ tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]str
 			key_put(&d.remove_failed, key, time.time_add(time.now(), REMOVE_RETRY))
 		} else {
 			key_drop(&d.remove_failed, key)
+			key_put(&d.removed, key, time.now())
 		}
 	}
 
 	for pr, pi in d.cfg.providers {
-		if !tp[pi].ok || pr.type.remove_template == nil {
+		if !tp[pi].ok || pr.type.remove_template == nil || marked[pi] { // marked: the next tick knows what pools use now
 			continue
 		}
 		for m in tp[pi].machines {
@@ -676,25 +701,31 @@ tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]str
 	for def in d.cfg.definitions {
 		for pi in def.providers {
 			pr := &d.cfg.providers[pi]
-			if !tp[pi].ok || pr.type.remove_template == nil || making[pi] {
+			if !tp[pi].ok || pr.type.remove_template == nil || making[pi] || marked[pi] {
 				continue
 			}
 			for node in definition_nodes(def, pr) {
 				old := make([dynamic]Machine, 0, 4, context.temp_allocator)
+				rejected := make([dynamic]Machine, 0, 2, context.temp_allocator)
 				for m in tp[pi].machines {
 					if name, _, ok := template_of(m); ok && name == def.name && m.node == node {
-						append(&old, m)
+						append(&rejected if template_rejected(m.tags) else &old, m)
 					}
-				}
-				if len(old) <= 1 + def.keep {
-					continue
 				}
 				built :: proc(m: Machine) -> i64 {
 					_, at, _ := template_of(m)
 					return at
 				}
 				slice.sort_by(old[:], proc(a, b: Machine) -> bool {return built(a) > built(b)})
-				for m in old[1 + def.keep:] {
+				// One that was set aside does not count for `keep`, and goes once there is a newer one.
+				extra := make([dynamic]Machine, 0, 4, context.temp_allocator)
+				append(&extra, ..old[min(1 + def.keep, len(old)):])
+				for m in rejected {
+					if len(old) > 0 && built(old[0]) > built(m) {
+						append(&extra, m)
+					}
+				}
+				for m in extra {
 					if again, failed := d.remove_failed[template_key(pr.name, m.node, m.id)]; failed && time.diff(time.now(), again) > 0 {
 						continue // it could not be removed a moment ago
 					}
@@ -709,8 +740,9 @@ tidy_templates :: proc(d: ^Daemon, tp: []Tick_Provider, removals: map[string]str
 }
 
 // remove_leftovers removes machines that carry build tags and that no build is working on: a
-// crash or a restart left them. Only one that was already seen so in the tick before, so that a
-// list a moment old can't make a build's machine look left behind.
+// crash or a restart left them. That can be a template whose test had not ended. Only one that was
+// already seen so in the tick before, so that a list a moment old can't make a build's machine look
+// left behind.
 @(private = "file")
 remove_leftovers :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot, current: map[string]bool) {
 	seen := make(map[string]bool, 2, context.temp_allocator)
@@ -725,7 +757,7 @@ remove_leftovers :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot
 			continue
 		}
 		for m in t.machines {
-			if m.template || !has_build_tag(m.tags) {
+			if has_template_tag(m.tags) || !has_build_tag(m.tags) { // one that is a template already may still be in its test
 				continue
 			}
 			key := machine_key(d, pi, m.id)

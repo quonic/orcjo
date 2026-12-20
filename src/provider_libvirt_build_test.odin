@@ -185,19 +185,21 @@ test_libvirt_build :: proc(t: ^testing.T) {
 	at = lvb_call(t, fmt.tprintf("shutdown %s", id), at)
 	at = lvb_call(t, fmt.tprintf("domstate %s", id), at)
 	// The template's definition replaces the build's: the same UUID, no seed, the serial number
-	// that job VMs need, template tags.
+	// that job VMs need. The template's tags come last.
 	at = lvb_call(t, "define /dev/stdin | <domain type='kvm'>", at)
 	template := lvb.calls[at]
 	for want in ([]string {
 		fmt.tprintf("<name>%s</name>", id),
 		fmt.tprintf("<uuid>%s</uuid>", uuid),
-		"<orcjo:tags xmlns:orcjo='urn:orcjo:tags'>orcjo-template;d-arch-t;b-1",
+		"<orcjo:tags xmlns:orcjo='urn:orcjo:tags'>orcjo-build;d-arch-t<",
 		"<entry name='serial'>ds=nocloud;dsmode=net;h=ORCJO_ID;i=ORCJO_ID</entry>",
 		"<description>OrcJo arch template, built by OrcJo on 20",
 	}) {
 		testing.expectf(t, strings.contains(template, want), "%q is not in %q", want, template)
 	}
-	testing.expect(t, !strings.contains(template, "cdrom") && !strings.contains(template, "orcjo-build"), template)
+	testing.expect(t, !strings.contains(template, "cdrom") && !strings.contains(template, "orcjo-template"), template)
+	at = lvb_call(t, fmt.tprintf("metadata %s urn:orcjo:tags --live --config --key orcjo --set <tags>orcjo-template;d-arch-t;b-1", id), at)
+	tags := between(lvb.calls[at], "<tags>", "</tags>")
 	// The seed and the downloaded image are gone; the template is not.
 	lvb_call(t, "vol-delete orcjo-seed-arch-t.iso --pool pool1", at)
 	testing.expect(t, !strings.contains(all, "undefine") && !strings.contains(all, "destroy") && !strings.contains(all, fmt.tprintf("vol-delete %s", disk)), all)
@@ -207,9 +209,8 @@ test_libvirt_build :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(log, want), "%q is not in %q", want, log)
 	}
 	// A pool can clone it as it is.
-	parsed := lv_machine(strings.concatenate({"<domain type='kvm'>\n  <name>x</name>\n  <metadata>\n    <orcjo:tags xmlns:orcjo=\"urn:orcjo:tags\">", between(template, "urn:orcjo:tags'>", "</orcjo:tags>"), "</orcjo:tags>\n  </metadata>\n"}, context.temp_allocator), 0)
-	definition, built, tagged := parse_template_tags(parsed.tags)
-	testing.expect(t, parsed.template && tagged && definition == "arch-t" && abs(built - time.time_to_unix(time.now())) < 60, parsed.tags)
+	definition, built, tagged := parse_template_tags(tags)
+	testing.expect(t, tagged && definition == "arch-t" && abs(built - time.time_to_unix(time.now())) < 60, tags)
 
 	// The host's own libvirt: a network of the host.
 	system := lv_build_xml({name = "a", system = true, disk = "/d"})

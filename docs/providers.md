@@ -132,6 +132,7 @@ templates = @fedora-45
 | `nodes` | | Proxmox only, and required there: the nodes that get a template. |
 | `rebuild` | never | When it is built anew. `7d` or `12h`: that long after the last build. `Sun 03:00`, or `03:00` for every day: at that time by the server's clock. Without it, only when someone asks. |
 | `keep` | `1` | How many of the templates that a newer one has replaced stay, on each node. |
+| `test` | `on` | Make a machine from the new template before pools use it, and see that it gets ready for a job. `off`: pools use it as soon as it is built. |
 | `storage` | `local-zfs` | Proxmox: where the template's disk goes. |
 | `net` | `bridge=vmbr0` | Proxmox: the network of the build VM, and so of the job VMs. For VLAN 2: `bridge=vmbr0,tag=2`. |
 | `vga` | `serial0`, Windows `std` | Proxmox: the display. `virtio-gl` gives the VMs a GPU (see [below](#linux-templates)). |
@@ -142,9 +143,17 @@ templates = @fedora-45
 **What a build does.** For Linux it is the same build as the scripts': the distro's cloud image with
 `templates/linux/cloud-config.yml` on Proxmox and libvirt, and `images/Containerfile` on Podman.
 Both are part of the OrcJo program, so a build needs no checkout. A build VM is checked from the
-inside before it becomes a template. A template takes its tags when it is finished, and the pools
-that name the definition use it from their next machine on. A new template never replaces the old
-one in place: it is made next to it, as a new VM or a new image.
+inside before it becomes a template. A new template never replaces the old one in place: it is made
+next to it, as a new VM or a new image.
+
+**Then it is tested.** OrcJo makes one machine from the new template, starts it, and waits until it
+says that it waits for a job: at most 10 minutes, or 40 for Windows. No runner is registered and
+no job runs on it. The machine is removed, and only then does the template take the tags that make
+pools use it, from their next machine on. If the machine does not get that far, the build has
+failed: its log has what the machine wrote last, the new template is removed, and the pools go on
+with the one they have. `test = off` leaves this out. The test finds a template that does not
+start or whose bootstrap is broken. It does not know what your jobs need. For that, see
+[going back](web.md#going-back-to-the-template-before).
 
 **A template that is due** is built in OrcJo's next poll. A definition whose target has no template
 yet is due at once, so a new `[template.NAME]` with `rebuild` starts to build when OrcJo starts
@@ -153,7 +162,9 @@ One build runs at a time on a Proxmox node, a libvirt host or a Podman host.
 
 **Old templates.** For each definition OrcJo keeps the newest template and the `keep` ones before
 it, on each node. It removes the others once no pool uses them and no machine is made from them.
-That includes templates a script built for the same definition.
+That includes templates a script built for the same definition. A template that someone set aside on
+the Templates page does not count for `keep`: it goes once there is a newer one in use. With
+`keep = 0` there is nothing to go back to.
 
 **When a build fails**, the Overview and Templates pages say so, and the build's page has its log.
 The pools go on with the template they have. The schedule tries again after 10 minutes, then
@@ -476,6 +487,7 @@ whose `data` field holds the state that `open` returned.
 | `build(build)` | Optional. Build a template for `build.def` on `build.node` and return its id. See below. |
 | `build_check(definition)` | Optional. Say what is wrong with a definition for this provider, when the configuration is read. |
 | `remove_template(node, id)` | Optional. Remove a template with its disks. Without it, OrcJo removes no old templates there. |
+| `mark_template(node, id, tags, rejected)` | Optional. Replace the tags of a template, so that `list` returns `tags` for it. They are its old ones with `orcjo-rejected` added or taken away; `rejected` says which, for a platform that can't change tags. Without it, nobody can go back to the template before. |
 
 If machines of this type share the host's kernel, set `shared_kernel`. The config then refuses
 pools that don't name the repositories they trust.
@@ -514,7 +526,9 @@ three CDs and gives those steps a `Win_Guest`, which runs a program in the VM an
 VM is powered off.
 
 - **Return the id only when the template is finished**: `list` then has it with `template` set
-  and with `template_tags(def.name, now)`. Set those tags last.
+  and with `template_tags(def.name, now)`. Until then it carries only `build_tags(def.name)`. Call
+  `build_trial(p, b, template)` once machines can be made from it, then set the template's tags last,
+  with `build_tag`, or in a way of your own if the platform can't change tags.
 - **The machine a build works on carries `build_tags(def.name)`** from the moment it exists
   until it is a template. Name it with `build_machine(b, id)` before you make it, and choose its
   id and make it between `build_lock(b)` and `build_unlock(b)`. OrcJo removes a machine with build

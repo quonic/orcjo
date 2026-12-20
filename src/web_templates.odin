@@ -251,10 +251,13 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 			}
 			key := template_key(t.provider, t.node, t.id)
 			_, leaving := s.template_removals[key]
+			mark, marked := s.template_marks[key]
 			state: Raw
 			switch {
 			case leaving: state = badge(.Neutral, "Being removed")
+			case marked: state = badge(.Neutral, "Being set aside" if mark.reject else "Being taken back")
 			case t.state == .Used: state = badge(.Good, "In use")
+			case t.state == .Rejected: state = badge(.Warning, "Set aside")
 			case t.state == .Replaced: state = badge(.Neutral, "Replaced by a newer one")
 			case: state = badge(.Neutral, "Not used")
 			}
@@ -264,7 +267,13 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 				html(&b, `{}<span class="nowrap">{}</span>`, ", " if i > 0 else "", name)
 			}
 			html(&b, `</td><td class="num">{}</td><td>`, t.machines)
-			if removable_template(t) && !leaving {
+			if t.state == .Used && !leaving && !marked && can_go_back(s, t) {
+				html(&b, `<a href="/templates/back?template={}" aria-label="Go back from template {} to the one before">Go back</a>`, url_escape_string(key), t.id)
+			}
+			if t.rejected && !leaving && !marked {
+				html(&b, `<form method="post" action="/templates/back"><input type="hidden" name="template" value="{}"><input type="hidden" name="again" value="1"><button class="small" aria-label="Use template {} again">Use again</button></form>`, key, t.id)
+			}
+			if removable_template(t) && !leaving && !template_next_up(s, t) {
 				html(&b, `<a href="/templates/remove?template={}" aria-label="Remove template {}">Remove</a>`, url_escape_string(key), t.id)
 			}
 			html(&b, `</td></tr>`)
@@ -342,17 +351,63 @@ removable_template :: proc(t: Template_View) -> bool {
 	return t.definition != "" && t.state != .Used && t.machines == 0
 }
 
+// can_go_back: there is a template before this one, and nobody is removing it. The caller holds s.mu.
+can_go_back :: proc(s: ^Shared_Snapshot, t: Template_View) -> bool {
+	return t.before != "" && template_key(t.provider, t.node, t.before) not_in s.template_removals
+}
+
+// template_next_up: someone has just asked to go back to this template, so it must stay. The caller
+// holds s.mu.
+template_next_up :: proc(s: ^Shared_Snapshot, t: Template_View) -> bool {
+	for v in s.cur.templates {
+		if v.before == t.id && v.provider == t.provider && v.node == t.node {
+			if mark, marked := s.template_marks[template_key(v.provider, v.node, v.id)]; marked && mark.reject {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // removable_template_find finds a removable template by its key. The caller holds s.mu.
 removable_template_find :: proc(s: ^Shared_Snapshot, key: string) -> (t: Template_View, ok: bool) {
 	if s.cur == nil {
 		return
 	}
 	for v in s.cur.templates {
-		if removable_template(v) && template_key(v.provider, v.node, v.id) == key {
+		if removable_template(v) && template_key(v.provider, v.node, v.id) == key && !template_next_up(s, v) {
 			return v, true
 		}
 	}
 	return
+}
+
+// template_find finds a template by its key. The caller holds s.mu.
+template_find :: proc(s: ^Shared_Snapshot, key: string) -> (t: Template_View, ok: bool) {
+	if s.cur == nil {
+		return
+	}
+	for v in s.cur.templates {
+		if template_key(v.provider, v.node, v.id) == key {
+			return v, true
+		}
+	}
+	return
+}
+
+// template_back_view asks whether to set a template aside. The caller holds s.mu.
+template_back_view :: proc(s: ^Shared_Snapshot, key: string, z: Zone) -> (page: Page, ok: bool) {
+	t := template_find(s, key) or_return
+	if !can_go_back(s, t) {
+		return
+	}
+	before, _ := template_find(s, template_key(t.provider, t.node, t.before))
+	b := page_builder()
+	html(&b, `<section class="card form"><h2>Go back to template {}?</h2>`, t.before)
+	html(&b, `<p>Pools that use <code>@{}</code> on {} make their next machines from {}{} again, and not from {}{}. Warm machines are replaced. Jobs that are running go on.</p>`, t.definition, place(t.provider, t.node), t.before, fmt.tprintf(" (built on %s)", when_text(z, before.built)) if before.built > 0 else "", t.id, fmt.tprintf(" (built on %s)", when_text(z, t.built)) if t.built > 0 else "")
+	html(&b, `<p>{} stays, set aside, until a newer template takes its place. You can use it again on the Templates page. The schedule builds the next one when it is due, not sooner.</p>`, t.id)
+	html(&b, `<form method="post" action="/templates/back"><input type="hidden" name="template" value="{}"><div class="buttons"><button class="primary">Go back</button><a href="/templates">Cancel</a></div></form></section>`, key)
+	return Page{menu = .Templates, title = "Templates", fixed = `<p class="back"><a href="/templates">Templates</a></p>`, live = strings.to_string(b)}, true
 }
 
 // template_removal_view asks whether to remove a template. The caller holds s.mu.

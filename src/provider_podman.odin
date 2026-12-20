@@ -53,6 +53,7 @@ podman_provider := Provider_Type {
 	build           = pod_build,
 	build_check     = pod_build_check,
 	remove_template = pod_remove_image,
+	mark_template   = pod_mark_image,
 }
 
 POD_LABEL_TAGS :: "orcjo.tags"
@@ -210,6 +211,12 @@ pod_machines :: proc(cs: []Pod_Container, now_unix: i64) -> []Machine {
 	return out[:]
 }
 
+// An image's labels never change, so what OrcJo thinks of a template is in its names: while a build
+// tests it, its only name ends in POD_UNTESTED, and one that was set aside has a second name that ends
+// in POD_REJECTED.
+POD_UNTESTED :: ".untested"
+POD_REJECTED :: ".rejected"
+
 // pod_templates maps images to templates, one for each name an image has.
 pod_templates :: proc(images: []Pod_Image) -> []Machine {
 	out := make([dynamic]Machine, 0, len(images), context.temp_allocator)
@@ -219,7 +226,14 @@ pod_templates :: proc(images: []Pod_Image) -> []Machine {
 			continue
 		}
 		for name in image.RepoTags {
-			append(&out, Machine{id = name, status = "stopped", tags = tags, template = true})
+			if strings.has_suffix(name, POD_UNTESTED) || strings.has_suffix(name, POD_REJECTED) {
+				continue
+			}
+			rejected := false
+			for other in image.RepoTags {
+				rejected |= strings.has_suffix(other, POD_REJECTED) && strings.trim_suffix(other, POD_REJECTED) == name
+			}
+			append(&out, Machine{id = name, status = "stopped", tags = template_mark_tags(tags, true) if rejected else tags, template = true})
 		}
 	}
 	return out[:]

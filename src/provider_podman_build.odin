@@ -9,6 +9,7 @@ package orcjo
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -85,6 +86,7 @@ pod_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	pod := (^Podman)(p.data)
 	now := time.now()
 	id = pod_image_name(b.def.name, now)
+	untested := strings.concatenate({id, POD_UNTESTED}, context.temp_allocator)
 	archive: []u8
 	if archive, err = tar_archive({{"Containerfile", BUILD_CONTAINERFILE}, {"orcjo-bootstrap", BUILD_BOOTSTRAP}}, {"orcjo-bootstrap"}, now); err != "" {
 		return "", err
@@ -96,10 +98,22 @@ pod_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	// nocache: the packages come from a line that never changes, so a rebuild for their updates
 	// would otherwise take the old ones. pullpolicy=newer: the same for the base image.
 	query := form_encode({
-		{"dockerfile", "Containerfile"}, {"t", id}, {"nocache", "true"}, {"pullpolicy", "newer"}, {"rm", "true"}, {"forcerm", "true"},
+		{"dockerfile", "Containerfile"}, {"t", untested}, {"nocache", "true"}, {"pullpolicy", "newer"}, {"rm", "true"}, {"forcerm", "true"},
 		{"buildargs", fmt.tprintf(`{{"BASE":"%s"}}`, b.def.base.container)},
 		{"labels", fmt.tprintf(`{{"%s":"%s"}}`, POD_LABEL_TAGS, template_tags(b.def.name, time.time_to_unix(now)))},
 	})
+	// What a crash left in the middle of a test, or of a removal: an image with no name but its marker.
+	// Only one build runs on a host, so they are nobody's.
+	if left, lerr := pod_images(p); lerr == "" {
+		for image in left {
+			for name in image.RepoTags {
+				marks_nothing := strings.has_suffix(name, POD_REJECTED) && !slice.contains(image.RepoTags, strings.trim_suffix(name, POD_REJECTED))
+				if has_template_tag(image.Labels[POD_LABEL_TAGS]) && (strings.has_suffix(name, POD_UNTESTED) || marks_nothing) {
+					pod_remove_name(p, name)
+				}
+			}
+		}
+	}
 	build_log(b, "building image %s from %s", id, b.def.base.container)
 	stream := Pod_Build_Stream{b = b}
 	stream.pending = make([dynamic]u8, 0, 4096, context.temp_allocator)
@@ -127,21 +141,69 @@ pod_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	case stream.err != "":
 		return "", fmt.tprintf("podman build: %s", stream.err)
 	}
+	// From here on there is an image. Its first name goes in any case, and with its last the image.
+	defer if derr := pod_remove_name(p, untested); derr != "" {
+		build_log(b, "the image's name %s stays: %s", untested, derr)
+	}
 	// Whatever the stream said: the image must be there, with its label.
 	images: []Pod_Image
 	if images, err = pod_images(p); err != "" {
 		return "", err
 	}
-	for m in pod_templates(images) {
-		if m.id == id {
-			return id, ""
-		}
+	there := false
+	for image in images {
+		there |= slice.contains(image.RepoTags, untested) && has_template_tag(image.Labels[POD_LABEL_TAGS])
 	}
-	return "", fmt.tprintf("podman build: it ended without an error, but there is no image %s", id)
+	if !there {
+		return "", fmt.tprintf("podman build: it ended without an error, but there is no image %s", untested)
+	}
+	// Its name without the ending makes pools use it.
+	if err = build_trial(p, b, untested); err != "" {
+		return "", err
+	}
+	if err = pod_add_name(p, untested, id); err != "" {
+		return "", fmt.tprintf("naming the image: %s", err)
+	}
+	return id, ""
+}
+
+// pod_add_name gives an image another name.
+@(private = "file")
+pod_add_name :: proc(p: ^Provider, image, name: string) -> (err: string) {
+	at := strings.last_index_byte(name, ':')
+	_, err = pod_request(p, "POST", fmt.tprintf("images/%s/tag?%s", image, form_encode({{"repo", name[:at]}, {"tag", name[at + 1:]}})), {201})
+	return
+}
+
+// pod_remove_name takes a name from an image. With its last name the image goes too.
+@(private = "file")
+pod_remove_name :: proc(p: ^Provider, name: string) -> (err: string) {
+	_, err = pod_request(p, "DELETE", fmt.tprintf("images/%s", name), {200, 404}) // 404: already gone
+	return
+}
+
+// pod_mark_image sets an image aside, or takes that back (see POD_REJECTED).
+pod_mark_image :: proc(p: ^Provider, node, id, tags: string, rejected: bool) -> (err: string) {
+	marker := strings.concatenate({id, POD_REJECTED}, context.temp_allocator)
+	if !rejected {
+		return pod_remove_name(p, marker)
+	}
+	if strings.last_index_byte(id, ':') <= strings.last_index_byte(id, '/') {
+		return fmt.tprintf("podman: the image's name %s has no tag", id)
+	}
+	return pod_add_name(p, id, marker)
 }
 
 // pod_remove_image removes an image by one of its names. An image that has other names keeps them.
 pod_remove_image :: proc(p: ^Provider, node, id: string) -> (err: string) {
-	_, err = pod_request(p, "DELETE", fmt.tprintf("images/%s", id), {200, 404}) // 404: already gone
+	// Its own name first. If the image then can't go, it gets that back: without one it would be in no
+	// list any more, and without the marker pools would use it.
+	marker := strings.concatenate({id, POD_REJECTED}, context.temp_allocator)
+	if err = pod_remove_name(p, id); err != "" {
+		return
+	}
+	if err = pod_remove_name(p, marker); err != "" {
+		pod_add_name(p, marker, id)
+	}
 	return
 }

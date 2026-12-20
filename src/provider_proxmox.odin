@@ -56,8 +56,9 @@ Pve_Task_Status :: struct {
 }
 
 Pve_Vm_Status :: struct {
-	status: string,
-	uptime: i64,
+	status:    string,
+	uptime:    i64,
+	diskwrite: i64, // bytes since it started
 }
 
 pve_make :: proc(urls: []string, token_id, token_secret: string, resolve: []string, allocator := context.allocator) -> Pve {
@@ -330,6 +331,7 @@ proxmox_provider := Provider_Type {
 	logs            = pve_logs,
 	build_check     = pve_build_check,
 	build           = pve_build,
+	mark_template   = proc(p: ^Provider, node, id, tags: string, rejected: bool) -> string {return pve_set_tags(p, node, id, tags, "")},
 	remove_template = pve_provider_destroy,
 }
 

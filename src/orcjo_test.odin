@@ -92,6 +92,21 @@ test_pool_templates :: proc(t: ^testing.T) {
 	testing.expect_value(t, ids(pool_templates(Pool{named = {{node = "pve1", name = "fedora-45"}}}, machines)), "pve1:9143 ")
 	// Fixed ones stay, and one that is also the newest is not there twice.
 	testing.expect_value(t, ids(pool_templates(Pool{templates = {{node = "pve3", id = "9141"}, {node = "pve2", id = "9139"}}, named = {{name = "fedora-45"}}}, machines)), "pve3:9141 pve2:9139 pve1:9143 ")
+	// One that was set aside is as good as gone, until that is taken back.
+	machines[2].tags = template_mark_tags(machines[2].tags, true)
+	testing.expect_value(t, ids(pool_templates(Pool{named = {{name = "fedora-45"}}}, machines)), "pve3:9142 pve1:9143 ")
+	testing.expect_value(t, last_build(machines, "fedora-45", "pve3"), 300)
+	_, before := template_before(machines, machines[2])
+	testing.expect(t, !before)
+	before_id: string
+	before_id, before = template_before(machines, machines[3])
+	testing.expect(t, before && before_id == "9140")
+	_, before = template_before(machines, machines[1]) // it is not the one in use
+	testing.expect(t, !before)
+	machines[2].tags = template_mark_tags(machines[2].tags, false)
+	testing.expect_value(t, machines[2].tags, template_tags("fedora-45", 300))
+	before_id, before = template_before(machines, machines[2])
+	testing.expect(t, before && before_id == "9142")
 	// Nothing built for it, or the provider did not answer.
 	testing.expect_value(t, len(pool_templates(Pool{named = {{name = "ubuntu-2604"}}}, machines)), 0)
 	testing.expect_value(t, len(pool_templates(Pool{named = {{name = "fedora-45"}}}, nil)), 0)

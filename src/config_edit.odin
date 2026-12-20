@@ -96,6 +96,7 @@ template_fields := []Config_Field {
 	{key = "nodes", title = "Nodes", help = "Proxmox: the nodes to build it on, with commas between. Each gets a template of its own."},
 	{key = "rebuild", title = "Build anew", help = "How often: 7d or 12h after the last build, or at a time by the server's clock, such as Sun 03:00 or 03:00 for every day. Empty: only when someone asks."},
 	{key = "keep", title = "Old templates kept", default = "1", help = "How many of the templates a newer one has replaced stay, on each node, to go back to. The others are removed once no machine is made from them."},
+	{key = "test", title = "Test", default = "on", options = {"on", "off"}, help = "Make a machine from a new template, and only use the template if that machine gets ready for a job. off: use it untested."},
 	{key = "storage", title = "Storage", default = "local-zfs", help = "Proxmox: where the template's disk goes."},
 	{key = "net", title = "Network", default = "bridge=vmbr0", help = "Proxmox: the network of the build machine, and so of the job machines. Such as bridge=vmbr0,tag=20."},
 	{key = "vga", title = "Display", help = "Proxmox: serial0 for a serial console (the default for Linux), or std (the default for Windows)."},

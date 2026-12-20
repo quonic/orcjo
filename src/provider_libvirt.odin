@@ -52,6 +52,7 @@ libvirt_provider := Provider_Type {
 	write_file      = lv_write_file,
 	logs            = lv_logs,
 	build           = lv_build,
+	mark_template   = proc(p: ^Provider, node, id, tags: string, rejected: bool) -> string {return lv_set_tags(p, node, id, tags, "")},
 	remove_template = lv_remove_template,
 }
 

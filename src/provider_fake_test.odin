@@ -33,6 +33,7 @@ fake_provider_type := Provider_Type {
 	write_file      = fake_write_file,
 	logs            = fake_logs,
 	build           = fake_build,
+	mark_template   = proc(p: ^Provider, node, id, tags: string, rejected: bool) -> string {return fake_set_tags(p, node, id, tags, "")},
 	remove_template = proc(p: ^Provider, node, id: string) -> string {
 		f := (^Fake_Provider)(p.data)
 		sync.mutex_lock(&f.mu)
@@ -232,8 +233,12 @@ fake_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 		fake_destroy(p, "", id)
 		return "", "fake: build failed"
 	}
-	fake_set_tags(p, "", id, template_tags(b.def.name, time.time_to_unix(time.now())), "")
 	fake_set_status(p, id, "stopped")
+	if err = build_trial(p, b, id); err != "" {
+		fake_destroy(p, "", id)
+		return "", err
+	}
+	fake_set_tags(p, "", id, template_tags(b.def.name, time.time_to_unix(time.now())), "")
 	sync.mutex_lock(&f.mu)
 	f.built += 1
 	sync.mutex_unlock(&f.mu)
@@ -2502,4 +2507,224 @@ test_daemon_gives_cache_address :: proc(t: ^testing.T) {
 	fj_fake.cache = 200
 	testing.expect_value(t, address(t, d, f, fj_fake, 7, 99), "") // a repository that can't be looked up
 	read(t, address(t, d, f, fj_fake, 8, 5), now)
+}
+
+// A new template is tested before pools use it: its machine is nobody's, and gone afterwards. If it
+// does not get ready for a job, the build has failed, and the template before stays in use.
+@(test)
+test_daemon_tests_templates :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, _ := fake_daemon("trial", 0)
+	define(d, Rebuild{every = 3600})
+	d.cfg.definitions[0].test = true
+	f.last_words = "# orcjo-bootstrap\nwaiting for a job"
+	sync.atomic_store(&f.hold_logs, true)
+	tick(d)
+	for tries := 0; tries < 5000; tries += 1 {
+		if fake_ids(f) == "t1 m2" {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	for _ in 0 ..< 3 {
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "t1 m2") // neither is a leftover
+	testing.expect(t, d.shared.cur.pools[0].no_template && len(d.shared.cur.machines) == 0)
+	{
+		sync.guard(&f.mu)
+		testing.expect(t, f.machines[1].tags == "orcjo-build;d-lin" && f.machines[1].template == "t1")
+	}
+	sync.atomic_store(&f.hold_logs, false)
+	wait_for_builds(d)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "t1")
+	testing.expect(t, !d.shared.cur.pools[0].no_template && d.shared.cur.targets[0].failed == "")
+
+	// The next one is no good: its machine switches itself off.
+	age(f, "t1", time.time_to_unix(time.now()) - 7200)
+	f.last_words = "no bash"
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+		for tries := 0; tries < 5000; tries += 1 { // it runs, and then it does not
+			{
+				sync.guard(&f.mu)
+				if i := fake_find(f, "m4"); i >= 0 && f.machines[i].status == "running" {
+					f.machines[i].status = "stopped"
+					break
+				}
+			}
+			time.sleep(time.Millisecond)
+		}
+		wait_for_builds(d)
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "t1")
+	s := d.shared.cur
+	testing.expect(t, s.targets[0].template == "t1" && strings.contains(s.targets[0].failed, "a machine made from it switched itself off"), s.targets[0].failed)
+
+	// A build that is stopped in its test leaves nothing behind.
+	f.mute = true
+	build_ask(d.shared, "lin", "fk", "", "jo")
+	tick(d)
+	for tries := 0; tries < 5000 && fake_ids(f) != "t1 t5 m6"; tries += 1 {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect_value(t, fake_ids(f), "t1 t5 m6")
+	builds_stop_all(d.shared, "jo")
+	tick(d)
+	wait_for_builds(d)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "t1")
+}
+
+// Someone sets a template aside: pools go back to the one before, and OrcJo does not build at once.
+@(test)
+test_daemon_goes_back :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("goback", 0)
+	define(d, Rebuild{every = 3600}, keep = 1)
+	now := time.time_to_unix(time.now())
+	for id, i in ([]string{"a", "b", "c"}) {
+		append(&f.machines, Fake_Machine{id = strings.clone(id), tags = template_tags("lin", now - 3000 + i64(i) * 1000, context.allocator), status = "stopped"})
+	}
+	d.cfg.definitions[0].keep = 2
+	tick(d)
+	used :: proc(d: ^Daemon) -> string {
+		for v in d.shared.cur.templates {
+			if v.state == .Used {
+				return v.id
+			}
+		}
+		return ""
+	}
+	view :: proc(d: ^Daemon, id: string) -> Template_View {
+		for v in d.shared.cur.templates {
+			if v.id == id {
+				return v
+			}
+		}
+		return {}
+	}
+	testing.expect_value(t, used(d), "c")
+	testing.expect(t, view(d, "c").before == "b" && view(d, "b").before == "" && view(d, "a").before == "")
+
+	// The provider does not answer: it waits.
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	f.fail_list = true
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	f.fail_list = false
+	testing.expect_value(t, len(d.shared.template_marks), 1)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(d.shared.template_marks), 0)
+	testing.expect_value(t, used(d), "b")
+	testing.expect(t, view(d, "c").state == .Rejected && view(d, "c").rejected && view(d, "b").before == "a")
+	testing.expect_value(t, d.shared.cur.targets[0].template, "b")
+	testing.expect_value(t, d.shared.cur.targets[0].next, now - 1000 + 3600) // from the last build
+	testing.expect_value(t, f.builds, 0)
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "B-1", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect(t, f.machines[3].template == "b")
+	clear(&fj_fake.jobs)
+	fake_stop(f, "b-1")
+	tick(d)
+
+	// Taken back, and set aside again.
+	template_mark_ask(d.shared, "fk//c", "jo", false)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, used(d), "c")
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	tick(d)
+	// The oldest has none before it: it stays. Nor is there a template with this name.
+	template_mark_ask(d.shared, "fk//b", "jo", true)
+	tick(d)
+	template_mark_ask(d.shared, "fk//a", "jo", true)
+	template_mark_ask(d.shared, "fk//z", "jo", true)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, used(d), "a")
+	testing.expect_value(t, len(d.shared.template_marks), 0)
+	testing.expect_value(t, fake_ids(f), "a b c")
+
+	// The next build takes their place. What was set aside goes, whatever `keep` says.
+	build_ask(d.shared, "lin", "fk", "", "jo")
+	tick(d)
+	wait_for_builds(d)
+	for _ in 0 ..< 4 {
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "a t2")
+	testing.expect_value(t, used(d), "t2")
+}
+
+// Removing a template and going back to it in the same tick, in any order of asking: the pool must
+// not be left without one.
+@(test)
+test_daemon_goes_back_and_removes :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	state :: proc(d: ^Daemon, id: string) -> Template_State {
+		for v in d.shared.cur.templates {
+			if v.id == id {
+				return v.state
+			}
+		}
+		return .Unused
+	}
+	setup :: proc(d: ^Daemon, f: ^Fake_Provider) {
+		define(d, Rebuild{every = 3600 * 24}, keep = 1)
+		now := time.time_to_unix(time.now())
+		for id, i in ([]string{"a", "c"}) {
+			append(&f.machines, Fake_Machine{id = strings.clone(id), tags = template_tags("lin", now - 3000 + i64(i) * 1000, context.allocator), status = "stopped"})
+		}
+		d.cfg.definitions[0].keep = 2
+		tick(d)
+	}
+
+	// Both asked for: a goes, and c stays in use.
+	d, f, _ := fake_daemon("back-remove", 0)
+	setup(d, f)
+	template_removal_ask(d.shared, "fk//a", "jo")
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	testing.expect_value(t, fake_ids(f), "c")
+	// A list that still shows a a moment later: pools don't go back to it.
+	append(&f.machines, Fake_Machine{id = strings.clone("a"), tags = template_tags("lin", 1000, context.allocator), status = "stopped"})
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	tick(d)
+	testing.expect_value(t, state(d, "c"), Template_State.Used)
+	testing.expect_value(t, len(d.shared.template_marks) + len(d.shared.template_removals), 0)
+	// After a minute it is a template like any other.
+	key_put(&d.removed, "fk//a", time.time_add(time.now(), -2 * TEMPLATE_GONE_HOLD))
+	template_mark_ask(d.shared, "fk//c", "jo", true)
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(d.removed), 0)
+	testing.expect_value(t, state(d, "a"), Template_State.Used)
+
+	// keep = 0: the older one would go in this tick, but pools go back to it.
+	e, g, _ := fake_daemon("back-keep", 0)
+	setup(e, g)
+	e.cfg.definitions[0].keep = 0
+	template_mark_ask(e.shared, "fk//c", "jo", true)
+	tick(e)
+	testing.expect_value(t, fake_ids(g), "a c")
+	for _ in 0 ..< 3 {
+		tick(e)
+	}
+	testing.expect_value(t, fake_ids(g), "a c")
+	testing.expect_value(t, state(e, "a"), Template_State.Used)
+	testing.expect_value(t, state(e, "c"), Template_State.Rejected)
 }
