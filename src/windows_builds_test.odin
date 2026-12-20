@@ -297,6 +297,8 @@ win_pve :: proc(req: Http_Request) -> (Http_Response, string) {
 		}
 		strings.write_string(&list, "]}")
 		return reply(strings.to_string(list))
+	case strings.contains(path, "/tasks/") && !strings.contains(path, "nodes/pve3/tasks/UPID:pve3:") && !strings.contains(path, "nodes/pve1/tasks/UPID:pve1:"):
+		return {status = 400, sent = true, body = transmute([]u8)string(`{"errors":{"upid":"no such task"}}`)}, "" // another node's
 	case strings.contains(path, "/tasks/"):
 		return reply(`{"data":{"status":"stopped","exitstatus":"OK"}}`)
 	case strings.has_prefix(path, "cluster/resources"):
@@ -340,6 +342,9 @@ win_pve :: proc(req: Http_Request) -> (Http_Response, string) {
 		return reply(`{"data":{"status":"stopped"}}` if wf.off else `{"data":{"status":"running"}}`)
 	case req.method == "PUT":
 		return reply(`{"data":null}`)
+	}
+	if strings.contains(path, "/upload") {
+		return reply(`{"data":"UPID:pve1:0001:imgcopy"}`) // of the node that took the file
 	}
 	return reply(`{"data":"UPID:pve3:0001:task"}`)
 }

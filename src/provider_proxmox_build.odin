@@ -87,7 +87,7 @@ pve_build_wait :: proc(p: Pve, b: ^Build, node, upid: string, timeout: time.Dura
 		return ""
 	}
 	deadline := time.time_add(time.now(), timeout)
-	path := fmt.tprintf("nodes/%s/tasks/%s", node, url_escape_string(upid))
+	path := pve_task_path(node, upid)
 	for {
 		st: Pve_Task_Status
 		if err = pve_call(p, "GET", fmt.tprintf("%s/status", path), &st); err != "" {

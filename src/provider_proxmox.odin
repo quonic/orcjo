@@ -195,9 +195,19 @@ pve_nextid :: proc(p: Pve) -> (id: int, err: string) {
 	return v, ""
 }
 
+// pve_task_path: where to ask about a task. It is the node in the UPID ("UPID:NODE:..."), which need
+// not be the one that the call named: an upload for another node is a task of the node that took it.
+pve_task_path :: proc(node, upid: string) -> string {
+	node := node
+	if parts := strings.split_n(upid, ":", 3, context.temp_allocator); len(parts) == 3 && parts[0] == "UPID" && parts[1] != "" {
+		node = parts[1]
+	}
+	return fmt.tprintf("nodes/%s/tasks/%s", url_escape_string(node), url_escape_string(upid))
+}
+
 pve_task_wait :: proc(p: Pve, node, upid: string, timeout: time.Duration) -> (err: string) {
 	deadline := time.time_add(time.now(), timeout)
-	path := fmt.tprintf("nodes/%s/tasks/%s/status", node, url_escape_string(upid))
+	path := fmt.tprintf("%s/status", pve_task_path(node, upid))
 	for {
 		st: Pve_Task_Status
 		if err = pve_call(p, "GET", path, &st); err != "" {
