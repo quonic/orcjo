@@ -1,0 +1,38 @@
+name: ci
+# Tests OrcJo and builds its binary, for main and for pull requests. A tag such as v0.1.0 makes a
+# release with the binary and its checksum; one with a dash, such as v0.2.0-rc1, a pre-release.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+jobs:
+  build:
+    runs-on: orcjo-ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: .cache/odin
+          key: odin-${{ hashFiles('deploy/build-release.sh') }}
+      - name: Test and build
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: podman run --rm -v "$PWD:/src:z" -w /src docker.io/library/debian:12 deploy/build-release.sh "$VERSION"
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          API: ${{ github.api_url }}/repos/${{ github.repository }}/releases
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          call() { curl -fsS -H "Authorization: token $TOKEN" "$@"; }
+          notes="Linux on x86-64 with glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, Debian 12 or later) and the system's libcurl and SQLite. See deploy/install.sh."
+          id=$(jq -n --arg tag "$TAG" --arg body "$notes" '{tag_name: $tag, name: $tag, body: $body, draft: true, prerelease: ($tag | contains("-"))}' |
+            call -H 'Content-Type: application/json' -d @- "$API" | jq -e .id)
+          for file in dist/*; do
+            call -F "attachment=@$file" "$API/$id/assets?name=$(basename "$file")" >/dev/null
+          done
+          call -X PATCH -H 'Content-Type: application/json' -d '{"draft": false}' "$API/$id" | jq -r .html_url

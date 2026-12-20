@@ -531,10 +531,11 @@ link :: proc(b: ^strings.Builder, url, text: string) {
 footer :: proc(b: ^strings.Builder, s: ^Shared_Snapshot, now: time.Time) {
 	html(
 		b,
-		`<p class="foot">Last poll {} ago, took {}. OrcJo started {} ago.</p>
+		`<p class="foot">Last poll {} ago, took {}. OrcJo {} started {} ago.</p>
 `,
 		short_duration(seconds_since(s.cur.at, now)),
 		fmt.tprintf("%.1f s", time.duration_seconds(s.cur.took)),
+		VERSION,
 		short_duration(seconds_since(s.started, now)),
 	)
 }
