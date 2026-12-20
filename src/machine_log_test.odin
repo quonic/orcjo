@@ -41,3 +41,26 @@ test_machine_log_wanted :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, machine_log_wanted(.Finished, true) && !machine_log_wanted(.Removed, true))
 }
+
+@(private = "file", thread_local)
+pve_log_bodies: [dynamic]int
+
+// A machine's agent may be a job's own by now: OrcJo reads no more of its answer than it needs.
+@(test)
+test_pve_logs_limit :: proc(t: ^testing.T) {
+	pp := new(Pve_Provider, context.temp_allocator)
+	pp.api = pve_make({"https://pve3:8006"}, "id", "s", nil, context.temp_allocator)
+	pve_log_bodies = make([dynamic]int, context.temp_allocator)
+	pp.api.transport = proc(req: Http_Request) -> (Http_Response, string) {
+		append(&pve_log_bodies, req.body_max)
+		body := `{"data":{"pid":4}}` if req.method == "POST" else `{"data":{"exited":1,"exitcode":0,"out-data":"waiting for a job\n"}}`
+		return {status = 200, sent = true, body = transmute([]u8)body}, ""
+	}
+	p := Provider{name = "pve", type = &proxmox_provider, data = pp}
+	text, err := pve_logs(&p, "pve3", "101", .Linux)
+	testing.expect(t, err == "" && text == "waiting for a job\n", err)
+	testing.expect_value(t, len(pve_log_bodies), 2)
+	for n in pve_log_bodies {
+		testing.expect_value(t, n, 1 << 20)
+	}
+}
