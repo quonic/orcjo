@@ -143,8 +143,16 @@ web_routes :: proc(w: ^Web) {
 	user_page :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
 		http.route_get(r, path, need_user, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
 	}
+	// Forms look twice who it is: before the body, so that strangers can't send one, and after it,
+	// because others are served while it arrives, and the account may have changed or gone.
 	user_form :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
-		http.route_post(r, path, need_user, http.body_parser, read_form, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
+		http.route_post(r, path, need_user, http.body_parser, read_form, need_user, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
+	}
+	admin_page :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
+		http.route_get(r, path, need_user, need_admin, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
+	}
+	admin_form :: proc(r: ^http.Router, path: string, $page: Page_Handler) {
+		http.route_post(r, path, need_user, need_admin, http.body_parser, read_form, need_user, need_admin, proc(ctx: ^http.Ctx) {page(ctx, http.context_get(ctx, Web_Request))})
 	}
 
 	// Anyone.
@@ -154,35 +162,40 @@ web_routes :: proc(w: ^Web) {
 	open_form(r, "/login", login_submit)
 	open_page(r, "/setup", setup_page)
 	open_form(r, "/setup", setup_submit)
-	// Signed-in users.
+	// Everyone who is signed in. Nothing here may change anything but their own account and session.
 	user_page(r, "/", overview_page)
 	user_page(r, "/machines", machines_page)
 	user_page(r, "/templates", templates_page)
-	user_form(r, "/templates/build", template_build_submit)
 	user_page(r, "/templates/builds/:handle", build_page)
-	user_form(r, "/templates/builds/stop", build_stop_submit)
-	user_page(r, "/templates/remove", template_remove_page)
-	user_form(r, "/templates/remove", template_remove_submit)
-	user_page(r, "/templates/back", template_back_page)
-	user_form(r, "/templates/back", template_back_submit)
-	user_page(r, "/machines/remove", machine_remove_page)
-	user_form(r, "/machines/remove", machine_remove_submit)
-	user_form(r, "/pools/pause", pool_pause_submit)
 	user_page(r, "/jobs", jobs_page)
 	user_page(r, "/jobs/:id", job_page)
 	user_page(r, "/stats", stats_page)
-	user_page(r, "/config", config_page)
-	user_page(r, "/config/edit", config_edit_page)
-	user_page(r, "/config/add", config_add_page)
-	user_form(r, "/config/edit", config_edit_submit)
-	user_page(r, "/config/file", config_file_page)
-	user_page(r, "/config/version/:id", config_version_page)
-	user_form(r, "/config/review", config_review_submit)
-	user_form(r, "/config/save", config_save_submit)
-	user_form(r, "/config/restart", config_restart_submit)
 	user_page(r, "/account", account_page)
 	user_form(r, "/account/password", password_submit)
 	user_form(r, "/logout", logout_submit)
+	// Administrators.
+	admin_form(r, "/templates/build", template_build_submit)
+	admin_form(r, "/templates/builds/stop", build_stop_submit)
+	admin_page(r, "/templates/remove", template_remove_page)
+	admin_form(r, "/templates/remove", template_remove_submit)
+	admin_page(r, "/templates/back", template_back_page)
+	admin_form(r, "/templates/back", template_back_submit)
+	admin_page(r, "/machines/remove", machine_remove_page)
+	admin_form(r, "/machines/remove", machine_remove_submit)
+	admin_form(r, "/pools/pause", pool_pause_submit)
+	admin_page(r, "/config", config_page)
+	admin_page(r, "/config/edit", config_edit_page)
+	admin_page(r, "/config/add", config_add_page)
+	admin_form(r, "/config/edit", config_edit_submit)
+	admin_page(r, "/config/file", config_file_page)
+	admin_page(r, "/config/version/:id", config_version_page)
+	admin_form(r, "/config/review", config_review_submit)
+	admin_form(r, "/config/save", config_save_submit)
+	admin_form(r, "/config/restart", config_restart_submit)
+	admin_page(r, "/accounts", accounts_page)
+	admin_form(r, "/accounts", account_add_submit)
+	admin_page(r, "/accounts/edit", account_edit_page)
+	admin_form(r, "/accounts/edit", account_edit_submit)
 }
 
 // web_request runs before the router, for every request.
@@ -234,6 +247,18 @@ need_user :: proc(ctx: ^http.Ctx, next: []http.Handler) {
 	}
 	rq.session = s
 	http.handle(next, ctx)
+}
+
+// need_admin refuses viewers. It comes after need_user.
+@(private = "file")
+need_admin :: proc(ctx: ^http.Ctx, next: []http.Handler) {
+	rq := http.context_get(ctx, Web_Request)
+	if rq.session.admin {
+		http.handle(next, ctx)
+		return
+	}
+	ctx.res.status = .Forbidden
+	http.respond_html(ctx, render_page(rq.session, {title = "For administrators", live = `<p class="notice">Only administrators can do this. Your account is a viewer's: it can look, but not change anything.</p>`}))
 }
 
 @(private = "file")
@@ -384,17 +409,84 @@ logout_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 
 @(private = "file")
 account_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
-	respond_page(ctx, render_account(rq.session.user, "", http.query_get(ctx, "changed") == "1"))
+	respond_page(ctx, render_account(rq.session, "", http.query_get(ctx, "changed") == "1"))
 }
 
 @(private = "file")
 password_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	f := rq.form
 	if problem := change_password(&rq.w.auth, rq.session, client_address(ctx), f["old"], f["password"], f["repeated"], unix_now()); problem != "" {
-		respond_page(ctx, render_account(rq.session.user, problem, false), problem)
+		respond_page(ctx, render_account(rq.session, problem, false), problem)
 		return
 	}
 	redirect(ctx, "/account?changed=1")
+}
+
+@(private = "file")
+accounts_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	send_accounts(ctx, rq, {})
+}
+
+@(private = "file")
+send_accounts :: proc(ctx: ^http.Ctx, rq: ^Web_Request, f: Account_Form) {
+	now := unix_now()
+	list, err := accounts_list(&rq.w.auth, now)
+	if err != "" {
+		log.errorf("web: reading the accounts: %s", err)
+		respond_text(ctx, .Internal_Server_Error, "The accounts cannot be read. OrcJo's log says why.\n")
+		return
+	}
+	send_page(ctx, rq, accounts_view(list, rq.session, f, now), f.problem)
+}
+
+@(private = "file")
+account_add_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	f := rq.form
+	if problem := account_add(&rq.w.auth, rq.session, client_address(ctx), f["own"], f["name"], f["role"], f["password"], f["repeated"], unix_now()); problem != "" {
+		send_accounts(ctx, rq, {name = f["name"], role = f["role"], problem = problem})
+		return
+	}
+	redirect(ctx, "/accounts")
+}
+
+@(private = "file")
+account_edit_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	send_account(ctx, rq, {name = http.query_get(ctx, "name")})
+}
+
+@(private = "file")
+send_account :: proc(ctx: ^http.Ctx, rq: ^Web_Request, f: Account_Form) {
+	list, err := accounts_list(&rq.w.auth, unix_now())
+	if err != "" {
+		log.errorf("web: reading the accounts: %s", err)
+	}
+	for account in list {
+		if account.name == f.name && account.name != rq.session.user {
+			send_page(ctx, rq, account_view(account, f), f.problem)
+			return
+		}
+	}
+	if f.problem != "" {
+		send_accounts(ctx, rq, {problem = f.problem})
+		return
+	}
+	redirect(ctx, "/accounts") // gone, or their own
+}
+
+@(private = "file")
+account_edit_submit :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
+	f := rq.form
+	problem: string
+	if f["remove"] != "" {
+		problem = account_remove(&rq.w.auth, rq.session, client_address(ctx), f["own"], f["name"], unix_now())
+	} else {
+		problem = account_change(&rq.w.auth, rq.session, client_address(ctx), f["own"], f["name"], f["role"], f["password"], f["repeated"], unix_now())
+	}
+	if problem != "" {
+		send_account(ctx, rq, {name = f["name"], role = f["role"], problem = problem})
+		return
+	}
+	redirect(ctx, "/accounts")
 }
 
 @(private = "file")
@@ -402,7 +494,7 @@ overview_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	live: string
 	{
 		sync.guard(&rq.w.shared.mu)
-		live = render_overview(rq.w.shared, time.now())
+		live = render_overview(rq.w.shared, time.now(), !rq.session.admin)
 	}
 	live_page(ctx, rq, {menu = .Overview, title = "Overview", path = "/", live = live})
 }
@@ -412,7 +504,7 @@ machines_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	live: string
 	{
 		sync.guard(&rq.w.shared.mu)
-		live = render_machines(rq.w.shared, time.now())
+		live = render_machines(rq.w.shared, time.now(), !rq.session.admin)
 	}
 	live_page(ctx, rq, {menu = .Machines, title = "Machines", path = "/machines", live = live})
 }
@@ -427,9 +519,9 @@ templates_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	live: string
 	{
 		sync.guard(&rq.w.shared.mu)
-		live = render_templates(rq.w.shared, builds, zone, time.now())
+		live = render_templates(rq.w.shared, builds, zone, time.now(), !rq.session.admin)
 	}
-	live_page(ctx, rq, {menu = .Templates, title = "Templates", path = "/templates", fixed = TEMPLATES_INTRO, live = live})
+	live_page(ctx, rq, {menu = .Templates, title = "Templates", path = "/templates", fixed = templates_intro(!rq.session.admin), live = live})
 }
 
 @(private = "file")
@@ -468,7 +560,7 @@ build_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request) {
 	page: Page
 	{
 		sync.guard(&rq.w.shared.mu)
-		page = build_view(rq.w.shared, b, output, zone, time.now())
+		page = build_view(rq.w.shared, b, output, zone, time.now(), !rq.session.admin)
 	}
 	if page.path == "" && is_htmx(ctx) {
 		// It has ended: load the page anew, so that it stops asking.
@@ -676,7 +768,7 @@ env :: proc(key: string) -> string {
 
 @(private = "file")
 send_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request, page: Page, problem := "") {
-	respond_page(ctx, render_page(rq.session.user, page), problem)
+	respond_page(ctx, render_page(rq.session, page), problem)
 }
 
 @(private = "file")
@@ -876,7 +968,7 @@ live_page :: proc(ctx: ^http.Ctx, rq: ^Web_Request, page: Page) {
 	if is_htmx(ctx) {
 		http.respond_html(ctx, page.live)
 	} else {
-		http.respond_html(ctx, render_page(rq.session.user, page))
+		http.respond_html(ctx, render_page(rq.session, page))
 	}
 }
 

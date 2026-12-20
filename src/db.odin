@@ -157,6 +157,8 @@ migrations := [?]cstring {
 	CREATE INDEX machine_logs_at ON machine_logs(at);`,
 	// Until when the machine is kept (keep.odin); 0: it went at once.
 	`ALTER TABLE machine_logs ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;`,
+	// "admin" or "viewer" (auth.odin). Every account there was is an administrator.
+	`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin';`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date: the web interface's, or

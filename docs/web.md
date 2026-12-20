@@ -1,6 +1,6 @@
 # Web interface
 
-OrcJo can serve a small web interface for its administrators:
+OrcJo can serve a small web interface:
 
 - **Overview**: what needs attention, how full each pool is, which jobs wait and
   [why](#why-a-job-waits), and whether Forgejo and each provider answer. Pools can be [paused](#pausing-a-pool-and-removing-a-machine) here.
@@ -16,7 +16,7 @@ OrcJo can serve a small web interface for its administrators:
   pool's `max` large enough?), typical waiting and launch times per pool, machine time per
   repository, and the latest launches that failed.
 - **Configuration**: change pools, providers and the rest of `orcjo.ini`. See
-  [below](#changing-the-configuration).
+  [below](#changing-the-configuration). Only for administrators.
 
 All but Statistics and the forms refresh themselves every five seconds. They show what OrcJo saw in
 its last poll, or its own database, so looking at them costs Forgejo and the providers nothing.
@@ -66,6 +66,25 @@ Times are in the browser's time zone.
 
 OrcJo's own server has no TLS. If `listen` is not a loopback address, passwords cross the network
 in the clear, and OrcJo warns about it in its log.
+
+## Accounts
+
+An account is an administrator's or a viewer's. The one that the setup page makes is an
+administrator's. Administrators add the others under **Accounts** in the menu at the upper right, and
+can change what one may do, give it a new password or remove it. OrcJo asks for your own password each
+time. Nobody can change their own account there, so there is always an administrator left.
+
+- An **administrator** can do everything, also change the configuration.
+- A **viewer** sees the Overview, Machines, Templates, Jobs and Statistics pages and `/metrics`, and
+  can change nothing but their own password.
+
+**What a viewer sees** is not limited to what they can see in Forgejo. It is the name of every
+repository and job that OrcJo runs or that waits for its pools, private ones too, who asked for a
+build or paused a pool, the log of each template build, and the last lines that a machine wrote when
+it failed. Also the names of pools, providers, nodes and templates, and the error messages of Forgejo
+and the providers, which can name hosts of yours. Give an account only to people who may know all that.
+
+If nobody knows an administrator's password any more, see [Lost password](#lost-password).
 
 ## Why a job waits
 
@@ -243,7 +262,8 @@ orcjo_pool_paused == 1                               # for a day: did someone fo
 ## Lost password
 
 Put an empty file called `setup` in the data directory and restart OrcJo. The setup page opens once
-more, with a new code in the log. Enter the same user name to give that account a new password.
+more, with a new code in the log. Enter the same user name to give that account a new password. The
+account is an administrator's afterwards, also if it was a viewer's.
 
 ```sh
 sudo touch /var/lib/orcjo/setup && sudo systemctl restart orcjo
@@ -292,6 +312,7 @@ one address within 15 minutes, OrcJo refuses more from it until the 15 minutes a
 | `src/history.odin` | Writes down what happens to each job |
 | `src/metrics.odin` | Counters, and `/metrics` |
 | `src/auth.odin` | Accounts, sessions, setup |
+| `src/web_accounts.odin` | The pages about accounts |
 | `src/db.odin` | SQLite |
 | `src/web/` | Style sheet, script, icon, and [htmx](https://htmx.org/) 4.0.2 (Zero-Clause BSD) |
 

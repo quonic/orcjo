@@ -478,6 +478,85 @@ test_web_server :: proc(t: ^testing.T) {
 	has(t, post(t, &s, cookie, "/config/edit", "section=pool.a%0A%5Bweb%5D&f_max=3"), "HTTP/1.1 404")
 	testing.expect_value(t, on_disk(&s), WEB_TEST_INI)
 
+	// Accounts: administrators make them, and a viewer changes nothing.
+	has(t, request(t, &s, "GET", "/accounts"), "/login")
+	r = request(t, &s, "GET", "/accounts", cookie)
+	has(t, r, "Your account")
+	has(t, r, `<a href="/accounts">Accounts</a>`)
+	NEW :: "name=%s&role=%s&password=%s&repeated=%s&own=%s"
+	has(t, post(t, &s, cookie, "/accounts", fmt.tprintf(NEW, "dev", "viewer", "viewers+only+1", "viewers+only+1", "wrong")), "The password is wrong")
+	has(t, post(t, &s, cookie, "/accounts", fmt.tprintf(NEW, "d<v", "viewer", "viewers+only+1", "viewers+only+1", "a+long+enough!")), "HTTP/1.1 422")
+	has(t, post(t, &s, cookie, "/accounts", fmt.tprintf(NEW, "dev", "root", "viewers+only+1", "viewers+only+1", "a+long+enough!")), "Choose what the account may do")
+	has(t, post(t, &s, cookie, "/accounts", fmt.tprintf(NEW, "dev", "viewer", "short", "short", "a+long+enough!")), "at least 12 characters")
+	has(t, post(t, &s, cookie, "/accounts", fmt.tprintf(NEW, "ADMIN", "viewer", "viewers+only+1", "viewers+only+1", "a+long+enough!")), "There is an account ADMIN already")
+	has(t, post(t, &s, cookie, "/accounts", fmt.tprintf(NEW, "dev", "viewer", "viewers+only+1", "viewers+only+1", "a+long+enough!")), "HTTP/1.1 303")
+	r = request(t, &s, "GET", "/accounts", cookie)
+	has(t, r, "not signed in")
+	has(t, r, "/accounts/edit?name=dev")
+	has(t, request(t, &s, "GET", "/accounts/edit?name=dev", cookie), "Remove this account")
+	has(t, request(t, &s, "GET", "/accounts/edit?name=admin", cookie), "HTTP/1.1 303") // not one's own
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=admin&role=viewer&own=a+long+enough!"), "change your own account here") // nor this way
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=gone&role=viewer&own=a+long+enough!"), "There is no account gone any more")
+	sign_in :: proc(t: ^testing.T, s: ^Test_Server, name, password: string, loc := #caller_location) -> string {
+		r := request(t, s, "POST", "/login", FORM, fmt.tprintf("name=%s&password=%s", name, password), loc)
+		_, _, rest := strings.partition(r, "orcjo=")
+		token, _, _ := strings.partition(rest, ";")
+		return fmt.tprintf("Cookie: orcjo=%s\r\n", token)
+	}
+	dev := sign_in(t, &s, "dev", "viewers+only+1")
+	{
+		sync.guard(&shared.mu)
+		shared.cur = &cur
+		clear(&shared.removals)
+	}
+	for path in ([]string{"/", "/machines", "/templates", "/jobs", "/jobs/7", "/stats", "/account", "/metrics"}) {
+		r = request(t, &s, "GET", path, dev)
+		has(t, r, "HTTP/1.1 200")
+		testing.expectf(t, strings.count(r, `method="post"`) == (0 if path == "/metrics" else 2 if path == "/account" else 1), "%s: %s", path, r) // signing out, and the password
+		testing.expectf(t, !strings.contains(r, "/config") && !strings.contains(r, `"/accounts"`) && !strings.contains(r, "remove?"), "%s: %s", path, r)
+	}
+	for path in ([]string{"/config", "/config/edit?section=pool.a", "/config/add", "/config/file", "/config/version/1", "/accounts", "/accounts/edit?name=admin", "/machines/remove?machine=pve%2F121&job=h%3C1%3E", "/templates/remove?template=x", "/templates/back?template=x"}) {
+		r = request(t, &s, "GET", path, dev)
+		has(t, r, "HTTP/1.1 403")
+		has(t, r, "Only administrators can do this")
+		testing.expect(t, !strings.contains(r, "keep me"))
+	}
+	for path in ([]string{"/pools/pause", "/machines/remove", "/templates/build", "/templates/builds/stop", "/templates/remove", "/templates/back", "/config/edit", "/config/review", "/config/save", "/config/restart", "/accounts", "/accounts/edit"}) {
+		has(t, post(t, &s, dev, path, "pool=ubuntu&paused=1&machine=pve%2F121&job=h%3C1%3E&name=dev&role=admin&own=viewers+only+1"), "HTTP/1.1 403")
+	}
+	{
+		sync.guard(&shared.mu)
+		testing.expect(t, len(shared.removals) == 0 && len(shared.paused) == 0 && shared.restart_at == {})
+		shared.cur = nil
+	}
+	// Another role counts at once; a new password ends the sessions.
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&role=admin&own=wrong"), "The password is wrong")
+	has(t, request(t, &s, "GET", "/config", dev), "HTTP/1.1 403")
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&role=admin&own=a+long+enough!"), "HTTP/1.1 303")
+	has(t, request(t, &s, "GET", "/config", dev), "HTTP/1.1 200")
+	// Also for a request whose body arrives after the change: an administrator's when it began.
+	{
+		body := "name=later&role=admin&password=viewers+only+3&repeated=viewers+only+3&own=viewers+only+1"
+		socket, derr := net.dial_tcp(s.w.server.endpoint)
+		testing.expect(t, derr == nil)
+		defer net.close(socket)
+		net.send_tcp(socket, transmute([]u8)fmt.tprintf("POST /accounts HTTP/1.1\r\nHost: orcjo.test\r\nConnection: close\r\nContent-Length: %d\r\n%s%s\r\n", len(body), FORM, dev))
+		time.sleep(100 * time.Millisecond)
+		has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&role=viewer&own=a+long+enough!"), "HTTP/1.1 303")
+		net.send_tcp(socket, transmute([]u8)body)
+		buf: [4096]u8
+		n, _ := net.recv_tcp(socket, buf[:])
+		has(t, string(buf[:n]), "HTTP/1.1 403")
+		testing.expect(t, !strings.contains(request(t, &s, "GET", "/accounts", cookie), "later"))
+	}
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&role=viewer&password=viewers+only+2&repeated=viewers+only+2&own=a+long+enough!"), "HTTP/1.1 303")
+	has(t, request(t, &s, "GET", "/", dev), "/login")
+	dev = sign_in(t, &s, "dev", "viewers+only+2")
+	has(t, request(t, &s, "GET", "/", dev), "HTTP/1.1 200")
+	has(t, post(t, &s, cookie, "/accounts/edit", "name=dev&remove=1&own=a+long+enough!"), "HTTP/1.1 303")
+	has(t, request(t, &s, "GET", "/", dev), "/login")
+	has(t, request(t, &s, "GET", "/accounts", cookie), "Your account")
+
 	save :: proc(base, text: string, password := "") -> string {
 		return fmt.tprintf("base=%s&text=%s&password=%s", text_id(base), url_escape_string(text), url_escape_string(password))
 	}

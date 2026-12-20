@@ -34,8 +34,11 @@ To judge a report it helps to know what is at stake:
   web interface.
 - OrcJo runs workflows in machines it makes. Workflow code is not trusted: it comes from anyone
   who may run a workflow in a repository that a pool serves.
-- Every account of the web interface is an administrator. An administrator can change the whole
-  configuration, which decides where OrcJo sends its tokens and what its machines are made from.
+- An account of the web interface is an administrator's or a viewer's. An administrator can change
+  the whole configuration, which decides where OrcJo sends its tokens and what its machines are made
+  from. A viewer can change nothing, but sees the names of all repositories and jobs OrcJo runs,
+  private ones too, the logs of builds and of machines that failed, the names of pools, providers
+  and nodes, and the providers' error messages.
 - Whoever is root on OrcJo's host, or can read its environment file, its data directory or its
   log, has everything OrcJo has.
 
@@ -51,7 +54,7 @@ way the documentation warns about, it is yours.
 | You, who run OrcJo | The OrcJo project |
 |---|---|
 | Who can reach the web interface. It is made for a private network, behind a reverse proxy with TLS on the same host. **Do not open it to the Internet.** | The web interface itself: sign-in, setup, sessions, the checks on each request, and what each page shows |
-| Who gets an account. Every account is an administrator | That nobody without an account, and no other web site in an administrator's browser, can do what an administrator can |
+| Who gets an account, and whether it is an administrator's | That nobody without an account, no viewer, and no other web site in an administrator's browser, can do what an administrator can |
 | Forgejo, forgejo-runner, Proxmox VE, libvirt, QEMU, Podman, the reverse proxy and the operating systems: their settings and their updates | How OrcJo uses them: the requests it makes, the commands it runs, and what it does with their answers |
 | The tokens and keys: the rights you give them, the files they are in, and who can read those | That OrcJo keeps them out of its log, its pages, its database, build logs and job machines |
 | Which repositories a pool serves, and who may run workflows in them (in Forgejo: also which pull requests from forks are approved to run) | That a job only goes to a pool whose `labels`, `repos` and `scope` allow it |
@@ -66,7 +69,8 @@ script or file in `deploy/`, `templates/`, `images/` or `spikes/`, or the docume
 
 Examples:
 
-- **Web interface.** Getting in without an account or without the setup code. Taking over a
+- **Web interface.** Getting in without an account or without the setup code. A viewer changing
+  something, or seeing the configuration. Taking over a
   session. Getting past the limit on failed sign-ins. Making an administrator's browser do
   something from another web site (CSRF). Text from Forgejo, such as the name of a job, a
   repository or a branch, or from a job machine that runs as script in a page (XSS). Reading `/metrics` without a token
