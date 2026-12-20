@@ -417,6 +417,11 @@ runner_handle :: proc(r: Fj_Runner) -> (handle: string, ok: bool) {
 // for a job that was cancelled before it started polls forever and shows "idle".
 IDLE_GRACE :: 60 * time.Second
 
+// GONE_GRACE: how long a job VM may go on running after its runner is gone. Forgejo deletes the
+// ephemeral runner when its job ends, and the VM then powers itself off, which takes Windows the
+// longest.
+GONE_GRACE :: 60 * time.Second
+
 // Vm_Facts is what reap knows about a running job VM this tick.
 Vm_Facts :: struct {
 	uptime:         i64, // seconds on its job (job_age)
@@ -427,7 +432,8 @@ Vm_Facts :: struct {
 	runner_found:   bool,
 	runner_status:  string, // "active", "idle" or "offline"
 	idle_for:       time.Duration, // how long the runner has been idle in a row with its job gone
-	job_status:     string, // from Forgejo when the runner is idle with its job gone; "" if unknown
+	gone_for:       time.Duration, // how long the runner has been gone
+	job_status:     string, // from Forgejo when the runner is idle with its job gone, or has been gone for GONE_GRACE; "" if unknown
 }
 
 // job_over: a job in one of these states will never be run by anyone.
@@ -480,7 +486,10 @@ stuck_reason :: proc(p: Pool, f: Vm_Facts) -> (kind: End_Kind, reason: string) {
 		}
 	case !f.runner_checked:
 	case !f.runner_found:
-		if past_assign {
+		if past_assign && f.gone_for >= GONE_GRACE {
+			if job_over(f.job_status) {
+				return .Finished, fmt.tprintf("finished (job %s), but the VM did not power off within %.0fs", f.job_status, time.duration_seconds(f.gone_for))
+			}
 			return .Runner_Gone, "runner gone but VM still running"
 		}
 	case f.runner_status == "offline":

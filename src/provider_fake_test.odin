@@ -180,13 +180,13 @@ fake_build :: proc(p: ^Provider, b: ^Build) -> (id: string, err: string) {
 	f := fake_of(p)
 	sync.mutex_lock(&f.mu)
 	f.next += 1
-	f.builds += 1
 	id = fmt.tprintf("t%d", f.next)
 	fail := f.fail_build
 	sync.mutex_unlock(&f.mu)
 	build_machine(b, id)
 	sync.mutex_lock(&f.mu)
 	append(&f.machines, Fake_Machine{id = strings.clone(id), tags = strings.clone(build_tags(b.def.name)), status = strings.clone("running")})
+	f.builds += 1 // with its machine, so that a test that waits for the one finds the other
 	sync.mutex_unlock(&f.mu)
 	build_log(b, "fake build of %s", b.def.name)
 	build_output(b, "output <b>\n")
@@ -410,6 +410,61 @@ test_daemon_keeps_running_job :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(f.machines), 0)
 	free_all(context.temp_allocator)
 	wait_for_launches(d)
+}
+
+// Forgejo deletes the runner as soon as its job ends. The machine then gets time to power off, also
+// past assign_timeout. If it hangs in its shutdown, the job's result says whether it ended well.
+@(test)
+test_daemon_lets_finished_machine_power_off :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	How :: enum {
+		Powers_Off,
+		Hangs,
+		Hangs_Result_Unknown,
+	}
+	want := [How]End_Kind{.Powers_Off = .Finished, .Hangs = .Finished, .Hangs_Result_Unknown = .Runner_Gone}
+	for how in How {
+		d, f, fj_fake := fake_daemon(fmt.tprintf("poweroff%d", int(how)), 0)
+		d.cfg.pools[0].assign_timeout = 0 // the fake's machines are 1 second old
+		d.history = new(History)
+		d.history.metrics = metrics_make(d.cfg.pools)
+		d.history.batch = new(Event_Batch)
+		db, err := db_open(":memory:")
+		testing.expect_value(t, err, "")
+		d.history.db = db
+		if how != .Hangs_Result_Unknown {
+			fj_fake.done[11] = Fj_Job{id = 11, status = "success"}
+		}
+		append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
+		tick(d)
+		clear(&fj_fake.jobs)
+		runner := pop(&fj_fake.runners)
+		tick(d)
+		tick(d)
+		testing.expect_value(t, len(f.machines), 1)
+		testing.expect_value(t, len(d.gone_since), 1)
+
+		// Forgejo has it after all: the grace starts over if it goes again.
+		append(&fj_fake.runners, runner)
+		fj_fake.runners[0].status = "active"
+		tick(d)
+		testing.expect_value(t, len(d.gone_since), 0)
+		clear(&fj_fake.runners)
+		tick(d)
+		testing.expect_value(t, len(f.machines), 1)
+
+		if how == .Powers_Off {
+			f.machines[0].status = "stopped"
+		} else {
+			for _, &since in d.gone_since {
+				since = time.time_add(since, -GONE_GRACE)
+			}
+		}
+		tick(d)
+		testing.expect_value(t, len(f.machines), 0)
+		testing.expect_value(t, len(d.gone_since), 0)
+		testing.expectf(t, d.history.metrics.pools[0].removed[want[how]] == 1, "%v: removed %v", how, d.history.metrics.pools[0].removed)
+	}
 }
 
 @(test)
@@ -940,6 +995,20 @@ wait_for_builds :: proc(d: ^Daemon) {
 	}
 }
 
+// wait_for_build_start waits for build number n: its thread counts it, some time after the tick that
+// starts the thread.
+@(private = "file")
+wait_for_build_start :: proc(t: ^testing.T, f: ^Fake_Provider, n: int, loc := #caller_location) {
+	started := 0
+	since := time.now()
+	for started < n && time.since(since) < 10 * time.Second {
+		time.sleep(time.Millisecond)
+		sync.guard(&f.mu)
+		started = f.builds
+	}
+	testing.expect_value(t, started, n, loc = loc)
+}
+
 // age says that a template was built long ago.
 @(private = "file")
 age :: proc(f: ^Fake_Provider, id: string, built: i64) {
@@ -981,7 +1050,7 @@ test_daemon_builds_templates :: proc(t: ^testing.T) {
 	tick(d)
 	tick(d)
 	tick(d)
-	testing.expect_value(t, f.builds, 1)
+	wait_for_build_start(t, f, 1)
 	testing.expect_value(t, fake_ids(f), "t1")
 	testing.expect_value(t, len(d.shared.cur.templates), 0)
 
@@ -1083,7 +1152,7 @@ test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
 	}
 	tick(d)
 	s = d.shared.cur
-	testing.expect_value(t, f.builds, 2)
+	wait_for_build_start(t, f, 2)
 	testing.expect(t, s.targets[0].building != "" && !s.targets[0].stopping)
 	testing.expect_value(t, len(d.shared.build_asks), 0)
 
@@ -1119,7 +1188,7 @@ test_daemon_build_fails_and_stops :: proc(t: ^testing.T) {
 		build_ask(d.shared, "lin", "fk", "", "jo")
 	}
 	tick(d)
-	testing.expect_value(t, f.builds, 3)
+	wait_for_build_start(t, f, 3)
 	d.shared.restart_at = time.time_add(time.now(), -2 * time.Second)
 	testing.expect(t, !restart_due(d), "a build runs")
 	tick(d)
@@ -1218,7 +1287,16 @@ test_daemon_writes_builds :: proc(t: ^testing.T) {
 		sync.guard(&d.shared.mu)
 		build_ask(d.shared, "lin", "fk", "", "jo <i>")
 	}
-	tick(d)
+	// The build's thread writes its output when it gets to it, and the tick after that stores it.
+	for since := time.now(); time.since(since) < 10 * time.Second; {
+		tick(d)
+		if list, _ := builds_recent(db, 1); len(list) == 1 {
+			if _, output, _, _ := build_find(db, list[0].handle); strings.contains(output, "output <b>") {
+				break
+			}
+		}
+		time.sleep(time.Millisecond)
+	}
 	tick(d)
 	list, lerr := builds_recent(db, 10)
 	testing.expect_value(t, lerr, "")

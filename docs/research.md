@@ -587,8 +587,10 @@ Each poll (default 5 s):
 1. List cluster VMs. VMs tagged `orcjo-job` are job VMs (state lives only in tags).
 2. List waiting jobs once per scope, with the union of that scope's pool labels.
 3. Reap job VMs that are stopped (job done), too old (`max_lifetime`), or past `assign_timeout`
-   while their job is still waiting or their runner is gone or offline. A VM whose job has left the
-   waiting list while its runner stays idle for 60 s is reaped at any age (see §15).
+   while their job is still waiting or their runner is offline or has been gone for 60 s
+   (`GONE_GRACE`: a runner goes when its job ends, and the VM then needs time to power off). A VM
+   whose job has left the waiting list while its runner stays idle for 60 s is reaped at any age
+   (see §15). Both times are kept in memory, so `--once` never sees them pass.
 4. For each waiting job not already served: pick the first pool (by name) whose labels cover
    all of its runs-on, check `max`, pick the template on the online node with the most free
    memory, and start a launch thread: ephemeral runner (description `orcjo:<handle>`) → linked
