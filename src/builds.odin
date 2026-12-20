@@ -300,11 +300,12 @@ last_build :: proc(machines: []Machine, definition, node: string) -> (built: i64
 	return
 }
 
+// template_listed: whether the platform's list has a template with all that last_build goes by.
 @(private = "file")
-template_listed :: proc(machines: []Machine, node, id: string) -> bool {
+template_listed :: proc(machines: []Machine, definition, node, id: string) -> bool {
 	for m in machines {
-		if m.id == id && m.node == node {
-			return m.template
+		if name, _ := template_of(m) or_continue; m.id == id && m.node == node {
+			return name == definition
 		}
 	}
 	return false
@@ -428,7 +429,7 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 					due := t.next != 0 && unix >= t.next && time.diff(now, t.retry_at) <= 0
 					if id, made := done[key]; due && made {
 						// Proxmox's list says only some seconds later that a machine is a template.
-						due = template_listed(tp[pi].machines, node, id)
+						due = template_listed(tp[pi].machines, def.name, node, id)
 					}
 					place, need := Mem_Place{pi, node}, build_memory(pr, def)
 					if (asked || due) && !memory_fits(d, place, need) {
