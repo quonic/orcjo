@@ -52,6 +52,7 @@ Event_Kind :: union {
 	Build_Started,
 	Build_Output,
 	Build_Ended,
+	Machine_Log,
 }
 
 Launch_Started :: struct {
@@ -173,6 +174,8 @@ record :: proc(d: ^Daemon, what: Event_Kind) {
 		copied = Build_Output{strings.clone(v.handle, a), strings.clone(v.text, a)}
 	case Build_Ended:
 		copied = Build_Ended{strings.clone(v.handle, a), strings.clone(v.template, a), v.result, strings.clone(v.err, a)}
+	case Machine_Log:
+		copied = Machine_Log{strings.clone(v.handle, a), v.pool, strings.clone(v.machine, a), strings.clone(v.node, a), strings.clone(v.why, a), strings.clone(v.text, a), strings.clone(v.err, a)} // the pool is the config's
 	}
 	if h.batch.events == nil {
 		h.batch.events = make([dynamic]Event, 0, 16, a)
@@ -292,6 +295,12 @@ write_event :: proc(db: Db, e: Event) -> (err: string) {
 		_, err = db_run(db, "UPDATE builds SET log = log || ? WHERE handle = ?", v.text, v.handle)
 	case Build_Ended:
 		_, err = db_run(db, "UPDATE builds SET ended = ?, result = ?, template = ?, error = ? WHERE handle = ?", e.at, build_result_names[v.result], v.template, v.err, v.handle)
+	case Machine_Log:
+		if _, err = db_run(db, "INSERT INTO machine_logs (at, handle, pool, machine, node, why, log, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", e.at, v.handle, v.pool, v.machine, v.node, v.why, v.text, v.err); err != "" {
+			return
+		}
+		// A job that fails again and again must not fill the disk.
+		_, err = db_run(db, "DELETE FROM machine_logs WHERE handle = ?1 AND id NOT IN (SELECT id FROM machine_logs WHERE handle = ?1 ORDER BY id DESC LIMIT ?2)", v.handle, i64(MACHINE_LOGS_PER_JOB))
 	}
 	return
 }
@@ -416,6 +425,9 @@ history_prune :: proc(db: Db, before: i64) -> (err: string) {
 		return
 	}
 	if _, err = db_run(db, "DELETE FROM failures WHERE at < ?", before); err != "" {
+		return
+	}
+	if _, err = db_run(db, "DELETE FROM machine_logs WHERE at < ?", before); err != "" {
 		return
 	}
 	if _, err = db_run(db, "DELETE FROM repos WHERE id NOT IN (SELECT repo_id FROM jobs)"); err != "" {

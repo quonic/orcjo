@@ -170,3 +170,18 @@ test_podman_config :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(err, c.want), "want %q in %q", c.want, err)
 	}
 }
+
+@(test)
+test_podman_logs :: proc(t: ^testing.T) {
+	p := pod_test_provider()
+	pod_reply = {status = 200, sent = true, body = transmute([]u8)string("\x01\x00\x00\x00\x00\x00\x00\x04one\n\x02\x00\x00\x00\x00\x00\x00\x04two\n\x01\x00\x00\x00\x00\x00\xff\xffcut")}
+	text, err := pod_logs(&p, "", "orcjo-x-1", .Linux)
+	testing.expect(t, err == "" && text == "one\ntwo\ncut", text)
+	testing.expect(t, strings.has_suffix(pod_seen[0].url, "/containers/orcjo-x-1/logs?stdout=true&stderr=true&tail=60"), pod_seen[0].url)
+	testing.expect(t, pod_seen[0].body_max > 0)
+	testing.expect_value(t, pod_log_text(transmute([]u8)string("plain text, longer than a header")), "plain text, longer than a header")
+	testing.expect_value(t, pod_log_text(nil), "")
+	pod_reply = {status = 404, sent = true, body = transmute([]u8)string(`{"message":"no such container"}`)}
+	_, err = pod_logs(&p, "", "orcjo-x-1", .Linux)
+	testing.expect(t, strings.contains(err, "no such container"), err)
+}

@@ -49,6 +49,7 @@ libvirt_provider := Provider_Type {
 	set_tags        = lv_set_tags,
 	agent_ping      = lv_ping,
 	write_file      = lv_write_file,
+	logs            = lv_logs,
 	build           = lv_build,
 	remove_template = lv_remove_template,
 }
@@ -406,6 +407,12 @@ lv_write_file :: proc(p: ^Provider, node, id, path, content: string) -> (err: st
 		return fmt.tprintf("libvirt: writing %s in %s: %s", path, id, truncate(errors != "" ? errors : "no confirmation from the guest agent", 300))
 	}
 	return
+}
+
+lv_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: string) {
+	b: Build // nothing stops it but the time
+	out, _, ran, eerr := lv_guest_exec(p, &b, id, machine_log_command(kind), MACHINE_LOG_TIMEOUT)
+	return machine_log_result(p, node, id, out, ran, eerr)
 }
 
 // between returns what is after the first `open` and before the next `close`, or "".

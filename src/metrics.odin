@@ -112,7 +112,7 @@ metrics_count :: proc(m: ^Metrics, what: Event_Kind, now: time.Time) {
 		}
 	case Orphan_Deleted:
 		m.orphans += 1
-	case Repo_Named, Build_Started, Build_Output, Build_Ended:
+	case Repo_Named, Build_Started, Build_Output, Build_Ended, Machine_Log:
 	}
 }
 
