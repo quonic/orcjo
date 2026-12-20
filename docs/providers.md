@@ -445,6 +445,7 @@ whose `data` field holds the state that `open` returned.
 | `set_tags(node, id, tags, description)` | Optional. Replace the tags of a running machine. Without it, the provider's pools cannot have warm machines. |
 | `agent_ping(node, id)` | Say whether the agent inside the machine answers. |
 | `write_file(node, id, path, content)` | Write a whole file inside the running machine. This is how the mailbox is delivered. |
+| `logs(node, id, os)` | Optional. Return the end of what the machine wrote about its job, some 4 KB. OrcJo asks for it before it destroys a machine that failed, in a thread of its own, and shows it on the job's page. It must come to an end, and say so in `err` if the machine does not answer. |
 | `build(build)` | Optional. Build a template for `build.def` on `build.node` and return its id. See below. |
 | `build_check(definition)` | Optional. Say what is wrong with a definition for this provider, when the configuration is read. |
 | `remove_template(node, id)` | Optional. Remove a template with its disks. Without it, OrcJo removes no old templates there. |

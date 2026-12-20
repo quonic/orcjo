@@ -272,3 +272,29 @@ test_run_command :: proc(t: ^testing.T) {
 	_, _, _, err = run_command({"sleep", "30"}, "", 1)
 	testing.expect(t, strings.contains(err, "no answer within 1 s") && time.tick_since(start) < 5 * time.Second, err)
 }
+
+@(test)
+test_libvirt_logs :: proc(t: ^testing.T) {
+	running, off := Lv_Reply{out = "<domain type='kvm' id='3'>\n  <name>a</name>\n</domain>\n"}, Lv_Reply{out = "<domain type='kvm'>\n  <name>a</name>\n</domain>\n"}
+	p := lv_test_provider({out = `{"return":{"pid":7}}`}, {out = `{"return":{"exited":true,"exitcode":0,"out-data":"b25lCnR3bwo="}}`}, running)
+	text, err := lv_logs(&p, "", "a", .Linux)
+	testing.expect(t, err == "" && text == "one\ntwo\n", text)
+	testing.expect(t, strings.contains(lv_seen[0], "orcjo-bootstrap"), lv_seen[0])
+
+	// With as much as this, the first line is half a line.
+	long := strings.concatenate({"half a key\n", strings.repeat("x", MACHINE_LOG_CUT, context.temp_allocator)}, context.temp_allocator)
+	text, err = machine_log_result(&p, "", "a", long, true, "")
+	testing.expect_value(t, len(text), MACHINE_LOG_CUT)
+
+	none := Lv_Reply{errors = "error: guest agent is not connected", code = 1}
+	p = lv_test_provider(none, off)
+	_, err = lv_logs(&p, "", "a", .Windows)
+	testing.expect_value(t, err, "it is off")
+	testing.expect(t, strings.contains(lv_seen[0], `bootstrap.log`), lv_seen[0])
+	p = lv_test_provider(none, running, none)
+	_, err = lv_logs(&p, "", "a", .Linux)
+	testing.expect_value(t, err, "the guest agent does not answer")
+	p = lv_test_provider(none, running, {out = `{"return":{}}`})
+	_, err = lv_logs(&p, "", "a", .Linux)
+	testing.expect(t, strings.contains(err, "did not take the command"), err)
+}

@@ -66,6 +66,7 @@ Daemon :: struct {
 	first_seen:    map[string]time.Time, // waiting job -> when it was first listed, for history and notifier (main thread only)
 	notifier:      ^Notifier, // tells people what needs attention; nil if it is off
 	pool_failures: map[string]int, // pool -> launches and warm machines that failed since the last one that worked (guarded by mu; keys are pool names)
+	leaving:       map[string]bool, // keys of job VMs whose last words are read before they go (guarded by mu; keys heap-owned); see machine_farewell
 	// Template builds (builds.odin).
 	builds:          [dynamic]^Build, // the ones that run (guarded by mu)
 	build_failed:    map[string]Build_Failure, // target -> its last build, if that failed (guarded by mu; keys heap-owned)
@@ -283,7 +284,7 @@ restart_due :: proc(d: ^Daemon) -> bool {
 		return false
 	}
 	sync.guard(&d.mu)
-	making := len(d.launching) + builds_running(d)
+	making := len(d.launching) + len(d.leaving) + builds_running(d)
 	for _, n in d.filling {
 		making += n
 	}
@@ -321,6 +322,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.first_seen = make(map[string]time.Time)
 	d.pool_failed = make(map[string]time.Time)
 	d.pool_failures = make(map[string]int)
+	d.leaving = make(map[string]bool)
 	d.build_failed = make(map[string]Build_Failure)
 	d.build_leftovers = make(map[string]bool)
 	d.remove_failed = make(map[string]time.Time)
@@ -333,7 +335,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 wait_for_launches :: proc(d: ^Daemon) {
 	for {
 		sync.mutex_lock(&d.mu)
-		n := len(d.launching)
+		n := len(d.launching) + len(d.leaving)
 		sync.mutex_unlock(&d.mu)
 		if n == 0 {
 			return
@@ -386,6 +388,10 @@ run_tick :: proc(d: ^Daemon) {
 	filling_vms := make(map[string]bool, len(d.filling_vms), context.temp_allocator)
 	for k in d.filling_vms {
 		filling_vms[strings.clone(k, context.temp_allocator)] = true
+	}
+	d.view.leaving = make(map[string]bool, len(d.leaving), context.temp_allocator)
+	for k in d.leaving {
+		d.view.leaving[strings.clone(k, context.temp_allocator)] = true
 	}
 	failing := make(map[string]bool, len(d.pool_failed), context.temp_allocator)
 	for k, t in d.pool_failed {
@@ -575,7 +581,8 @@ waiting_jobs :: proc(d: ^Daemon) -> []Scope_Jobs {
 	return out[:]
 }
 
-// reap destroys a job VM that is done, stuck or too old. Returns true if it was destroyed.
+// reap destroys a job VM that is done, stuck or too old. Returns true if it was destroyed: one that
+// failed at its job goes a little later, with machine_farewell.
 // listed holds the status of every job in Forgejo's lists, by handle: jobs that wait for a runner,
 // and jobs that are running. scope_ok says which scopes' lists could be read this tick. The
 // decision itself is stuck_reason's (model.odin).
@@ -583,10 +590,15 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 	p, known := pool_by_name(d.cfg.pools, o.pool)
 	scope := p.scope if known else "admin"
 	key := owned_key(d, o)
+	if d.view.leaving[key] {
+		return false
+	}
 	kind: End_Kind
 	reason: string
 	user, wanted := removal_of(d, o)
 	switch {
+	case o.status == "stopped" && listed[o.handle] == "waiting":
+		kind, reason = .Finished, "powered off before its runner took the job"
 	case o.status == "stopped":
 		kind, reason = .Finished, "finished (powered off)"
 	case !known:
@@ -627,16 +639,14 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 		return false
 	}
 	log.infof("vm %s (pool %s, job %s): %s; destroying", key, o.pool, o.handle, reason)
-	record(d, Ended{vm = o, kind = kind, reason = reason})
-	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
-	d.view.destroyed[key] = true
 	key_drop(&d.idle_since, key)
 	key_drop(&d.gone_since, key)
-	if o.runner_id != 0 {
-		if err := fj_delete_runner(d.fj, scope, o.runner_id); err != "" {
-			log.warnf("deleting runner %d: %s", o.runner_id, err)
-		}
+	if d.history != nil && known && d.cfg.providers[o.provider].type.logs != nil && machine_log_wanted(kind, listed[o.handle] == "waiting") {
+		machine_farewell(d, o, kind, reason, scope)
+		return false
 	}
+	remove_job_vm(d, o, kind, reason, scope)
+	d.view.destroyed[key] = true
 	return true
 }
 
@@ -1188,6 +1198,9 @@ launch :: proc(a: ^Launch_Args) {
 			log.errorf("job %d: %s%s", a.job_id, err, "; trying again" if retry_now else "")
 			record(d, Launch_Failed{handle = a.handle, pool = pool.name, stage = stage, err = err})
 			if id != "" {
+				#partial switch stage {
+				case .Agent, .Token, .Job: machine_log_take(d, pool, a.tpl.node, id, a.handle, err, runner.token, silent = stage == .Agent)
+				}
 				destroy_vm(d, pool.provider, a.tpl.node, id, true)
 			}
 			if runner.id != 0 {

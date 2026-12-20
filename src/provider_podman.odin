@@ -47,6 +47,7 @@ podman_provider := Provider_Type {
 	status          = pod_status,
 	agent_ping      = pod_ping,
 	write_file      = pod_write_file,
+	logs            = pod_logs,
 	build           = pod_build,
 	build_check     = pod_build_check,
 	remove_template = pod_remove_image,
@@ -124,7 +125,7 @@ pod_parse_template :: proc(s: string) -> (t: Template, ok: bool) {
 }
 
 // pod_request sends one request to the libpod API. ok lists the HTTP statuses that mean success.
-pod_request :: proc(p: ^Provider, method, path: string, ok: []int, body: []u8 = nil, content_type := "", timeout := 60) -> (resp: Http_Response, err: string) {
+pod_request :: proc(p: ^Provider, method, path: string, ok: []int, body: []u8 = nil, content_type := "", timeout := 60, body_max := 0) -> (resp: Http_Response, err: string) {
 	pod := pod_of(p)
 	socket: string
 	if socket, err = host_socket_path(&pod.socket); err != "" {
@@ -141,6 +142,7 @@ pod_request :: proc(p: ^Provider, method, path: string, ok: []int, body: []u8 = 
 		body        = body,
 		unix_socket = socket,
 		timeout     = timeout,
+		body_max    = body_max,
 	}
 	if resp, err = pod.transport(req); err != "" {
 		return
@@ -338,6 +340,31 @@ pod_write_file :: proc(p: ^Provider, node, id, path, content: string) -> (err: s
 	target := pod_path(id, fmt.tprintf("/archive?path=%s", url_escape_string(path[:slash])))
 	_, err = pod_request(p, "PUT", target, {200}, archive, "application/x-tar")
 	return
+}
+
+// pod_logs returns the end of the container's log, whether it runs or not.
+pod_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: string) {
+	resp: Http_Response
+	if resp, err = pod_request(p, "GET", pod_path(id, "/logs?stdout=true&stderr=true&tail=60"), {200}, timeout = 20, body_max = 1 << 20); err != "" {
+		return
+	}
+	return pod_log_text(resp.body), ""
+}
+
+// pod_log_text puts the pieces of a container's log together. Each has a header of 8 bytes: the
+// stream (0 to 2), three zeros, and how long the piece is.
+pod_log_text :: proc(data: []u8) -> string {
+	b := strings.builder_make(0, len(data), context.temp_allocator)
+	rest := data
+	for len(rest) >= 8 && rest[0] <= 2 && rest[1] == 0 && rest[2] == 0 && rest[3] == 0 {
+		n := int(rest[4]) << 24 | int(rest[5]) << 16 | int(rest[6]) << 8 | int(rest[7])
+		rest = rest[8:]
+		n = min(n, len(rest))
+		strings.write_bytes(&b, rest[:n])
+		rest = rest[n:]
+	}
+	strings.write_bytes(&b, rest) // without headers, as with a terminal
+	return strings.to_string(b)
 }
 
 // tar_one_file makes a ustar archive with one regular file, mode 0600, owned by root.

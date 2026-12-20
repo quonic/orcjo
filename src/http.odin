@@ -24,6 +24,7 @@ Http_Request :: struct {
 	resolve: []string, // curl RESOLVE entries, "host:port:address"
 	timeout: int, // seconds, whole transfer; 0 = 60
 	unix_socket: string, // connect to this Unix socket instead of the URL's host
+	body_max: int, // the most bytes of an answer to take, more is an error; 0 = any
 	follow:  bool, // go where the server sends the request on to (https only), as a download site's mirrors need
 	// For an answer that comes in over minutes: stream is given each piece as it arrives (the
 	// response's body then stays empty), and the transfer ends early once abort says so. Both
@@ -40,11 +41,22 @@ http_init :: proc() -> bool {
 }
 
 @(private = "file")
+Http_Body :: struct {
+	data: [dynamic]u8,
+	max:  int,
+	over: bool, // there was more
+}
+
+@(private = "file")
 write_body :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, outstream: rawptr) -> c.size_t {
 	context = runtime.default_context()
-	buf := cast(^[dynamic]u8)outstream
+	in_body := cast(^Http_Body)outstream
 	n := int(size * nitems)
-	append(buf, ..buffer[:n])
+	if in_body.max > 0 && len(in_body.data) + n > in_body.max {
+		in_body.over = true
+		return 0 // ends the transfer
+	}
+	append(&in_body.data, ..buffer[:n])
 	return c.size_t(n)
 }
 
@@ -75,7 +87,7 @@ http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 	defer curl.easy_cleanup(h)
 
 	ta := context.temp_allocator
-	body := make([dynamic]u8, 0, 4096, ta)
+	body := Http_Body{data = make([dynamic]u8, 0, 4096, ta), max = req.body_max}
 	errbuf: [256]u8 // CURL_ERROR_SIZE
 
 	curl.easy_setopt(h, .URL, strings.clone_to_cstring(req.url, ta))
@@ -136,6 +148,9 @@ http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 	}
 
 	rc := curl.easy_perform(h)
+	if body.over {
+		return {sent = true}, fmt.tprintf("%s %s: the answer is longer than %d bytes", method, req.url, req.body_max)
+	}
 	request_size: c.long
 	curl.easy_getinfo(h, .REQUEST_SIZE, &request_size)
 	if rc != .E_OK {
@@ -147,7 +162,7 @@ http_do :: proc(req: Http_Request) -> (resp: Http_Response, err: string) {
 	}
 	status: c.long
 	curl.easy_getinfo(h, .RESPONSE_CODE, &status)
-	return Http_Response{status = int(status), body = body[:], sent = true}, ""
+	return Http_Response{status = int(status), body = body.data[:], sent = true}, ""
 }
 
 // form_encode builds an application/x-www-form-urlencoded body from key/value pairs.

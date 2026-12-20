@@ -113,6 +113,9 @@ Provider_Type :: struct {
 	agent_ping:      proc(p: ^Provider, node, id: string) -> bool,
 	// write_file writes a whole file inside the running machine (the mailbox, model.odin).
 	write_file:      proc(p: ^Provider, node, id, path, content: string) -> (err: string),
+	// logs returns the end of what the machine wrote about its job, some 4 KB, for people
+	// (machine_log.odin). It may take a while, but must come to an end. Optional.
+	logs:            proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: string),
 
 	// Building templates (builds.odin). Optional (nil): the provider's templates are then built
 	// some other way, such as the scripts in templates/.

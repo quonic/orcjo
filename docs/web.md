@@ -238,9 +238,19 @@ run jobs: without it, it still finds its machines, and you only lose the history
 configurations, and set up the web interface again.
 
 The history has each job's name, repository, labels, pool, machine, times and result, and the error
-of each launch that failed. It has no logs: those stay in Forgejo. OrcJo asks Forgejo once for the
+of each launch that failed. The logs of the jobs stay in Forgejo. OrcJo asks Forgejo once for the
 result of each job when its machine is gone, for which its token needs `read:repository`; without
 it, results and run times stay unknown.
+
+When a machine fails at its job (its launch fails once it runs, its runner never takes the job or
+goes away, or it switches itself off first), OrcJo reads the end of what OrcJo's script and the
+runner wrote there before it destroys the machine, and the job's page shows it. That is at most
+8000 bytes, of the last 3 such machines of a job, and goes with the rest of the history after
+`history_days`. Reading takes up to about a minute if the machine is in a bad way; it counts against its
+pool's `max` until then. The log has no output of the job's steps, but a job can write to it, so
+read it as you would a job's log. OrcJo replaces the runner's token and everything with 32 or more
+hexadecimal digits in a row with "…". On Proxmox, OrcJo's token needs
+`VM.GuestAgent.Unrestricted` for this; without it, the page says that the log could not be read.
 
 Sessions end after 7 days without use, and after 30 days in any case. After 10 failed sign-ins from
 one address within 15 minutes, OrcJo refuses more from it until the 15 minutes are over.
@@ -253,6 +263,7 @@ one address within 15 minutes, OrcJo refuses more from it until the 15 minutes a
 | `src/web.odin` | Server, routes and request checks; the only file that uses `core:http/server` |
 | `src/web_pages.odin` | The pages, as HTML |
 | `src/web_history.odin`, `src/web_charts.odin` | The pages about the past, and their charts |
+| `src/machine_log.odin` | What machines that failed wrote last |
 | `src/actions.odin` | Pausing pools and removing machines |
 | `src/web_config.odin` | The Configuration pages |
 | `src/config_edit.odin` | Changes, checks and saves `orcjo.ini`, and keeps its versions |

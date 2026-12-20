@@ -325,6 +325,7 @@ proxmox_provider := Provider_Type {
 	set_tags        = pve_set_tags,
 	agent_ping      = pve_provider_ping,
 	write_file      = pve_write_file,
+	logs            = pve_logs,
 	build_check     = pve_build_check,
 	build           = pve_build,
 	remove_template = pve_provider_destroy,
@@ -513,4 +514,12 @@ pve_provider_ping :: proc(p: ^Provider, node, id: string) -> bool {
 pve_write_file :: proc(p: ^Provider, node, id, path, content: string) -> string {
 	vmid, err := vmid_of(id)
 	return err if err != "" else pve_agent_file_write(api_of(p), node, vmid, path, content)
+}
+
+pve_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: string) {
+	vmid: int
+	if vmid, err = vmid_of(id); err != "" {return}
+	b: Build // nothing stops it but the time
+	out, _, ran, eerr := pve_guest_exec(api_of(p), &b, node, vmid, machine_log_command(kind), MACHINE_LOG_TIMEOUT)
+	return machine_log_result(p, node, id, out, ran, eerr)
 }

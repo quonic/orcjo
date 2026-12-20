@@ -141,6 +141,20 @@ migrations := [?]cstring {
 		log        TEXT NOT NULL DEFAULT ''
 	) STRICT;
 	CREATE INDEX builds_started ON builds(started);`,
+	// What machines that failed at their job wrote last (machine_log.odin).
+	`CREATE TABLE machine_logs (
+		id      INTEGER PRIMARY KEY,
+		at      INTEGER NOT NULL,
+		handle  TEXT NOT NULL, -- the job's
+		pool    TEXT NOT NULL,
+		machine TEXT NOT NULL, -- provider/id
+		node    TEXT NOT NULL DEFAULT '',
+		why     TEXT NOT NULL, -- what was wrong with it
+		log     TEXT NOT NULL,
+		error   TEXT NOT NULL DEFAULT '' -- why there is no log
+	) STRICT;
+	CREATE INDEX machine_logs_handle ON machine_logs(handle);
+	CREATE INDEX machine_logs_at ON machine_logs(at);`,
 }
 
 // db_open opens (or makes) the database and brings its schema up to date: the web interface's, or
