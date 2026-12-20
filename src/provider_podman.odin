@@ -54,6 +54,8 @@ podman_provider := Provider_Type {
 	build_check     = pod_build_check,
 	remove_template = pod_remove_image,
 	mark_template   = pod_mark_image,
+	check_template  = pod_check_template,
+	forget          = proc(p: ^Provider) {host_socket_forget(&(^Podman)(p.data).socket)},
 }
 
 POD_LABEL_TAGS :: "orcjo.tags"
@@ -408,4 +410,17 @@ tar_one_file :: proc(name: string, content: []u8, mtime: i64, allocator := conte
 	copy(h[148:], fmt.tprintf("%06o\x00 ", sum))
 	copy(out[BLOCK:], content)
 	return out, true
+}
+
+// pod_check_template: an image may be one that OrcJo's tags are not on, so it is not in pod_list.
+@(private = "file")
+pod_check_template :: proc(p: ^Provider, t: Template, listed: bool, c: ^Checks) -> bool {
+	if listed {
+		return true
+	}
+	if _, err := pod_request(p, "GET", fmt.tprintf("images/%s/exists", t.id), {204}); err != "" {
+		check_note(c, .Failed, fmt.tprintf("provider %s", p.name), "image %s: %s. Build it, or change the pool's `templates`", t.id, err)
+		return false
+	}
+	return true
 }

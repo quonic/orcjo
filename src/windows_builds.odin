@@ -24,7 +24,7 @@ WIN_UPDATE_ROUNDS :: 6 // Windows Update is asked again after each restart, at m
 WIN_STAGES :: `C:\orcjo-build\orcjo-build.ps1` // build.ps1, where setup.ps1 puts it
 WIN_KEY_PRESSES :: 25 // one a second, at the "Press any key to boot from CD or DVD" prompt
 WIN_BOOT_TRIES :: 3 // how often the VM is started to meet that prompt
-WIN_BOOT_CHECKS :: 48 // one every five seconds: has the installer begun to write to the disk?
+WIN_BOOT_CHECKS :: 48 // one every five seconds: has the installer begun to write to the disk? More at each try
 WIN_BOOT_WRITTEN :: 16 << 20 // bytes; the firmware alone writes next to nothing
 
 // Win_Guest: how a Windows build reaches its VM.
@@ -178,7 +178,7 @@ windows_boot_installer :: proc(g: ^Win_Guest) -> (err: string) {
 			return fmt.tprintf("could not press a key at the installer's prompt: %s", key_err)
 		}
 		known := false
-		for _ in 0 ..< WIN_BOOT_CHECKS {
+		for _ in 0 ..< try * WIN_BOOT_CHECKS { // a slow host may need longer than the first time allows
 			bytes, ok := g.written(g)
 			if ok && bytes >= WIN_BOOT_WRITTEN {
 				return ""

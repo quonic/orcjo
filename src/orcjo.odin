@@ -140,6 +140,7 @@ main :: proc() {
 	once := false
 	test_notify := false
 	cache_server := false
+	check := false
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
@@ -155,8 +156,10 @@ main :: proc() {
 			test_notify = true
 		case "--cache-server":
 			cache_server = true
+		case "--check":
+			check = true
 		case "-h", "--help":
-			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --test-notify | --cache-server | --version]")
+			fmt.println("usage: orcjo [-c orcjo.ini] [--env-file .env] [--once | --check | --test-notify | --cache-server | --version]")
 			return
 		case "--version":
 			fmt.println("orcjo", VERSION)
@@ -189,7 +192,7 @@ main :: proc() {
 		fmt.eprintln("orcjo:", err)
 		os.exit(1)
 	}
-	if test_notify {
+	if test_notify || check {
 		// Started by hand, OrcJo lacks the data directory that systemd gives it. This needs none.
 		getenv = proc(key: string) -> string {
 			v := os.get_env(key, context.temp_allocator)
@@ -216,6 +219,17 @@ main :: proc() {
 		os.exit(1)
 	}
 
+	if check {
+		c: Checks
+		check_setup(&c, &cfg, forgejo_make(cfg.forgejo_url, cfg.forgejo_token), normal_text(string(src)))
+		good := check_print(&c)
+		for &pr in cfg.providers {
+			if pr.type.forget != nil {
+				pr.type.forget(&pr)
+			}
+		}
+		os.exit(0 if good else 1) // os.exit, so that ssh tunnels end with it
+	}
 	if test_notify {
 		if cfg.notify.url == "" {
 			fmt.eprintln("orcjo: the configuration has no [notify] section")
@@ -830,8 +844,12 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 				destroy_warm(d, pop(&list), "the pool is paused")
 			}
 		}
+		off := false // the pool has a warm count, but not at this hour
+		for q, i in d.cfg.pools {
+			off |= q.name == pool && q.warm > 0 && i < len(d.view.warm_off) && d.view.warm_off[i]
+		}
 		for len(list) > p.warm {
-			destroy_warm(d, pop(&list), fmt.tprintf("above the pool's warm count (%d)", p.warm) if p.warm > 0 || len(p.warm_hours) == 0 else "outside the pool's warm_hours")
+			destroy_warm(d, pop(&list), "outside the pool's warm_hours" if off else fmt.tprintf("above the pool's warm count (%d)", p.warm))
 		}
 		in_use[pool] += len(list)
 	}

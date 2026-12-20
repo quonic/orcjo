@@ -225,6 +225,21 @@ differs from the script's in where things are:
 **Podman needs** nothing more. The image is built on the host through its API, as
 `localhost/orcjo-runner:NAME-DATE-TIME`.
 
+### What the Proxmox token needs
+
+`orcjo --check` says which of these the token lacks. For job VMs:
+
+- on the resource pool (`/pool/orcjo`): `VM.Allocate`, `VM.Audit`, `VM.Clone`, `VM.Config.Options`,
+  `VM.PowerMgmt`, `VM.GuestAgent.Audit` and `VM.GuestAgent.FileWrite`; to read what a machine that
+  failed wrote last, also `VM.GuestAgent.Unrestricted`;
+- on each storage that a template's disks are on: `Datastore.AllocateSpace`;
+- on `/nodes`: `Sys.Audit`, to see how much memory each node has free (without it, OrcJo may choose
+  a full node);
+- on the bridge of the VMs' network (`/sdn/zones/localnetwork/vmbr0`): `SDN.Use`.
+
+To build templates it needs more, which is listed [above](#templates-that-orcjo-builds), and
+`Datastore.AllocateSpace` on each `storage` in a `[template.NAME]` section.
+
 ### Windows templates that OrcJo builds
 
 `base = windows-2025` installs Windows Server 2025 Standard with Desktop Experience from an ISO, on
@@ -488,6 +503,9 @@ whose `data` field holds the state that `open` returned.
 | `build_check(definition)` | Optional. Say what is wrong with a definition for this provider, when the configuration is read. |
 | `remove_template(node, id)` | Optional. Remove a template with its disks. Without it, OrcJo removes no old templates there. |
 | `mark_template(node, id, tags, rejected)` | Optional. Replace the tags of a template, so that `list` returns `tags` for it. They are its old ones with `orcjo-rejected` added or taken away; `rejected` says which, for a platform that can't change tags. Without it, nobody can go back to the template before. |
+| `check(definitions, checks)` | Optional. For `orcjo --check`: note what is wrong with the provider's setup that `list` and `nodes` don't show, such as rights or storages. It must not change anything. |
+| `check_template(template, listed, checks)` | Optional. For `orcjo --check`: say whether machines can be made from a template, and note why not. Without it, a template is good if `list` has it. |
+| `forget()` | Optional. Remove the files that the provider keeps on OrcJo's own disk, such as a tunnel's. OrcJo calls it when `orcjo --check` is done. |
 
 If machines of this type share the host's kernel, set `shared_kernel`. The config then refuses
 pools that don't name the repositories they trust.
