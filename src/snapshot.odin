@@ -135,6 +135,7 @@ Tick_View :: struct {
 	templates:  [][]Template, // per pool, in the order of Config.pools: what it clones from in this tick
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
 	leaving:    map[string]bool, // keys of the machines whose last words are read, before they go
+	repo_use:   map[Repo_Use]int, // job machines, those being made included
 	kept:       map[string]Kept, // what was kept when the tick began, by machine key
 	paused:     map[string]bool, // pools that are paused
 	unserved_left_out: int, // jobs no pool can run that are not in jobs

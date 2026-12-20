@@ -25,7 +25,9 @@ Pool :: struct {
 	repos:          []string, // only jobs of these repositories (owner/name or owner/*); empty: any in scope
 	templates:      []Template, // named by id, in the provider's syntax (Proxmox: one per node, node:vmid)
 	named:          []Template_Ref, // definitions (@name): the newest template built for each, see pool_templates
+	priority:       int, // of the pools that can run a job, the ones with the highest are tried first
 	max:            int, // concurrent VMs
+	repo_max:       int, // concurrent job VMs of one repository (0 = no limit of its own)
 	boot_timeout:   int, // seconds until the guest agent must answer
 	assign_timeout: int, // seconds a VM may wait without its runner becoming active
 	max_lifetime:   int, // seconds before a job VM is killed regardless
@@ -79,7 +81,7 @@ Config :: struct {
 	forgejo_token:  string,
 	providers:      []Provider, // sorted by name
 	warm:           bool, // [orcjo] warm = on|off; off sets every pool's warm to 0
-	pools:          []Pool, // sorted by name
+	pools:          []Pool, // by priority, then name
 	definitions:    []Definition, // sorted by name
 	web:            Web_Config,
 	notify:         Notify_Config,
@@ -288,6 +290,8 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 			return {}, fmt.tprintf("config: [%s] templates is required (%s or @NAME, ...)", section, prov.type.template_syntax)
 		}
 		if p.max, e = get_int(m, section, "max", 1); e != "" {return {}, e}
+		if p.repo_max, e = get_int(m, section, "repo_max", 0); e != "" {return {}, e}
+		if p.priority, e = get_int(m, section, "priority", 0); e != "" {return {}, e}
 		if p.boot_timeout, e = get_int(m, section, "boot_timeout", 300); e != "" {return {}, e}
 		if p.assign_timeout, e = get_int(m, section, "assign_timeout", 600); e != "" {return {}, e}
 		if p.max_lifetime, e = get_int(m, section, "max_lifetime", 3 * 3600); e != "" {return {}, e}
@@ -318,7 +322,8 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 	if len(pools) == 0 {
 		return {}, "config: no [pool.NAME] sections"
 	}
-	slice.sort_by(pools[:], proc(a, b: Pool) -> bool {return a.name < b.name})
+	// The order in which they are tried (find_pools).
+	slice.sort_by(pools[:], proc(a, b: Pool) -> bool {return a.priority > b.priority if a.priority != b.priority else a.name < b.name})
 	cfg.pools = pools[:]
 
 	defs := make([dynamic]Definition)

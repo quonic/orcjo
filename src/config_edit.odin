@@ -76,6 +76,8 @@ pool_fields := []Config_Field {
 	{key = "labels", title = "Labels", required = true, help = "With commas between. The pool runs a job if these include every label in the job's runs-on."},
 	{key = "templates", title = "Templates", required = true, help = "What machines are made from, with commas between. @name: the newest template built for that definition, on every node (Proxmox: node:@name for one node). Or fixed ones. Proxmox: node:vmid, one per node. libvirt: the name of a domain. Podman: an image."},
 	{key = "max", title = "Most machines at once", default = "1"},
+	{key = "repo_max", title = "Most machines for one repository", default = "0", help = "So that one repository can't fill the pool: its other jobs wait, and later jobs of other repositories pass them. 0: no limit."},
+	{key = "priority", title = "Priority", default = "0", help = "If several pools can run a job, the one with the highest number is tried first, then by name."},
 	{key = "warm", title = "Warm machines", default = "0", help = "Kept booted and waiting for a job. They count against the most at once."},
 	{key = "scope", title = "Scope", default = "global", help = "Whose jobs: global, org:NAME, repo:OWNER/NAME or user."},
 	{key = "repos", title = "Only these repositories", help = "Such as acme/app, me/*. Empty: all in the scope. Podman pools with global scope need it."},

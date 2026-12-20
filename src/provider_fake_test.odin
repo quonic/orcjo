@@ -8,6 +8,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -1211,6 +1212,69 @@ test_daemon_writes_history :: proc(t: ^testing.T) {
 	testing.expect_value(t, history_prune(db, time.time_to_unix(time.now()) + 10), "")
 	n, err = db_int(db, "SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM failures) + (SELECT count(*) FROM repos)")
 	testing.expect_value(t, n, 0)
+}
+
+// One repository can't fill a pool that says so.
+@(test)
+test_daemon_repo_max :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("repomax", 0)
+	d.shared = shared_make(d.cfg)
+	d.cfg.pools[0].max, d.cfg.pools[0].repo_max = 4, 2
+	for repo, i in ([]i64{5, 5, 5, 6, 5}) {
+		append(&fj_fake.jobs, Fj_Job{id = i64(20 + i), repo_id = repo, handle = fmt.aprintf("q-%d", i), runs_on = {"linux"}, status = "waiting"})
+	}
+	handles :: proc(f: ^Fake_Provider) -> string {
+		out := make([dynamic]string, context.temp_allocator)
+		for m in f.machines {
+			o, _ := parse_owned(Machine{tags = m.tags})
+			append(&out, o.handle)
+		}
+		slice.sort(out[:])
+		return strings.join(out[:], " ", context.temp_allocator)
+	}
+	for _ in 0 ..< 4 { // the launches of this tick count, and then the machines; names come one a tick
+		tick(d)
+		testing.expect_value(t, handles(f), "q-0 q-1 q-3")
+	}
+	why := ""
+	for j in d.shared.cur.jobs {
+		if j.id == 22 {
+			why = j.why
+		}
+	}
+	testing.expect_value(t, why, "lin: quonic/trusted already has 2 machines there, the most for one repository")
+
+	// One of its jobs is done: the oldest that waits is next.
+	ordered_remove(&fj_fake.jobs, 0)
+	for &m in f.machines {
+		if o, _ := parse_owned(Machine{tags = m.tags}); o.handle == "q-0" {
+			m.status = "stopped"
+		}
+	}
+	tick(d)
+	testing.expect_value(t, handles(f), "q-1 q-2 q-3")
+
+	// A warm machine is no way around it.
+	d.cfg.warm = true
+	d.cfg.pools[0].warm = 1
+	tick(d)
+	tick(d)
+	testing.expect_value(t, len(f.machines), 4)
+	testing.expect_value(t, handles(f), " q-1 q-2 q-3")
+	append(&fj_fake.jobs, Fj_Job{id = 30, repo_id = 6, handle = "q-9", runs_on = {"linux"}, status = "waiting"})
+	tick(d)
+	testing.expect_value(t, handles(f), "q-1 q-2 q-3 q-9")
+
+	// A launch in flight counts too.
+	d.view.repo_use = nil
+	d.cfg.pools[0].max, d.cfg.pools[0].warm = 10, 0
+	d.launching[strings.clone("q-8")] = Launch{pool = "lin", repo_id = 6}
+	append(&fj_fake.jobs, Fj_Job{id = 31, repo_id = 6, handle = "q-7", runs_on = {"linux"}, status = "waiting"})
+	run_tick(d)
+	free_all(context.temp_allocator)
+	testing.expect_value(t, handles(f), "q-1 q-2 q-3 q-9")
+	delete_key(&d.launching, "q-8")
 }
 
 // What a machine that failed wrote last goes into the history before the machine goes.

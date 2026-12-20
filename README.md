@@ -101,10 +101,15 @@ A pool with `templates = @<definition>` uses the newest one on each node (see
 
 A pool can run a job if its `labels` include every label in the job's `runs-on` and, when the
 pool has a `repos` list, the job's repository is on it. If several pools can, they are tried in
-the order of their names: first for a warm VM, then for a free slot. So give pools on different
+the order of their `priority` (highest first, 0 if it is not set) and then their names: first for a
+warm VM, then for a free slot. So give pools on different
 providers the same label to let jobs overflow from one to the next when it is full or down, and
 give a pool a label of its own to let workflows ask for that provider. A pool where a launch
 failed is tried last for five minutes.
+
+Jobs get their VMs oldest first. With `repo_max = N` in a pool, one repository has at most N job VMs
+there at once: its other jobs overflow to the next pool or wait, and later jobs of other
+repositories pass them. A VM kept after a failure does not count for that.
 
 ## Warm VMs
 
