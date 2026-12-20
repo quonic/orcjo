@@ -81,10 +81,10 @@ fj_call :: proc(f: Forgejo, method, path: string, out: ^$T, body: string = "") -
 	return resp.status, ""
 }
 
-// fj_waiting_jobs lists jobs in scope whose runs-on labels are all within labels.
-fj_waiting_jobs :: proc(f: Forgejo, scope: string, labels: []string) -> (jobs: []Fj_Job, err: string) {
-	q := url_escape_string(strings.join(labels, ",", context.temp_allocator))
-	_, err = fj_call(f, "GET", fmt.tprintf("%s/actions/runners/jobs?labels=%s", scope, q), &jobs)
+// fj_waiting_jobs lists the jobs in scope that wait for a runner or run, whatever their labels.
+// Forgejo can filter by labels, but a job whose labels no pool has would then never show up.
+fj_waiting_jobs :: proc(f: Forgejo, scope: string) -> (jobs: []Fj_Job, err: string) {
+	_, err = fj_call(f, "GET", fmt.tprintf("%s/actions/runners/jobs", scope), &jobs)
 	return
 }
 

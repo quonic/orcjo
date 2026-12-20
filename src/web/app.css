@@ -90,6 +90,7 @@ th { text-align: left; font-size: 13px; font-weight: 500; color: var(--ink-2); p
 td { padding: 9px 16px 9px 0; border-top: 1px solid var(--line); vertical-align: top; }
 th:last-child, td:last-child { padding-right: 0; }
 td small { display: inline-block; }
+td small.why { display: block; max-width: 60ch; overflow-wrap: anywhere; }
 td small.error { display: block; color: var(--error-ink); max-width: 60ch; overflow-wrap: anywhere; }
 
 .use { display: flex; align-items: center; gap: 10px; white-space: nowrap; }

@@ -618,7 +618,55 @@ test_daemon_publishes_snapshots :: proc(t: ^testing.T) {
 	tick(d)
 	s = d.shared.cur
 	testing.expect_value(t, s.jobs[0].state, Job_State.Retrying)
+	testing.expect(t, strings.contains(s.jobs[0].why, "fake: create failed"), s.jobs[0].why)
 	testing.expect(t, s.pools[0].failing)
+}
+
+// Why each job waits, for the Overview page.
+@(test)
+test_daemon_says_why_jobs_wait :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("why", 0) // pool lin: max 2
+	d.shared = shared_make(d.cfg)
+	repos := []string{"quonic/*"}
+	f2 := add_provider(d, repos) // pool more
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, handle = "w-1", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 2, repo_id = 5, handle = "w-2", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 3, repo_id = 6, handle = "w-3", runs_on = {"linux"}, status = "waiting"})
+	append(&fj_fake.jobs, Fj_Job{id = 4, repo_id = 5, handle = "w-4", runs_on = {"linux", "gpu", "<b>"}, status = "waiting"})
+	says :: proc(t: ^testing.T, d: ^Daemon, id: i64, state: Job_State, want: string, loc := #caller_location) {
+		for j in d.shared.cur.jobs {
+			if j.id == id {
+				testing.expectf(t, j.state == state && j.why == want, "job %d: want %v %q, got %v %q", id, state, want, j.state, j.why, loc = loc)
+				return
+			}
+		}
+		testing.expectf(t, false, "job %d is not there", id, loc = loc)
+	}
+	tick(d)
+	tick(d) // now the machines of the first tick are listed
+	testing.expect(t, f.creates == 2 && f2.creates == 0)
+	says(t, d, 1, .Starting, "")
+	says(t, d, 3, .Waiting, "lin: all 2 machines are in use; more: the pool does not take jobs of mallory/evil")
+	says(t, d, 4, .Unserved, "no pool for it has the labels gpu, <b>")
+	page := render_overview(d.shared, time.now())
+	testing.expect(t, strings.contains(page, "no pool for it has the labels gpu, &lt;b&gt;."), page)
+	testing.expect(t, strings.contains(page, "Jobs waiting</dt><dd>1"), page)
+
+	// The second pool is full too: a job it would never take must not hear that it only has to wait.
+	d.cfg.pools[1].max = 0
+	for _ in 0 ..< 3 {
+		tick(d) // the names of the repositories are looked up one by one
+	}
+	says(t, d, 3, .Waiting, "lin: all 2 machines are in use; more: the pool does not take jobs of mallory/evil")
+
+	f.fail_list = true
+	d.shared.paused["more"] = Pause{user = "jo"}
+	{
+		context.logger = log.nil_logger()
+		tick(d)
+	}
+	says(t, d, 3, .Waiting, "lin: provider fk does not answer; more: the pool is paused")
 }
 
 // A pool paused in the web interface gets no jobs and keeps no warm machines.

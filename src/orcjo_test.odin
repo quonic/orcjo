@@ -147,6 +147,15 @@ test_pool_matching :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_no_pool_reason :: proc(t: ^testing.T) {
+	pools := []Pool{{name = "a", scope = "admin", labels = {"linux", "x64"}}, {name = "b", scope = "admin", labels = {"gpu"}}, {name = "c", scope = "orgs/acme", labels = {"big"}}}
+	testing.expect_value(t, no_pool_reason(pools, {"admin"}, {"linux", "lunix"}), "no pool for it has the label lunix")
+	testing.expect_value(t, no_pool_reason(pools, {"admin"}, {"linux", "gpu"}), "no pool has all its labels together")
+	testing.expect_value(t, no_pool_reason(pools, {"admin"}, {"big"}), "no pool for it has the label big") // that pool is for another scope
+	testing.expect_value(t, no_pool_reason(pools, {"admin"}, {}), "it asks for no label")
+}
+
+@(test)
 test_merge_jobs :: proc(t: ^testing.T) {
 	jobs := merge_jobs({
 		{scope = "admin", ok = true, jobs = {{id = 3, handle = "c", status = "running"}, {id = 2, handle = "b-2", status = "waiting"}, {id = 1, handle = "A-1", status = "waiting"}}}, // newest first, as Forgejo

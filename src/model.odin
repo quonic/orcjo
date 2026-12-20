@@ -291,6 +291,26 @@ find_pools :: proc(pools: []Pool, scopes, runs_on: []string, failing: map[string
 	return out[:]
 }
 
+// no_pool_reason says why find_pools finds no pool for a job.
+no_pool_reason :: proc(pools: []Pool, scopes, runs_on: []string) -> string {
+	if len(runs_on) == 0 {
+		return "it asks for no label"
+	}
+	missing := make([dynamic]string, 0, len(runs_on), context.temp_allocator)
+	labels: for l in runs_on {
+		for p in pools {
+			if slice.contains(scopes, p.scope) && slice.contains(p.labels, l) {
+				continue labels
+			}
+		}
+		append(&missing, l)
+	}
+	if len(missing) == 0 {
+		return "no pool has all its labels together"
+	}
+	return fmt.tprintf("no pool for it has the label%s %s", "s" if len(missing) > 1 else "", strings.join(missing[:], ", ", context.temp_allocator))
+}
+
 // not_paused leaves out the pools that are paused.
 not_paused :: proc(pools: []Pool, list: []int, paused: map[string]bool) -> []int {
 	out := make([dynamic]int, 0, len(list), context.temp_allocator)

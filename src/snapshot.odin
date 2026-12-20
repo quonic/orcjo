@@ -106,6 +106,7 @@ Job_State :: enum {
 	Waiting, // for a free slot, or for a provider to answer
 	Starting, // a machine is on its way
 	Retrying, // its last launch failed; another follows after RETRY_BACKOFF
+	Unserved, // no pool can run it
 }
 
 Job_View :: struct {
@@ -115,6 +116,8 @@ Job_View :: struct {
 	labels:  []string,
 	state:   Job_State,
 	paused:  bool, // every pool that could run it is paused
+	why:     string, // why it has no machine, or "" if that is not known
+	repo:    string, // "owner/name", or "" if unknown
 }
 
 // Tick_View collects what run_tick saw, for publish. Everything in it is temp-allocated.
@@ -129,6 +132,7 @@ Tick_View :: struct {
 	templates:  [][]Template, // per pool, in the order of Config.pools: what it clones from in this tick
 	destroyed:  map[string]bool, // keys of the machines this tick destroyed
 	paused:     map[string]bool, // pools that are paused
+	why:        map[string]string, // waiting job -> why no pool took it in this tick
 	targets:    []Target_View, // where templates are built, and how that stands
 }
 
@@ -166,8 +170,8 @@ snapshot_free :: proc(s: ^Snapshot) {
 	}
 }
 
-// learn_repo_name looks up the name of one repository that has a machine and no known name. One
-// per tick at most, so the pages cost Forgejo next to nothing.
+// learn_repo_name looks up the name of one repository that has a machine or a waiting job, and no
+// known name. One per tick at most, so the pages cost Forgejo next to nothing.
 @(private = "file")
 learn_repo_name :: proc(d: ^Daemon, v: ^Tick_View) {
 	if !v.checked {
@@ -182,6 +186,15 @@ learn_repo_name :: proc(d: ^Daemon, v: ^Tick_View) {
 			repo_name(d, o.repo_id)
 			return
 		}
+	}
+	unknown := make([dynamic]i64, 0, 8, context.temp_allocator)
+	for j in v.jobs {
+		if j.repo_id != 0 && j.repo_id not_in d.repo_names {
+			append(&unknown, j.repo_id)
+		}
+	}
+	if len(unknown) > 0 {
+		repo_name(d, unknown[d.tick % len(unknown)]) // not always the first: it may be one that can't be looked up
 	}
 }
 
@@ -308,18 +321,29 @@ snapshot_make :: proc(d: ^Daemon, v: ^Tick_View) -> ^Snapshot {
 		s.jobs = make([]Job_View, len(v.jobs), a)
 		for j, i in v.jobs {
 			state := Job_State.Waiting
+			why := v.why[j.key]
+			could := find_pools(d.cfg.pools, j.scopes[:], j.runs_on, nil)
 			switch {
 			case j.key in d.launching:
 				state = .Starting
 			case j.key in d.backoff:
 				state = .Retrying
+				why = d.backoff[j.key].err
 			case has_machine(v, j.key):
 				state = .Starting // delivered; its runner has yet to take the job
+			case len(could) == 0:
+				state = .Unserved
+				why = no_pool_reason(d.cfg.pools, j.scopes[:], j.runs_on)
 			}
-			s.jobs[i] = Job_View{id = j.id, name = strings.clone(j.name, a), url = strings.clone(j.html_url, a), labels = copy_list(j.runs_on, a), state = state}
-			if len(v.paused) > 0 && state != .Starting {
-				could := find_pools(d.cfg.pools, j.scopes[:], j.runs_on, nil)
-				s.jobs[i].paused = len(could) > 0 && len(not_paused(d.cfg.pools, could, v.paused)) == 0
+			s.jobs[i] = Job_View {
+				id     = j.id,
+				name   = strings.clone(j.name, a),
+				url    = strings.clone(j.html_url, a),
+				labels = copy_list(j.runs_on, a),
+				state  = state,
+				paused = state != .Starting && len(could) > 0 && len(not_paused(d.cfg.pools, could, v.paused)) == 0,
+				why    = strings.clone(why, a),
+				repo   = strings.clone(d.repo_names[j.repo_id], a),
 			}
 		}
 	}
