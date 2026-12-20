@@ -71,6 +71,7 @@ Fake_Provider :: struct {
 	logs_read:   int,
 	removes:    int, // tries to remove a template
 	end_build_in_list: bool, // the next list lets the build go and waits for its end, after it has read the machines
+	list_lags:  string, // a machine of which the list does not say yet that it is a template, as Proxmox's right after a build
 	built:      int, // builds that ended
 	mem:        i64, // bytes a machine has, unless mem_of has its template
 	mem_of:     map[string]i64, // template -> bytes
@@ -97,7 +98,7 @@ fake_list :: proc(p: ^Provider) -> ([]Machine, string) {
 	}
 	out := make([]Machine, len(f.machines), context.temp_allocator)
 	for m, i in f.machines {
-		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(f.old_tags if i == 0 && f.old_tags != "" else m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags)}
+		out[i] = Machine{id = strings.clone(m.id, context.temp_allocator), status = strings.clone(m.status, context.temp_allocator), tags = strings.clone(f.old_tags if i == 0 && f.old_tags != "" else m.tags, context.temp_allocator), uptime = max(f.uptime, 1) if m.status == "running" else 0, template = has_template_tag(m.tags) && m.id != f.list_lags}
 		out[i].mem = f.mem_of[m.template] if m.template in f.mem_of else f.mem_of[m.id]
 	}
 	if f.end_build_in_list {
@@ -2175,10 +2176,19 @@ test_daemon_builds_templates :: proc(t: ^testing.T) {
 	tick(d)
 	testing.expect_value(t, fake_ids(f), "t1 m2")
 
-	// It is due: a new one is built next to it, and takes over. The old one stays (keep = 1).
+	// It is due: a new one is built next to it, and takes over. The old one stays (keep = 1). While the
+	// platform does not say yet that the new one is a template, the old one is no reason for a third.
 	age(f, "t1", now - 7200)
+	f.list_lags = "t3"
 	tick(d)
 	wait_for_builds(d)
+	for _ in 0 ..< 3 {
+		tick(d)
+	}
+	testing.expect_value(t, f.builds, 2)
+	testing.expect_value(t, fake_ids(f), "t1 m2 t3")
+	testing.expect_value(t, d.shared.cur.targets[0].template, "t1")
+	f.list_lags = ""
 	tick(d)
 	tick(d)
 	testing.expect_value(t, f.builds, 2)

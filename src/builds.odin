@@ -29,6 +29,7 @@ TAG_BUILD :: "orcjo-build"
 BUILD_RETRY :: 10 * time.Minute // after a failed build; doubled with each further failure
 BUILD_RETRY_MAX :: 6 * time.Hour
 BUILD_STOP_HOLD :: time.Hour // how long the schedule leaves a target alone after someone stopped its build
+BUILD_SEEN_WAIT :: 2 * time.Minute // how long the schedule waits, at most, for the platform to list a new template
 REMOVE_RETRY :: 10 * time.Minute // after an old template could not be removed
 BUILD_LOG_MAX :: 256 * 1024 // bytes of a build's output that are kept
 
@@ -64,6 +65,12 @@ build_result_names := [Build_Result]string {
 	.Ok      = "ok",
 	.Failed  = "failed",
 	.Stopped = "stopped",
+}
+
+// Build_Done is the last template that was built for a target.
+Build_Done :: struct {
+	id: string, // heap
+	at: time.Time,
 }
 
 // Build_Failure: why a target's last build failed, and when the schedule tries again. Also for a
@@ -293,6 +300,17 @@ last_build :: proc(machines: []Machine, definition, node: string) -> (built: i64
 	return
 }
 
+// template_listed: whether the platform's list has a template with all that last_build goes by.
+@(private = "file")
+template_listed :: proc(machines: []Machine, definition, node, id: string) -> bool {
+	for m in machines {
+		if name, _ := template_of(m) or_continue; m.id == id && m.node == node {
+			return name == definition
+		}
+	}
+	return false
+}
+
 // newest_template finds the template of a definition on a provider's node that pools use: the newest
 // finished one that nobody set aside.
 newest_template :: proc(machines: []Machine, definition, node: string) -> (id: string, built: i64, found: bool) {
@@ -366,6 +384,12 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 		c.err = strings.clone(f.err, context.temp_allocator)
 		failures[strings.clone(k, context.temp_allocator)] = c
 	}
+	done := make(map[string]string, len(d.build_done), context.temp_allocator) // target key -> the template made there a moment ago
+	for k, b in d.build_done {
+		if time.diff(b.at, now) < BUILD_SEEN_WAIT {
+			done[strings.clone(k, context.temp_allocator)] = strings.clone(b.id, context.temp_allocator)
+		}
+	}
 	steps := make(map[string]string, len(d.builds), context.temp_allocator) // target key -> step
 	for k, b in running {
 		steps[k] = strings.clone(b.step, context.temp_allocator)
@@ -403,6 +427,10 @@ builds_tick :: proc(d: ^Daemon, tp: []Tick_Provider, before: Build_Snapshot) {
 					// the new template yet, and without it another build would seem due.
 				} else if may_start && tp[pi].ok && !busy[strings.concatenate({pr.name, "/", node}, context.temp_allocator)] {
 					due := t.next != 0 && unix >= t.next && time.diff(now, t.retry_at) <= 0
+					if id, made := done[key]; due && made {
+						// Proxmox's list says only some seconds later that a machine is a template.
+						due = template_listed(tp[pi].machines, def.name, node, id)
+					}
 					place, need := Mem_Place{pi, node}, build_memory(pr, def)
 					if (asked || due) && !memory_fits(d, place, need) {
 						t.waits = memory_short(d, {place, need})
@@ -599,6 +627,12 @@ build_run :: proc(b: ^Build) {
 				unordered_remove(&d.builds, i)
 				break
 			}
+		}
+		if result == .Ok {
+			if last, found := d.build_done[key]; found {
+				delete(last.id)
+			}
+			key_put(&d.build_done, key, Build_Done{strings.clone(id), time.now()})
 		}
 		old, had := d.build_failed[key]
 		if had {
