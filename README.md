@@ -29,9 +29,9 @@ install or update OrcJo on a server over SSH, from a checkout of the same versio
 RELEASE=v0.1.0 deploy/install.sh USER@HOST orcjo.ini .env
 ```
 
-While the repository is private, also set `RELEASE_TOKEN` to a Forgejo token that can read it
-(`read:repository`). The script checks the download against the release's checksum. That finds a damaged
-file, not a forged release: both come from the same place.
+Set `RELEASE_TOKEN` to a Forgejo token that can read it (`read:repository`). The script checks the
+download against the release's checksum. That finds a damaged file,
+not a forged release: both come from the same place.
 
 `orcjo --version` says which version it is, and so do the log at each start and the foot of the web
 interface's pages. The numbers follow [semantic versioning](https://semver.org/): before 1.0, a new
