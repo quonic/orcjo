@@ -3,6 +3,7 @@ package orcjo
 import "core:encoding/json"
 import "core:fmt"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -678,4 +679,68 @@ test_example_config :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, "")
 	testing.expect_value(t, len(cfg.providers), 1)
 	testing.expect_value(t, len(cfg.pools), 2)
+}
+
+@(test)
+test_pool_trouble :: proc(t: ^testing.T) {
+	now := time.unix(1_000_000, 0)
+	tr: Pool_Trouble
+	trouble_add(&tr, now)
+	testing.expect(t, tr.failures == 1 && tr.until == {} && tr.since == now)
+	// From the second on, each waits twice as long as the one before, up to a limit.
+	for want in ([]time.Duration{1, 2, 4, 8, 15, 15}) {
+		trouble_add(&tr, now)
+		testing.expect_value(t, time.diff(now, tr.until), want * time.Minute)
+		// The others that were started with it change nothing.
+		n := tr.failures
+		trouble_add(&tr, time.time_add(now, 30 * time.Second))
+		testing.expect(t, tr.failures == n && time.diff(now, tr.until) == want * time.Minute)
+		now = tr.until
+	}
+	// Only a machine from after the first failure shows that the pool works.
+	tr = {failures = 2, since = time.unix(1000, 0)}
+	testing.expect(t, trouble_over(tr, 50, time.unix(1060, 0)))
+	testing.expect(t, !trouble_over(tr, 70, time.unix(1060, 0)))
+}
+
+@(test)
+test_agent_has_address :: proc(t: ^testing.T) {
+	has :: proc(text: string) -> bool {
+		list: []Agent_Interface
+		assert(json.unmarshal(transmute([]u8)text, &list, allocator = context.temp_allocator) == nil)
+		return agent_has_address(list)
+	}
+	LO :: `{"name":"lo","hardware-address":"00:00:00:00:00:00","ip-addresses":[{"ip-address-type":"ipv4","ip-address":"127.0.0.1","prefix":8},{"ip-address-type":"ipv6","ip-address":"::1","prefix":128}]}`
+	// As PVE 9 gave it on the day the DHCP server had no addresses left.
+	testing.expect(t, !has(`[` + LO + `,{"name":"eth0","hardware-address":"a2:69:69:7e:45:e5","ip-addresses":[{"ip-address-type":"ipv6","ip-address":"fe80::a069:69ff:fe7e:45e5","prefix":64}]}]`))
+	testing.expect(t, !has(`[` + LO + `,{"name":"eth0"}]`))
+	testing.expect(t, !has(`[{"name":"Ethernet","ip-addresses":[{"ip-address":"169.254.7.8"}]}]`))
+	testing.expect(t, has(`[` + LO + `,{"name":"eth0","ip-addresses":[{"ip-address":"fe80::1"},{"ip-address":"192.168.2.7"}]}]`))
+	testing.expect(t, has(`[{"name":"eth0","ip-addresses":[{"ip-address":"2001:db8::7"}]}]`))
+}
+
+@(test)
+test_pve_mac :: proc(t: ^testing.T) {
+	a := pve_mac("pve1.example.com:8006", 116, 0)
+	testing.expect_value(t, a, pve_mac("pve1.example.com:8006", 116, 0))
+	first, _ := strconv.parse_int(a[:2], 16)
+	testing.expect(t, len(a) == 17 && first & 3 == 2, a) // one card's, given out locally
+	seen := make(map[string]bool, 0, context.temp_allocator)
+	n := 0
+	for seed in ([]string{"pve1.example.com:8006", "other:8006"}) {
+		for vmid in ([]int{100, 101, 116, 999, 9999, 65536, 999_999_999}) {
+			for card in ([]int{0, 1, 31}) {
+				seen[pve_mac(seed, vmid, card)] = true
+				n += 1
+			}
+		}
+	}
+	testing.expect_value(t, len(seen), n)
+
+	net, ok := pve_net_with_mac("virtio=A2:69:69:E4:02:E1,bridge=vmbr0,tag=2", "02:00:00:00:00:01")
+	testing.expect(t, ok && net == "virtio=02:00:00:00:00:01,bridge=vmbr0,tag=2", net)
+	net, ok = pve_net_with_mac("model=virtio,macaddr=A2:69:69:E4:02:E1,bridge=vmbr0", "02:00:00:00:00:01")
+	testing.expect(t, ok && net == "model=virtio,macaddr=02:00:00:00:00:01,bridge=vmbr0", net)
+	_, ok = pve_net_with_mac("virtio,bridge=vmbr0", "02:00:00:00:00:01")
+	testing.expect(t, !ok)
 }

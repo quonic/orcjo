@@ -198,8 +198,9 @@ problems_now :: proc(d: ^Daemon, v: ^Tick_View) -> []Problem {
 	}
 
 	sync.mutex_lock(&d.mu)
-	for pool, count in d.pool_failures {
-		if count >= NOTIFY_FAILURES {
+	for p in d.cfg.pools {
+		pool := p.name
+		if max(d.pool_failures[pool], d.trouble[pool].failures) >= NOTIFY_FAILURES {
 			append(&out, Problem {
 				key     = fmt.tprintf("launch/%s", pool),
 				title   = fmt.tprintf("Launches in pool %s keep failing", pool),

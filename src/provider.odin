@@ -117,6 +117,10 @@ Provider_Type :: struct {
 	agent_ping:      proc(p: ^Provider, node, id: string) -> bool,
 	// write_file writes a whole file inside the running machine (the mailbox, model.odin).
 	write_file:      proc(p: ^Provider, node, id, path, content: string) -> (err: string),
+	// has_address says whether a running machine has a network address that reaches further than its
+	// own link, as its agent sees it. Without one its runner can't reach Forgejo, so OrcJo gives it no
+	// job. Optional.
+	has_address:     proc(p: ^Provider, node, id: string) -> (has: bool, err: string),
 	// logs returns the end of what the machine wrote about its job, some 4 KB, for people
 	// (machine_log.odin). It may take a while, but must come to an end. Optional.
 	logs:            proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: string),
@@ -170,6 +174,29 @@ provider_type_names :: proc() -> string {
 		append(&names, t.name)
 	}
 	return strings.join(names[:], ", ", context.temp_allocator)
+}
+
+// Agent_Interface: a network interface as the QEMU guest agent's guest-network-get-interfaces has it.
+Agent_Interface :: struct {
+	name:      string,
+	addresses: []struct {
+		address: string `json:"ip-address"`,
+	} `json:"ip-addresses"`,
+}
+
+// agent_has_address: whether one of the interfaces has an address that is neither the machine's own
+// (loopback) nor one that it gave itself for want of a better one (link-local).
+agent_has_address :: proc(interfaces: []Agent_Interface) -> bool {
+	for i in interfaces {
+		for a in i.addresses {
+			switch {
+			case a.address == "", a.address == "::1", strings.has_prefix(a.address, "127."):
+			case strings.has_prefix(a.address, "169.254."), strings.has_prefix(a.address, "fe80:"):
+			case: return true
+			}
+		}
+	}
+	return false
 }
 
 // supports_warm: whether a provider's pools may keep warm machines.

@@ -565,6 +565,46 @@ stuck_reason :: proc(p: Pool, f: Vm_Facts) -> (kind: End_Kind, reason: string) {
 	return .None, ""
 }
 
+// Pool_Trouble: machines of a pool that started but did not get to work on their job, with none in
+// between that did. Whatever is wrong is then hardly the job's fault, and the next job's machine would
+// end the same way: so the pool makes no new ones for a while.
+Pool_Trouble :: struct {
+	failures: int,
+	since:    time.Time, // the first of them
+	last:     time.Time,
+	until:    time.Time, // no new machine before this; {} after the first failure, which may be chance
+}
+
+POOL_HOLD_FIRST :: time.Minute
+POOL_HOLD_MAX :: 15 * time.Minute
+POOL_TROUBLE_FORGET :: time.Hour // without a failure for so long; a job may be too short to be seen running
+
+// trouble_add counts a failure. Machines that were started together also fail together, so what
+// fails while the pool is held back already counts for nothing.
+trouble_add :: proc(t: ^Pool_Trouble, now: time.Time) {
+	t.last = now
+	if time.diff(now, t.until) > 0 {
+		return
+	}
+	if t.failures == 0 {
+		t.since = now
+	}
+	t.failures += 1
+	if t.failures > 1 {
+		hold := POOL_HOLD_FIRST
+		for _ in 2 ..< t.failures {
+			hold = min(hold * 2, POOL_HOLD_MAX)
+		}
+		t.until = time.time_add(now, hold)
+	}
+}
+
+// trouble_over: whether a machine whose job runs shows that the pool works again. One that started
+// before the trouble says nothing. age: its job_age.
+trouble_over :: proc(t: Pool_Trouble, age: i64, now: time.Time) -> bool {
+	return time.diff(t.since, time.time_add(now, -time.Duration(age) * time.Second)) > 0
+}
+
 // warm_stale_reason says why a warm VM should be destroyed without looking inside it, or "".
 // The caller handles pools that are gone and VMs above the pool's warm count.
 warm_stale_reason :: proc(p: Pool, o: Owned_Vm) -> string {

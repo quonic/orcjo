@@ -138,7 +138,12 @@ reason for each pool that could run them: the pool is full or paused, the job's 
 all the machines that the pool lets one have (`repo_max`), its provider does not answer, the machine
 does not fit in the memory OrcJo may use there (`max_memory`),
 it does not take jobs of that repository, or no node that is online has a template for it. After a
-failed launch it shows the error, and OrcJo tries again after a minute.
+failed launch it shows the error, and OrcJo tries again after a minute. A machine that switches itself
+off without taking its job is a failed launch too.
+
+When a pool's machines start but don't get to work on their jobs, twice in a row, the pool makes no
+new ones for a minute, then for two, and so on up to 15 minutes, until a job runs there again. Its jobs
+go to other pools that can run them, or wait. Restart OrcJo to try at once.
 
 **No pool** means that no pool in the job's scope has all the labels in its `runs-on`, and names the
 labels that are missing. Usually that is a typing mistake in the workflow, or a pool that lacks a

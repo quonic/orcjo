@@ -9,6 +9,7 @@ package orcjo
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:hash"
 import "core:log"
 import "core:strconv"
 import "core:strings"
@@ -328,6 +329,7 @@ proxmox_provider := Provider_Type {
 	set_tags        = pve_set_tags,
 	agent_ping      = pve_provider_ping,
 	write_file      = pve_write_file,
+	has_address     = pve_has_address,
 	logs            = pve_logs,
 	build_check     = pve_build_check,
 	build           = pve_build,
@@ -342,6 +344,7 @@ Pve_Provider :: struct {
 	pool:          string, // PVE resource pool
 	build_storage: string, // where a build's seed ISO and cloud images go; "" if it builds none
 	template_ids:  [2]int, // the first and the last VMID for new templates; 0 if it builds none
+	macs_failed:   bool, // the log says already that clones keep the addresses PVE makes up (atomic)
 }
 
 pve_of :: proc(p: ^Provider) -> ^Pve_Provider {
@@ -454,8 +457,59 @@ pve_new_id :: proc(p: ^Provider, pool: string) -> (id: string, err: string) {
 	return fmt.tprint(v), ""
 }
 
-// pve_create: linked clone, then tags. A clone that failed halfway, or could not be tagged, is
-// destroyed here: untagged, nothing else would ever remove it.
+// pve_mac is the MAC address of a VM's network card netN. It follows from the VMID, and PVE hands out
+// the lowest free VMID, so one clone after another uses the same few addresses. With an address that
+// PVE makes up, each clone takes a new lease from the DHCP server, which holds it for a day or so
+// after the clone is gone: on a busy day the server runs out of them.
+//
+// No two VMs of a cluster get the same one: VMIDs have 30 bits, and there are at most 32 cards.
+// The other 11 bits are the cluster's (seed), since another one on the same network has the same VMIDs.
+pve_mac :: proc(seed: string, vmid, card: int) -> string {
+	v := (u64(hash.fnv64a(transmute([]u8)seed)) & 0x7ff) << 35 | u64(card & 0x1f) << 30 | u64(vmid) & 0x3fff_ffff
+	// The first byte's low bits are 10: an address of one card, given out locally.
+	return fmt.tprintf("%02X:%02X:%02X:%02X:%02X:%02X", (v >> 40) << 2 | 2, v >> 32 & 0xff, v >> 24 & 0xff, v >> 16 & 0xff, v >> 8 & 0xff, v & 0xff)
+}
+
+// pve_net_with_mac puts a MAC address into a network card's setting ("virtio=AA:...,bridge=vmbr0"),
+// in place of the one it has. ok is false if it has none.
+pve_net_with_mac :: proc(net, mac: string) -> (out: string, ok: bool) {
+	parts := strings.split(net, ",", context.temp_allocator)
+	for &part in parts {
+		key, _, value := strings.partition(part, "=")
+		if len(value) == 17 && strings.count(value, ":") == 5 {
+			part = fmt.tprintf("%s=%s", key, mac)
+			ok = true
+		}
+	}
+	return strings.join(parts, ",", context.temp_allocator), ok
+}
+
+// pve_set_macs gives a new clone's network cards the addresses that go with its VMID (pve_mac).
+@(private = "file")
+pve_set_macs :: proc(p: Pve, node: string, vmid: int) -> (err: string) {
+	config: json.Object
+	if err = pve_call(p, "GET", fmt.tprintf("nodes/%s/qemu/%d/config", url_escape_string(node), vmid), &config); err != "" {
+		return
+	}
+	nets := make([dynamic]Kv, 0, 2, context.temp_allocator)
+	for key, value in config {
+		card := strconv.parse_int(strings.trim_prefix(key, "net"), 10) or_continue
+		text := value.(json.String) or_continue
+		if !strings.has_prefix(key, "net") || card < 0 || card > 31 {
+			continue
+		}
+		if net, ok := pve_net_with_mac(text, pve_mac(pve_host(p.bases[0]), vmid, card)); ok {
+			append(&nets, Kv{key, net})
+		}
+	}
+	if len(nets) == 0 {
+		return ""
+	}
+	return pve_set_config(p, node, vmid, ..nets[:])
+}
+
+// pve_create: linked clone, then tags, then MAC addresses. A clone that failed halfway, or could not
+// be tagged, is destroyed here: untagged, nothing else would ever remove it.
 pve_create :: proc(p: ^Provider, req: Create_Request) -> (err: string) {
 	pp := pve_of(p)
 	vmid, tvmid: int
@@ -474,6 +528,11 @@ pve_create :: proc(p: ^Provider, req: Create_Request) -> (err: string) {
 		if derr := pve_destroy(pp.api, node, vmid); derr != "" {
 			err = fmt.tprintf("%s; removing the untagged clone %d: %s", err, vmid, derr)
 		}
+		return
+	}
+	// The clone works without this too, so a token that lacks the right to do it is no reason to fail.
+	if merr := pve_set_macs(pp.api, node, vmid); merr != "" && !sync.atomic_exchange(&pp.macs_failed, true) {
+		log.warnf("%s: VM %d keeps the MAC address that Proxmox made up, so each new VM takes another DHCP lease (this is said once): %s", p.name, vmid, merr)
 	}
 	return
 }
@@ -520,6 +579,22 @@ pve_provider_ping :: proc(p: ^Provider, node, id: string) -> bool {
 pve_write_file :: proc(p: ^Provider, node, id, path, content: string) -> string {
 	vmid, err := vmid_of(id)
 	return err if err != "" else pve_agent_file_write(api_of(p), node, vmid, path, content)
+}
+
+pve_has_address :: proc(p: ^Provider, node, id: string) -> (has: bool, err: string) {
+	vmid: int
+	if vmid, err = vmid_of(id); err != "" {return}
+	Interfaces :: struct {
+		result: []Agent_Interface,
+	}
+	got: Interfaces
+	if err = pve_call(api_of(p), "GET", fmt.tprintf("nodes/%s/qemu/%d/agent/network-get-interfaces", node, vmid), &got); err != "" {
+		return
+	}
+	if len(got.result) == 0 {
+		return false, "the guest agent lists no network interfaces"
+	}
+	return agent_has_address(got.result), ""
 }
 
 pve_logs :: proc(p: ^Provider, node, id: string, kind: Os_Kind) -> (text, err: string) {
@@ -589,6 +664,7 @@ pve_check :: proc(p: ^Provider, defs: []Definition, c: ^Checks) {
 	good := pve_check_rights(p, c, .Failed, pool, "which every job needs", ..PVE_JOB_RIGHTS[:])
 	if len(defs) == 0 {
 		good &= pve_check_rights(p, c, .Warning, pool, "to read what a machine that failed wrote last", "VM.GuestAgent.Unrestricted")
+		good &= pve_check_rights(p, c, .Warning, pool, "to let new VMs use the DHCP leases of earlier ones", "VM.Config.Network")
 	}
 	if good {
 		check_note(c, .Ok, fmt.tprintf("provider %s, rights", p.name), "the token has those that jobs need")

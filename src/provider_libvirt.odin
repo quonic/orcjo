@@ -50,6 +50,7 @@ libvirt_provider := Provider_Type {
 	set_tags        = lv_set_tags,
 	agent_ping      = lv_ping,
 	write_file      = lv_write_file,
+	has_address     = lv_has_address,
 	logs            = lv_logs,
 	build           = lv_build,
 	mark_template   = proc(p: ^Provider, node, id, tags: string, rejected: bool) -> string {return lv_set_tags(p, node, id, tags, "")},
@@ -379,6 +380,21 @@ lv_set_tags :: proc(p: ^Provider, node, id, tags, description: string) -> (err: 
 lv_ping :: proc(p: ^Provider, node, id: string) -> bool {
 	_, err := virsh(p, "qemu-agent-command", id, `{"execute":"guest-ping"}`, "--timeout", "5", timeout = 10)
 	return err == ""
+}
+
+lv_has_address :: proc(p: ^Provider, node, id: string) -> (has: bool, err: string) {
+	reply: string
+	if reply, err = virsh(p, "qemu-agent-command", id, `{"execute":"guest-network-get-interfaces"}`, "--timeout", "5", timeout = 10); err != "" {
+		return
+	}
+	Interfaces :: struct {
+		list: []Agent_Interface `json:"return"`,
+	}
+	got: Interfaces
+	if json.unmarshal(transmute([]u8)reply, &got, allocator = context.temp_allocator) != nil || len(got.list) == 0 {
+		return false, fmt.tprintf("libvirt: guest-network-get-interfaces: unexpected answer %q", truncate(reply, 200))
+	}
+	return agent_has_address(got.list), ""
 }
 
 // lv_write_file writes through the guest agent: open, write, close.
