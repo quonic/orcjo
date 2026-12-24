@@ -219,6 +219,7 @@ Pve_Fake :: struct {
 	check_code: int, // what the template check exits with
 	have_image: bool,
 	no_clone:   bool, // the template can't be cloned
+	no_net_right: bool, // the token may not change network cards
 }
 
 @(private = "file", thread_local)
@@ -258,6 +259,10 @@ pve_fake_transport :: proc(req: Http_Request) -> (Http_Response, string) {
 		return reply(`{"data":"9302"}` if strings.contains(path, "vmid=") else `{"data":"101"}`)
 	case strings.has_suffix(path, "/clone") && pve_fake.no_clone:
 		return {status = 500, sent = true, body = transmute([]u8)string(`{"message":"no such base"}`)}, ""
+	case req.method == "GET" && strings.has_suffix(path, "/101/config"):
+		return reply(`{"data":{"net0":"virtio=AA:AA:AA:AA:AA:AA,bridge=vmbr0,tag=20","cores":2,"name":"orcjo-fedora-45-101"}}`)
+	case req.method == "PUT" && strings.contains(body, "net0=") && pve_fake.no_net_right:
+		return {status = 403, sent = true, body = transmute([]u8)string(`{"message":"Permission check failed (/vms/101, VM.Config.Network)"}`)}, ""
 	case strings.has_suffix(path, "/101/status/current"):
 		return reply(`{"data":{"status":"running","uptime":9}}`)
 	case strings.has_suffix(path, "/agent/exec"):
@@ -390,6 +395,9 @@ test_pve_build :: proc(t: ^testing.T) {
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/template")
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/clone newid=101&name=orcjo-fedora-45-101&full=0&pool=orcjo", at)
 	at = expect_call(t, calls, "PUT nodes/pve3/qemu/101/config tags=orcjo-build%3Bd-fedora-45", at)
+	// It gets the MAC address that goes with its VMID, before it starts.
+	mac, _ := strings.replace_all(pve_mac("pve3:8006", 101, 0), ":", "%3A", context.temp_allocator)
+	at = expect_call(t, calls, fmt.tprintf("PUT nodes/pve3/qemu/101/config net0=virtio%%3D%s%%2Cbridge%%3Dvmbr0%%2Ctag%%3D20", mac), at)
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/101/status/start", at)
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/101/agent/exec", at)
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/101/status/stop", at)
@@ -407,6 +415,20 @@ test_pve_build :: proc(t: ^testing.T) {
 	at = expect_call(t, calls, "POST nodes/pve3/qemu/9302/clone")
 	expect_call(t, calls, "DELETE nodes/pve3/qemu/9302?", at)
 	testing.expect(t, !strings.contains(strings.join(calls, "\n", context.temp_allocator), "orcjo-template"))
+}
+
+// A token that may not change the MAC address still gets its clones.
+@(test)
+test_pve_create_without_network_right :: proc(t: ^testing.T) {
+	p := pve_fake_provider()
+	pve_fake.no_net_right = true
+	level := context.logger.lowest_level
+	context.logger.lowest_level = .Fatal
+	err := pve_create(&p, {template = {node = "pve3", id = "9300"}, id = "101", pool = "lin", tags = "orcjo-job"})
+	context.logger.lowest_level = level
+	testing.expect_value(t, err, "")
+	testing.expect(t, pve_of(&p).macs_failed)
+	testing.expect(t, call_at(pve_fake.calls[:], "PUT nodes/pve3/qemu/101/config net0=") > 0 && call_at(pve_fake.calls[:], "DELETE") < 0)
 }
 
 @(test)

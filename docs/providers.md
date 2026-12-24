@@ -233,7 +233,8 @@ differs from the script's in where things are:
 
 - on the resource pool (`/pool/orcjo`): `VM.Allocate`, `VM.Audit`, `VM.Clone`, `VM.Config.Options`,
   `VM.PowerMgmt`, `VM.GuestAgent.Audit` and `VM.GuestAgent.FileWrite`; to read what a machine that
-  failed wrote last, also `VM.GuestAgent.Unrestricted`;
+  failed wrote last, also `VM.GuestAgent.Unrestricted`; and `VM.Config.Network`, so that new VMs use
+  the DHCP leases of earlier ones ([below](#addresses-of-job-vms));
 - on each storage that a template's disks are on: `Datastore.AllocateSpace`;
 - on `/nodes`: `Sys.Audit`, to see how much memory each node has free (without it, OrcJo may choose
   a full node);
@@ -241,6 +242,22 @@ differs from the script's in where things are:
 
 To build templates it needs more, which is listed [above](#templates-that-orcjo-builds), and
 `Datastore.AllocateSpace` on each `storage` in a `[template.NAME]` section.
+
+### Addresses of job VMs
+
+Every job VM asks the network's DHCP server for an address, and the server holds that address until
+its lease ends, long after the VM is gone. With leases of a day, a /24 network is out of addresses
+after some 250 VMs in a day. New VMs then get none, and no job on that network starts.
+
+On Proxmox, OrcJo therefore gives each VMID MAC addresses of its own. A new VM has the lowest free
+VMID, so it gets the lease of the one that had it before. This needs `VM.Config.Network`; without it
+OrcJo says so once in its log, and each VM has a new address. Ubuntu and Arch templates must be from
+OrcJo after v0.1.0: in older ones, each VM names itself to the DHCP server in a new way. Rebuild them.
+
+On libvirt every VM has a new MAC address. With passt or libvirt's own NAT network that does no harm.
+On a bridge to your network, keep the DHCP leases short.
+
+If a machine has no address when it is ready for its job, the launch fails and says so.
 
 ### Windows templates that OrcJo builds
 
@@ -500,6 +517,7 @@ whose `data` field holds the state that `open` returned.
 | `set_tags(node, id, tags, description)` | Optional. Replace the tags of a running machine. Without it, the provider's pools cannot have warm machines or `keep_failed`. It must work on a stopped machine too. |
 | `agent_ping(node, id)` | Say whether the agent inside the machine answers. |
 | `write_file(node, id, path, content)` | Write a whole file inside the running machine. This is how the mailbox is delivered. |
+| `has_address(node, id)` | Optional. Say whether a running machine has a network address beyond loopback and link-local ones. If it has none, OrcJo gives it no job. Return an error if that can't be known: the job then goes ahead. |
 | `logs(node, id, os)` | Optional. Return the end of what the machine wrote about its job, some 4 KB. OrcJo asks for it before it destroys a machine that failed, in a thread of its own, and shows it on the job's page. It must come to an end, and say so in `err` if the machine does not answer. |
 | `build(build)` | Optional. Build a template for `build.def` on `build.node` and return its id. See below. |
 | `build_check(definition)` | Optional. Say what is wrong with a definition for this provider, when the configuration is read. |

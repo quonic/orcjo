@@ -31,6 +31,7 @@ fake_provider_type := Provider_Type {
 	set_tags        = fake_set_tags,
 	agent_ping      = proc(p: ^Provider, node, id: string) -> bool {st, err := fake_status(p, node, id); return err == "" && st.status == "running" && !fake_of(p).mute},
 	write_file      = fake_write_file,
+	has_address     = proc(p: ^Provider, node, id: string) -> (bool, string) {f := fake_of(p); return !f.no_address, f.address_err},
 	logs            = fake_logs,
 	build           = fake_build,
 	mark_template   = proc(p: ^Provider, node, id, tags: string, rejected: bool) -> string {return fake_set_tags(p, node, id, tags, "")},
@@ -61,6 +62,8 @@ Fake_Provider :: struct {
 	fail_remove: bool,
 	mute:        bool, // no guest agent answers
 	uptime:      i64, // of the machines that run; 0 = 1 s
+	no_address:  bool, // no machine gets a network address
+	address_err: string, // it can't be known
 	fail_write:  string, // the path of a file that can't be written
 	last_words:  string, // what every machine wrote
 	fail_tags:   bool,
@@ -881,6 +884,89 @@ test_daemon_counts_failures :: proc(t: ^testing.T) {
 	testing.expect(t, d.pool_failures["lin"] > 0)
 }
 
+// A machine without a network address gets no job, and the launch says what is wrong.
+@(test)
+test_daemon_no_address :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("noaddress", 0)
+	d.address_wait = 0
+	append(&fj_fake.jobs, Fj_Job{id = 1, repo_id = 5, handle = "a-1", runs_on = {"linux"}, status = "waiting"})
+	f.no_address = true
+	quiet_tick(d)
+	testing.expect(t, strings.contains(d.backoff["a-1"].err, "got no network address"), d.backoff["a-1"].err)
+	testing.expect(t, f.creates == 1 && len(f.machines) == 0 && len(fj_fake.runners) == 0)
+	testing.expect_value(t, d.trouble["lin"].failures, 1)
+
+	// If that can't be known, the job goes out as ever.
+	f.address_err = "fake: no answer"
+	drop_backoff(d, "a-1")
+	tick(d)
+	testing.expect_value(t, len(f.machines), 1)
+	testing.expect(t, "/run/orcjo/job.json" in f.machines[0].files)
+}
+
+@(private = "file")
+drop_backoff :: proc(d: ^Daemon, handle: string) {
+	if handle in d.backoff {
+		k, b := delete_key(&d.backoff, handle)
+		delete(k)
+		delete(b.err)
+	}
+}
+
+// Machines that switch themselves off without their job: the job waits before it gets another, and
+// the pool makes fewer and fewer until one works.
+@(test)
+test_daemon_holds_back_pool_in_trouble :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("trouble2", 0)
+	add_job :: proc(fj_fake: ^Fj_Fake, id: i64, handle: string) {
+		append(&fj_fake.jobs, Fj_Job{id = id, repo_id = 5, handle = handle, runs_on = slice.clone([]string{"linux"}), status = "waiting"})
+	}
+	all_off :: proc(f: ^Fake_Provider) {
+		for &m in f.machines {
+			m.status = strings.clone("stopped")
+		}
+	}
+
+	// One such machine: its job waits, and says why. Another job is not held up.
+	add_job(fj_fake, 1, "b-1")
+	tick(d)
+	testing.expect_value(t, f.creates, 1)
+	all_off(f)
+	quiet_tick(d)
+	quiet_tick(d)
+	testing.expect_value(t, f.creates, 1)
+	testing.expect(t, strings.contains(d.backoff["b-1"].err, "powered off before its runner took the job"), d.backoff["b-1"].err)
+	testing.expect(t, "lin" in d.pool_failed && d.trouble["lin"].failures == 1)
+	add_job(fj_fake, 2, "b-2")
+	tick(d)
+	testing.expect_value(t, f.creates, 2)
+
+	// The second in a row: now no job gets a machine there, however many wait.
+	all_off(f)
+	quiet_tick(d)
+	testing.expect_value(t, d.trouble["lin"].failures, 2)
+	add_job(fj_fake, 3, "b-3")
+	drop_backoff(d, "b-1")
+	quiet_tick(d)
+	testing.expect_value(t, f.creates, 2)
+
+	// Once that is over the next ones try, and one whose job runs ends the trouble.
+	tr := &d.trouble["lin"]
+	tr.until = {}
+	tr.since = time.time_add(tr.since, -time.Minute)
+	tick(d)
+	testing.expect(t, f.creates > 2)
+	for &j in fj_fake.jobs {
+		if j.handle == "b-3" || j.handle == "b-1" {
+			j.status = "running"
+		}
+	}
+	tick(d)
+	testing.expect(t, "lin" not_in d.trouble)
+}
+
 // A pool paused in the web interface gets no jobs and keeps no warm machines.
 @(test)
 test_daemon_paused_pool :: proc(t: ^testing.T) {
@@ -1324,6 +1410,7 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 		return db_col_text(rows, 3), db_col_text(rows, 4), db_col_text(rows, 5)
 	}
 	again :: proc(d: ^Daemon) { // the job may be launched again
+		clear(&d.trouble)
 		if "abc-1" in d.backoff {
 			k, b := delete_key(&d.backoff, "abc-1")
 			delete(k)
@@ -1367,6 +1454,8 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.leaving), 0)
 	testing.expect_value(t, len(f.machines), 0)
 	testing.expect_value(t, f.logs_read, 2)
+	testing.expect(t, "abc-1" in d.backoff)
+	again(d)
 	tick(d) // launches it again
 	why, text, failed = kept(t, db, 2)
 	testing.expect(t, strings.contains(why, "not taken") && text == "" && failed == "no: …", failed)
@@ -1401,6 +1490,7 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 	d.cfg.pools[0].assign_timeout = 600
 	f.machines[0].status = "stopped"
 	tick(d)
+	again(d)
 	tick(d)
 	testing.expect_value(t, len(d.heard), 0)
 
@@ -1412,6 +1502,7 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 		f.machines[0].status = "stopped"
 		tick(d)
 		testing.expect_value(t, len(f.machines), 0)
+		again(d)
 		tick(d)
 	}
 	why, text, failed = kept(t, db, MACHINE_LOGS_PER_JOB)
@@ -1466,6 +1557,7 @@ test_daemon_keeps_failed_machines :: proc(t: ^testing.T) {
 	d.cfg.pools[0].keep_failed = 600
 	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
 	again :: proc(d: ^Daemon) { // the job may be launched again
+		clear(&d.trouble)
 		if "abc-1" in d.backoff {
 			k, b := delete_key(&d.backoff, "abc-1")
 			delete(k)
@@ -1548,6 +1640,7 @@ test_daemon_keeps_failed_machines :: proc(t: ^testing.T) {
 	d.cfg.pools[0].assign_timeout = 600
 	sync.atomic_store(&f.hold_logs, false)
 	wait_for_launches(d)
+	again(d)
 	tick(d)
 	testing.expect_value(t, fake_ids(f), "m3 m5")
 	tick(d)

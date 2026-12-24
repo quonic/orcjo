@@ -103,6 +103,15 @@ write_files:
   - path: /etc/orcjo/ubuntu-grub.cfg
     content: |
       GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT net.ifnames=0"
+  # Ubuntu and Arch. systemd-networkd names itself to the DHCP server by the machine ID, which each
+  # clone makes anew, and so takes a new lease even with the MAC address of an earlier clone. OrcJo
+  # gives a VMID's clones the same one, so go by that, as NetworkManager does on Fedora.
+  - path: /etc/systemd/networkd.conf.d/60-orcjo.conf
+    content: |
+      [DHCPv4]
+      ClientIdentifier=mac
+      # Before systemd 258, which does not know the line above:
+      DUIDType=link-layer
   # Fedora. Its agent refuses exec and file writes, and SELinux keeps it out of /run/orcjo. Whoever
   # can reach the agent owns the VM's disk and memory anyway, so lift both for the agent alone.
   - path: /etc/orcjo/fedora-agent

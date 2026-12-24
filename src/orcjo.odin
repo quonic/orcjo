@@ -68,6 +68,8 @@ Daemon :: struct {
 	history:       ^History, // what happened to jobs, for the web interface; nil if it is off
 	first_seen:    map[string]time.Time, // waiting job -> when it was first listed, for history and notifier (main thread only)
 	notifier:      ^Notifier, // tells people what needs attention; nil if it is off
+	trouble:       map[string]Pool_Trouble, // pools whose machines don't get to work (guarded by mu; keys are pool names)
+	address_wait:  time.Duration, // how long a machine that is ready for its job may still lack a network address
 	pool_failures: map[string]int, // pool -> launches and warm machines that failed since the last one that worked (guarded by mu; keys are pool names)
 	leaving:       map[string]bool, // keys of job VMs whose last words are read before they go (guarded by mu; keys heap-owned); see machine_farewell
 	heard:         map[string]i64, // job VMs whose last words were read, but that could not be destroyed, with their runners (guarded by mu; keys heap-owned)
@@ -130,6 +132,7 @@ SWEEP_EVERY :: 12 // ticks between orphan-runner sweeps
 HANDED_OUT_HOLD :: 30 * time.Second // a warm VM a job took is not offered again within this
 RETRY_BACKOFF :: 60 * time.Second // after a failed launch, wait this long before retrying the job
 CACHE_TRY_TIMEOUT :: 3 // seconds to wait for the cache server before a job starts without it
+ADDRESS_WAIT :: 30 * time.Second // see Daemon.address_wait
 POOL_FAILED_HOLD :: 5 * time.Minute // after a failed launch, prefer other pools for this long
 
 // VERSION is set by deploy/get-orcjo.sh and deploy/build-release.sh.
@@ -350,6 +353,8 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.first_seen = make(map[string]time.Time)
 	d.pool_failed = make(map[string]time.Time)
 	d.pool_failures = make(map[string]int)
+	d.trouble = make(map[string]Pool_Trouble)
+	d.address_wait = ADDRESS_WAIT
 	d.leaving = make(map[string]bool)
 	d.heard = make(map[string]i64)
 	d.kept_gone = make(map[string]time.Time)
@@ -413,6 +418,15 @@ run_tick :: proc(d: ^Daemon) {
 	backoff := make(map[string]bool, len(d.backoff), context.temp_allocator)
 	for h in d.backoff {
 		backoff[strings.clone(h, context.temp_allocator)] = true
+	}
+	clear(&expired)
+	for pool, tr in d.trouble {
+		if time.diff(tr.last, now) > POOL_TROUBLE_FORGET {
+			append(&expired, pool)
+		}
+	}
+	for pool in expired {
+		delete_key(&d.trouble, pool)
 	}
 	filling := make(map[string]int, len(d.filling), context.temp_allocator)
 	for k, v in d.filling {
@@ -501,6 +515,13 @@ run_tick :: proc(d: ^Daemon) {
 		handles[o.handle] = true
 		if o.handle in inflight {
 			continue
+		}
+		if listed[o.handle] == "running" {
+			sync.guard(&d.mu)
+			if tr, found := d.trouble[o.pool]; found && trouble_over(tr, job_age(o, time.time_to_unix(now)), now) {
+				log.infof("pool %s: its machines work again", o.pool)
+				delete_key(&d.trouble, o.pool)
+			}
 		}
 		if !reap(d, o, listed, scope_ok) {
 			in_use[o.pool] += 1
@@ -692,6 +713,13 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 	log.infof("vm %s (pool %s, job %s): %s; destroying", key, o.pool, o.handle, reason)
 	key_drop(&d.idle_since, key)
 	key_drop(&d.gone_since, key)
+	if known && listed[o.handle] == "waiting" && machine_log_wanted(kind, true) {
+		// To the job this is a launch that failed, though everything was delivered.
+		sync.guard(&d.mu)
+		d.pool_failed[p.name] = time.now()
+		pool_trouble(d, p.name)
+		back_off(d, o.handle, fmt.tprintf("vm %s: %s", key, reason))
+	}
 	if known && machine_log_wanted(kind, listed[o.handle] == "waiting") && (p.keep_failed > 0 || (d.history != nil && d.cfg.providers[o.provider].type.logs != nil)) {
 		sync.mutex_lock(&d.mu)
 		runner, heard := d.heard[key]
@@ -704,6 +732,35 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 	remove_job_vm(d, o, kind, reason, scope)
 	d.view.destroyed[key] = true
 	return true
+}
+
+// back_off keeps a job from being launched again for RETRY_BACKOFF. The caller holds d.mu.
+@(private = "file")
+back_off :: proc(d: ^Daemon, handle, err: string) {
+	if handle not_in d.backoff {
+		d.backoff[strings.clone(handle)] = Backoff{until = time.time_add(time.now(), RETRY_BACKOFF), err = strings.clone(err)}
+	}
+}
+
+// pool_trouble notes that a machine of a pool did not get to work on its job. pool is the config's
+// string. The caller holds d.mu.
+@(private = "file")
+pool_trouble :: proc(d: ^Daemon, pool: string) {
+	now := time.now()
+	t := d.trouble[pool]
+	before := t.failures
+	trouble_add(&t, now)
+	d.trouble[pool] = t
+	if t.failures > max(before, 1) {
+		log.warnf("pool %s: its machines start but don't get to work; no new ones for %s", pool, short_duration(i64(time.duration_seconds(time.diff(now, t.until)))))
+	}
+}
+
+// pool_held: for how long a pool makes no new machines, since its last ones did not work.
+@(private = "file")
+pool_held :: proc(d: ^Daemon, pool: string) -> time.Duration {
+	sync.guard(&d.mu)
+	return max(time.diff(time.now(), d.trouble[pool].until), 0)
 }
 
 // seen_for returns how long key has been in m, and puts it there if it is not.
@@ -933,7 +990,7 @@ refill_warm :: proc(d: ^Daemon, warm: map[string][dynamic]Owned_Vm, filling, hel
 		sync.mutex_lock(&d.mu)
 		until, backing_off := d.warm_backoff[p.name]
 		sync.mutex_unlock(&d.mu)
-		if backing_off && time.diff(now, until) > 0 {
+		if (backing_off && time.diff(now, until) > 0) || pool_held(d, p.name) > 0 {
 			continue
 		}
 		have := filling[p.name] + held[p.name]
@@ -1125,6 +1182,7 @@ take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string
 	for pi in pools {
 		pool := pool_now(d, pi)
 		reason: string
+		held := pool_held(d, pool.name)
 		switch {
 		case !tp[pool.provider].ok: // in_use is unknown then
 			reason = fmt.tprintf("provider %s does not answer", d.cfg.providers[pool.provider].name)
@@ -1142,6 +1200,8 @@ take_slot :: proc(d: ^Daemon, job: Scoped_Job, pools: []int, in_use: ^map[string
 			}
 		case !job_allowed(d, pool, job, repo):
 			reason = fmt.tprintf("the pool does not take jobs of %s", repo.name) if repo.name != "" else "the job's repository could not be looked up"
+		case held > 0:
+			reason = fmt.tprintf("its last machines did not work, so it makes no new one for %s", short_duration(i64(time.duration_seconds(held)) + 1))
 		case:
 			tpl, short, ok := place(d, pool, tp)
 			if ok {
@@ -1305,6 +1365,34 @@ job_cache_url :: proc(d: ^Daemon, repo_id, run_id: i64, max_lifetime: int) -> (u
 	return fmt.tprintf("%s/%s/", cfg.url, pass), ""
 }
 
+// lacks_address: whether a machine still has no network address after wait. If its provider can't
+// tell, it is taken to have one.
+@(private = "file")
+lacks_address :: proc(pr: ^Provider, node, id: string, wait: time.Duration) -> bool {
+	if pr.type.has_address == nil {
+		return false
+	}
+	deadline := time.time_add(time.now(), wait)
+	for {
+		has, err := pr.type.has_address(pr, node, id)
+		if err != "" {
+			log.debugf("vm %s/%s: its network addresses: %s", pr.name, id, err)
+		}
+		if has || err != "" {
+			return false
+		}
+		if time.diff(time.now(), deadline) <= 0 {
+			return true
+		}
+		time.sleep(min(2 * time.Second, wait))
+	}
+}
+
+@(private = "file")
+no_address :: proc(pr: ^Provider, id: string) -> string {
+	return fmt.tprintf("vm %s/%s got no network address, so its runner can't reach Forgejo; look at the DHCP server, which may have none left", pr.name, id)
+}
+
 // launch runs in its own thread: runner, clone (or take a warm VM), boot, mailbox. On failure it
 // undoes what it made. A warm VM that fails before it is re-tagged stays warm; one that fails
 // after is destroyed, and then the job is retried on the next tick without RETRY_BACKOFF.
@@ -1353,8 +1441,14 @@ launch :: proc(a: ^Launch_Args) {
 		if ok || !retry_now || stage != .Assign { // that a warm VM is off says little about the pool
 			count_failure(d, pool.name, ok)
 		}
-		if !ok && !retry_now && a.handle not_in d.backoff {
-			d.backoff[strings.clone(a.handle)] = Backoff{until = time.time_add(time.now(), RETRY_BACKOFF), err = strings.clone(err)}
+		#partial switch stage {
+		case .Agent, .Token, .Job:
+			if !ok {
+				pool_trouble(d, pool.name)
+			}
+		}
+		if !ok && !retry_now {
+			back_off(d, a.handle, err)
 		}
 		if a.handle in d.launching {
 			k, l := delete_key(&d.launching, a.handle)
@@ -1453,10 +1547,19 @@ launch :: proc(a: ^Launch_Args) {
 			break
 		}
 		if time.diff(time.now(), write_deadline) < 0 {
-			err = fmt.tprintf("vm %s/%s: writing token: %s", pr.name, id, err)
+			if lacks_address(pr, a.tpl.node, id, 0) {
+				err = no_address(pr, id) // on Linux, the mailbox appears once the network is up
+			} else {
+				err = fmt.tprintf("vm %s/%s: writing token: %s", pr.name, id, err)
+			}
 			return
 		}
 		time.sleep(2 * time.Second)
+	}
+	// Without a network, the runner would only fail, and the machine switch itself off, saying nothing.
+	if lacks_address(pr, a.tpl.node, id, d.address_wait) {
+		err = no_address(pr, id)
+		return
 	}
 	stage = .Job
 	cache_url, cerr := job_cache_url(d, a.repo_id, a.run_id, pool.max_lifetime)

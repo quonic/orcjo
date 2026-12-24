@@ -136,7 +136,8 @@ the order of their `priority` (highest first, 0 if it is not set) and then their
 warm VM, then for a free slot. So give pools on different
 providers the same label to let jobs overflow from one to the next when it is full or down, and
 give a pool a label of its own to let workflows ask for that provider. A pool where a launch
-failed is tried last for five minutes.
+failed is tried last for five minutes. One whose machines keep failing to get to work makes no new ones
+for a while (see [docs/web.md](docs/web.md#why-a-job-waits)).
 
 Jobs get their VMs oldest first. With `repo_max = N` in a pool, one repository has at most N job VMs
 there at once: its other jobs overflow to the next pool or wait, and later jobs of other
