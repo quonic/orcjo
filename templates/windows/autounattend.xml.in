@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Unattended install of the OrcJo Windows Server 2025 template (adapted from runepad's
-  tools/vm/windows/autounattend.xml.in). build.sh fills in the @…@ placeholders and puts the
-  result, with setup.ps1, the SSH key and the password, on a small ISO.
+  Unattended install of the OrcJo Windows Server 2025 template. OrcJo and the
+  build scripts fill in the @…@ placeholders and put the result, with setup.ps1 and the password, on a
+  small ISO.
 
   - windowsPE: virtio storage, network and display drivers from the virtio-win ISO, a UEFI/GPT layout on
     the whole disk, and the Desktop Experience image.

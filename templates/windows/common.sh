@@ -1,14 +1,21 @@
 # shellcheck shell=bash
 # The parts of build-proxmox.sh and build-libvirt.sh that don't depend on the provider: the answer
-# file ISO, SSH into the VM, runepad's toolchain, the mailbox task, waiting for Windows to settle
-# and sysprep. Source it after defining vm_host, which prints the address SSH reaches the VM at
+# file ISO, SSH into the VM, the tools, the mailbox task, waiting for Windows to settle and sysprep.
+# Source it after defining vm_host, which prints the address SSH reaches the VM at
 # (nothing while it has none), vm_written, which prints how many bytes the VM has written to its disk,
 # and press_enter; add any options that path needs to SSH_OPTS.
 #
 # The SSH key and the Administrator password are made on the first build and kept in
 # ~/.local/share/orcjo-win (mode 700), shared by all builds: build one template at a time.
+#
+# What the template gets besides Git, Node.js and forgejo-runner, from the environment:
+#   TOOLS=        tool lists, with commas or spaces between: the name of one in templates/windows/tools
+#                 (odin, rust, ...) or the path of your own (with a slash in it). docs/providers.md,
+#                 "Tool lists", has the format
+#   PROVISION=    a PowerShell script of yours, for what a list can't do; it runs after the lists
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-runepad=${RUNEPAD:-$HOME/Projects/runepad}
+read -ra tool_lists <<<"${TOOLS:+${TOOLS//,/ }}"
+PROVISION=${PROVISION:-}
 IMAGE_NAME="Windows Server 2025 SERVERSTANDARD" # Standard, Desktop Experience
 state="${XDG_DATA_HOME:-$HOME/.local/share}/orcjo-win"
 key="$state/id_ed25519"
@@ -88,28 +95,50 @@ wait_for_setup() {
 	log "Windows installed"
 }
 
+# tool_list NAME: the file of a list in TOOLS, one of ours by its name or your own by its path.
+tool_list() {
+	if [[ $1 == */* ]]; then echo "$1"; else echo "$here/tools/$1.ini"; fi
+}
+# check_tools: before anything is built. (tools.ps1 checks what is in the lists before it installs any.)
+check_tools() {
+	local list
+	for list in "${tool_lists[@]}"; do
+		[[ -f $(tool_list "$list") ]] || die "no tool list $list (TOOLS): $(tool_list "$list") is no file"
+	done
+	((${#tool_lists[@]} <= 9)) || die "at most 9 tool lists (TOOLS)"
+	[[ -z $PROVISION || -f $PROVISION ]] || die "no script $PROVISION (PROVISION)"
+}
+
+# stage NAME: a stage of build.ps1, as in a build of OrcJo's own. It prints the end of its log; all of
+# it is in C:\orcjo-build\NAME.log.
+stage() { vm_ssh "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\orcjo-build\\orcjo-build.ps1 $1"; }
+
 cmd_provision() {
-	local odin_tag odin_commit ols_commit runner
-	odin_tag=$(tr -d '[:space:]' <"$runepad/ODIN_VERSION")
-	odin_commit=$(sed -n 's/^commit: *//p' "$runepad/third_party/odin/VERSION")
-	ols_commit=$(sed -n 's/^commit: *//p' "$runepad/OLS_VERSION")
-	[[ "$(sed -n 's/^odin: *//p' "$runepad/OLS_VERSION")" == "$odin_tag" ]] || die "runepad's OLS_VERSION doesn't match ODIN_VERSION"
-	runner=$("$runepad/tools/vm/windows/build-runner.sh")
+	local files list n=0
+	check_tools
+	files=$(mktemp -d)
+	cp "$here/build.ps1" "$files/orcjo-build.ps1"
+	cp "$here/provision.ps1" "$files/orcjo-provision.ps1"
+	cp "$here/bootstrap.ps1" "$files/orcjo-bootstrap.ps1"
+	cp "$here/install-orcjo.ps1" "$files/orcjo-install.ps1"
+	cp "$here/tools.ps1" "$files/orcjo-tools.ps1"
+	for list in "${tool_lists[@]}"; do cp "$(tool_list "$list")" "$files/orcjo-tools-$((++n)).ini"; done
+	[[ -z $PROVISION ]] || cp "$PROVISION" "$files/orcjo-extra.ps1"
 	wait_for_ssh 600
-	vm_ssh 'New-Item -ItemType Directory -Force -Path C:\runner, C:\runepad-provision, C:\orcjo | Out-Null'
-	vm_scp "$runepad/tools/vm/windows/provision.ps1" 'C:/runepad-provision/provision.ps1'
-	vm_scp "$runepad/tools/ci/install-ols.ps1" 'C:/runepad-provision/install-ols.ps1'
-	vm_scp "$runner" 'C:/runner/forgejo-runner.exe'
-	log "provisioning runepad toolchain (Git, Node.js, VS Build Tools, Odin $odin_tag, ols ${ols_commit:0:12})"
-	vm_ssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\runepad-provision\\provision.ps1 -OdinTag '$odin_tag' -OdinCommit '$odin_commit' -OlsCommit '$ols_commit'"
-	vm_scp "$here/bootstrap.ps1" "$here/install-orcjo.ps1" 'C:/orcjo/'
-	vm_ssh 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\orcjo\install-orcjo.ps1'
+	# The lists of an earlier try may be others.
+	vm_ssh 'New-Item -ItemType Directory -Force -Path C:\orcjo-build | Out-Null; Remove-Item -Force C:\orcjo-build\orcjo-*'
+	vm_scp "$files"/* 'C:/orcjo-build/'
+	rm -rf "$files"
+	log "installing Git, Node.js and forgejo-runner"
+	stage provision
+	if ((n > 0)); then log "installing the tools: ${tool_lists[*]}"; stage tools; fi
+	if [[ -n $PROVISION ]]; then log "running $PROVISION"; stage extra; fi
+	stage install
 	reboot_vm
 	local deadline=$((SECONDS + 300))
-	until vm_ssh 'if (Select-String -Quiet -Path C:\orcjo\bootstrap.log -Pattern "waiting for a job") { exit 0 } else { exit 1 }' 2>/dev/null; do
+	until stage check 2>/dev/null; do
 		((SECONDS < deadline)) || die "bootstrap task didn't start at logon"; sleep 10
 	done
-	vm_ssh 'C:\runner\forgejo-runner.exe --version; git --version; node --version; odin version'
 	log "provisioned; the mailbox task is waiting in the interactive session"
 }
 
@@ -143,9 +172,12 @@ generalize() {
 	# Windows reads it from there in the passes after sysprep; /mode:vm takes no /unattend.
 	vm_scp "$tmp/unattend.xml" 'C:/Windows/Panther/unattend.xml'
 	rm -rf "$tmp"
-	# Nothing of this VM's own boots may be left for the jobs' VMs.
+	# Nothing of the build and of this VM's own boots may be left for the jobs' VMs.
 	# (PowerShell's exit status is 1 after an error, even one it was told to ignore.)
-	vm_ssh 'Remove-Item -Force -ErrorAction SilentlyContinue C:\orcjo\bootstrap.log, C:\Windows\System32\Sysprep\Panther\setuperr.log; exit 0'
+	# winget registers its source for the user who runs it, which is Administrator here, and sysprep
+	# refuses a Windows that has a package only one user has.
+	vm_ssh 'Get-AppxPackage -AllUsers Microsoft.Winget.Source* | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+		Remove-Item -Force -ErrorAction SilentlyContinue C:\orcjo\bootstrap.log, C:\Windows\System32\Sysprep\Panther\setuperr.log, C:\orcjo-setup.log; Remove-Item -Recurse -Force -ErrorAction SilentlyContinue C:\orcjo-build; exit 0'
 	log "sysprep"
 	# /mode:vm: the VMs run on the same virtual hardware, so Windows needn't detect it again.
 	# It runs inside the SSH session: Windows' sshd ends what a session started when the session

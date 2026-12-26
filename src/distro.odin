@@ -177,11 +177,12 @@ BUILD_WIN_SYSPREP :: #load("../templates/windows/sysprep.xml.in", string)
 BUILD_WIN_SETUP :: #load("../templates/windows/setup.ps1")
 BUILD_WIN_STAGES :: #load("../templates/windows/build.ps1")
 BUILD_WIN_PROVISION :: #load("../templates/windows/provision.ps1")
+BUILD_WIN_TOOLS :: #load("../templates/windows/tools.ps1")
 BUILD_WIN_BOOTSTRAP :: #load("../templates/windows/bootstrap.ps1")
 BUILD_WIN_INSTALL :: #load("../templates/windows/install-orcjo.ps1")
 
 // The virtio-win drivers and guest agent for Windows. The archive publishes no checksum for the
-// ISO; this is the SHA-256 of the file as first downloaded (runepad, 2026-11-06).
+// ISO; this is the SHA-256 of the file as first downloaded (2026-11-06).
 VIRTIO_ISO :: "orcjo-virtio-win-0.1.302.iso"
 VIRTIO_URL :: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso"
 VIRTIO_SHA256 :: "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"

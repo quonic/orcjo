@@ -1,16 +1,28 @@
-# Shared helpers for OrcJo spikes. Source from the repo root: `. spikes/lib.sh`
-# Needs .env with PROXMOX_URL, PROXMOX_TOKEN_ID, PROXMOX_TOKEN_SECRET, FORGEJO_URL, FORGEJO_TOKEN.
-set -a; . ./.env; set +a
-PVE_HOST=pve1.spyingwind.com
-PVE_IP=$(sed -E 's#https?://([^:/]+).*#\1#' <<<"$PROXMOX_URL")
-PVE="https://$PVE_HOST:8006/api2/json"
-FJ="${FORGEJO_URL%/}/api/v1"
+# shellcheck shell=bash
+# Shared helpers for the spikes and for templates/windows/build-proxmox.sh. Source from the repo root:
+# `. spikes/lib.sh`. Settings, from the environment or the file .env (which wins):
+#   PROXMOX_URL=https://pve1.example.com:8006   a node, by the name in its certificate
+#   PROXMOX_IP=                                 that node's address, if its name does not resolve here
+#   PROXMOX_TOKEN_ID= PROXMOX_TOKEN_SECRET=     an API token
+#   FORGEJO_URL= FORGEJO_TOKEN=                 only for the spikes that run a job
+if [[ -f .env ]]; then set -a; . ./.env; set +a; fi
+for v in PROXMOX_URL PROXMOX_TOKEN_ID PROXMOX_TOKEN_SECRET; do
+	[[ -n ${!v:-} ]] || { echo "set $v in the environment or in .env (see spikes/lib.sh)" >&2; exit 1; }
+done
+PVE="${PROXMOX_URL%/}/api2/json"
+PVE_OPTS=()
+if [[ -n ${PROXMOX_IP:-} ]]; then
+	PVE_AT=${PROXMOX_URL#https://}; PVE_AT=${PVE_AT%%/*}
+	[[ $PVE_AT == *:* ]] || PVE_AT+=:443
+	PVE_OPTS=(--resolve "$PVE_AT:$PROXMOX_IP")
+fi
+FJ="${FORGEJO_URL:-}"; FJ="${FJ%/}/api/v1"
 
 # pve METHOD PATH [curl args...]  -> prints .data as JSON (TLS verified; name pinned to the IP)
 pve() {
 	set -o pipefail
 	local m=$1 p=$2; shift 2
-	curl -sS -m 60 --fail-with-body --resolve "$PVE_HOST:8006:$PVE_IP" -X "$m" \
+	curl -sS -m 60 --fail-with-body "${PVE_OPTS[@]}" -X "$m" \
 		-H "Authorization: PVEAPIToken=${PROXMOX_TOKEN_ID}=${PROXMOX_TOKEN_SECRET}" "$PVE/$p" "$@" |
 		python3 -I -c 'import sys,json; print(json.dumps(json.load(sys.stdin).get("data")))'
 }

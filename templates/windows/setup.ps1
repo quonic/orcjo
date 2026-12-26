@@ -1,7 +1,5 @@
 # First-logon setup of the OrcJo Windows Server 2025 template. autounattend.xml runs it from the
-# unattend ISO (as orcjo-setup.ps1) the first time Administrator logs on. Adapted from runepad's
-# tools/vm/windows/setup.ps1, plus the virtio guest tools and the QEMU guest agent, which OrcJo
-# needs on Proxmox (IP discovery, file-write for the runner token).
+# unattend ISO (as orcjo-setup.ps1) the first time Administrator logs on.
 #
 # - virtio drivers (incl. vioserial, which the guest agent talks over) and qemu-ga
 # - OpenSSH Server, with PowerShell as its shell and the build host's key for Administrator, if the

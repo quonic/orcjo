@@ -42,7 +42,7 @@ $envs = ''
 if ($job.cache_url -match '^https?://[A-Za-z0-9.:/_\[\]-]+\z') { $envs = "  envs:`n    ACTIONS_CACHE_URL: `"$($job.cache_url)`"" }
 
 # The runner config: host mode in this session, work under C:\runner (excluded from Defender by
-# runepad's provision.ps1). --handle and --wait can only be given on the command line.
+# install-orcjo.ps1). --handle and --wait can only be given on the command line.
 $config = @"
 log:
   level: info

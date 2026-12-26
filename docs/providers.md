@@ -136,11 +136,12 @@ templates = @fedora-45
 | `keep` | `1` | How many of the templates that a newer one has replaced stay, on each node. |
 | `test` | `on` | Make a machine from the new template before pools use it, and see that it gets ready for a job. `off`: pools use it as soon as it is built. |
 | `storage` | `local-zfs` | Proxmox: where the template's disk goes. |
-| `net` | `bridge=vmbr0` | Proxmox: the network of the build VM, and so of the job VMs. For VLAN 2: `bridge=vmbr0,tag=2`. |
+| `net` | `bridge=vmbr0` | Proxmox: the network of the build VM, and so of the job VMs. For VLAN 10: `bridge=vmbr0,tag=10`. |
 | `vga` | `serial0`, Windows `std` | Proxmox: the display. `virtio-gl` gives the VMs a GPU (see [below](#linux-templates)). |
 | `iso` | `orcjo-windows-server-2025-eval.iso` | Windows: the file name of the installation ISO, which you put on the provider. |
 | `updates` | `on` | Windows: install what Windows Update offers before the template is made. |
-| `provision` | | Windows: the path, on OrcJo's host, of a PowerShell script of yours that installs what your jobs need. |
+| `tools` | | Windows: what the template gets besides Git, Node.js and the runner: [tool lists](#tool-lists), with commas between. |
+| `provision` | | Windows: the path, on OrcJo's host, of a PowerShell script of yours, for what a tool list can't do. |
 
 **What a build does.** For Linux it is the same build as the scripts': the distro's cloud image with
 `templates/linux/cloud-config.yml` on Proxmox and libvirt, and `images/Containerfile` on Podman.
@@ -262,18 +263,19 @@ If a machine has no address when it is ready for its job, the launch fails and s
 ### Windows templates that OrcJo builds
 
 `base = windows-2025` installs Windows Server 2025 Standard with Desktop Experience from an ISO, on
-Proxmox and libvirt. Podman can't have it. The template is the [Windows template](#windows-template)
-of the scripts, with two differences: it has the tools every job needs (Git, Node.js,
-forgejo-runner) and what your own script adds, where the scripts install runepad's toolchain; and
-nothing can sign in to it over SSH.
+Proxmox and libvirt. Podman can't have it. The template has the tools every job needs (Git, Node.js,
+forgejo-runner) and what you name: [tool lists](#tool-lists) for compilers and other programs, and a
+script of your own for the rest. The [scripts](#windows-template) build the same one, except that
+nothing can sign in to OrcJo's over SSH.
 
 ```ini
 [template.win2025]
 base = windows-2025
 providers = pve
 nodes = pve1, pve3
-net = bridge=vmbr0,tag=2
-provision = /etc/orcjo/windows-tools.ps1   ; optional
+net = bridge=vmbr0,tag=10
+tools = odin                               ; optional
+provision = /etc/orcjo/windows-setup.ps1   ; optional
 rebuild = 30d
 
 [pool.win2025]
@@ -309,30 +311,19 @@ there for the next build.
    (at most six rounds). `updates = off` leaves that out.
 3. Git, Node.js and forgejo-runner are installed. The runner is built in the VM from its source at
    a pinned commit, with a pinned Go that is removed again.
-4. Your `provision` script runs, if the definition has one.
-5. The mailbox task is installed, and after a restart OrcJo checks that the runner waits for a job.
-6. Windows settles, then sysprep generalizes it and powers the VM off, as in the scripts' build.
+4. The tools of your tool lists are installed.
+5. Your `provision` script runs, if the definition has one.
+6. The mailbox task is installed, and after a restart OrcJo checks that the runner waits for a job.
+7. Windows settles, then sysprep generalizes it and powers the VM off, as in the scripts' build.
 
 A build without updates takes about half an hour, one with updates an hour or more: the evaluation
 ISO of late 2026 needed 35 minutes of updates. Each step's output is in the build's log.
 
 **Your own script.** `provision` names a PowerShell script on the host where OrcJo runs. OrcJo
 reads it when a build starts and runs it in the VM as `SYSTEM`, without a desktop, after its own
-tools are there. It must end with status 0, within three hours; the last lines it wrote are in
-the build's log. Install for the whole machine, and change the machine's `PATH`, not a user's:
-jobs run as Administrator. The script is in the template only while it runs.
-
-`templates/windows/runepad-tools.ps1` is such a script, and the one to start from: it installs the
-Visual Studio Build Tools, Odin and ols for runepad's jobs, at the versions runepad's repository
-pins when the template is built. With it, the template has the tools of the scripts' template.
-Copy it to OrcJo's host and name it:
-
-```sh
-scp templates/windows/runepad-tools.ps1 orcjo-host:/tmp/ &&
-  ssh orcjo-host sudo install -m 0644 /tmp/runepad-tools.ps1 /etc/orcjo/runepad-tools.ps1
-```
-
-It added four minutes to a build on a fast line: most of it is the Build Tools' download.
+tools and your tool lists are there. It must end with status 0, within three hours; the last lines
+it wrote are in the build's log. Install for the whole machine, and change the machine's `PATH`, not a
+user's: jobs run as Administrator. The script is in the template only while it runs.
 
 **Access.** OrcJo reaches the build VM through the guest agent alone. It sets up no SSH: the
 OpenSSH server that Windows ships stays stopped, without a key. The Administrator password is made
@@ -342,6 +333,87 @@ nowhere and writes it to no log.
 **Evaluation ISOs.** A job VM's evaluation period starts when it first boots (see
 [below](#windows-template)), so a template does not expire with the ISO's 180 days. Rebuild for
 the updates: `rebuild = 30d`, for example.
+
+### Tool lists
+
+A tool list says what a Windows template gets besides Git, Node.js and forgejo-runner. OrcJo has some,
+which you name in `tools`:
+
+| List | What it installs |
+|---|---|
+| `msvc` | Visual Studio 2022 Build Tools: the C and C++ compiler and linker, the Windows SDK, CMake, Ninja |
+| `odin` | `msvc`, and the newest releases of Odin and of ols, its language server, with odinfmt |
+| `rust` | `msvc`, and Rust's stable toolchain with rustup |
+| `go` | Go |
+| `python` | Python 3.14 |
+| `dotnet` | The .NET 10 SDK |
+| `java` | Java 25: the Temurin JDK |
+
+They are in `templates/windows/tools/`. `tools = odin, python` takes two. For other programs or fixed
+versions write a list of your own, put it on OrcJo's host, and name it with its whole path:
+`tools = msvc, /etc/orcjo/our-tools.ini`. OrcJo reads it when a build starts, so a change to it counts
+from the next build on. `orcjo --check` says what is wrong with a list, and so does a build, before it
+installs Windows.
+
+A list is an INI file with a section for each program, installed in the order they are in. Each program
+comes from one of three places:
+
+```ini
+; winget: any package of https://github.com/microsoft/winget-pkgs that can be installed for all users.
+[cmake]
+winget = Kitware.CMake
+version = 4.5.2                ; without it, the newest
+
+; url: a file from anywhere. An .msi or .exe is run, and args says how it installs without questions.
+[rust]
+url = https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-pc-windows-msvc/rustup-init.exe
+sha256 = 0dc87b5146cae6cc2f7dd73ba0c44d5937cdbb50b3937d6a5bb3b9a8f303876b
+env = RUSTUP_HOME=C:\rust\rustup, CARGO_HOME=C:\rust\cargo
+args = -y --no-modify-path --default-toolchain stable
+path = C:\rust\cargo\bin
+check = cargo --version
+
+; github: a file of a repository's release. With into, an archive is unpacked and not run.
+[odin]
+github = odin-lang/Odin
+release = dev-2026-12a         ; without it, the newest
+asset = odin-windows-amd64-*.zip
+into = C:\odin
+path = C:\odin
+check = odin version
+```
+
+| Setting | Goes with | Meaning |
+|---|---|---|
+| `winget` | | The ID of a winget package. winget checks what it downloads against the package's manifest. |
+| `version` | `winget` | The version, as `winget show --versions` has it. Without it, the newest. |
+| `scope` | `winget` | `machine` (the default): only an installer for all users will do. `any`: also one that does not say whom it installs for. See below. |
+| `url` | | An `https://` address. It needs `sha256` or `signer`. |
+| `signer` | `url` | The organization that signed the file, such as `Microsoft Corporation`, for an address whose file changes. |
+| `file` | `url` | The file's name, if the address does not end with it. |
+| `github` | | `OWNER/REPOSITORY` on GitHub. |
+| `release` | `github` | The release's tag. Without it, the newest that is no pre-release. |
+| `asset` | `github` | The file's name, with `*` for what changes. Exactly one file of the release must fit. |
+| `sha256` | `url`, `github` | The file's checksum. A GitHub release without it is checked against the one GitHub has. |
+| `into` | `url`, `github` | Put the file into this directory and don't run it. An archive (zip, tar, 7z) is unpacked; if all of it is in one directory, without that directory. |
+| `rename` | `into` | `OLD=NEW`, with commas between: files to rename in `into`. |
+| `args` | all, not with `into` | What the installer gets on its command line. An .msi gets `/qn /norestart` anyway, and winget knows how its packages install silently. |
+| `env` | all | `NAME=value`, with commas between: variables for the whole machine, set before the installation. |
+| `path` | all | Directories for the machine's `PATH`, with commas between; `*` may stand for a part that changes. |
+| `expect` | all | Files that must be there afterwards, with commas between; `*` as in `path`. |
+| `check` | all | A command, as in `cmd.exe`, that must end with status 0 afterwards. |
+
+A `;` or `#` after a space starts a comment. If two lists have a section of the same name, the first one
+counts, so `tools = /etc/orcjo/our-tools.ini, rust` can bring an `[msvc]` of its own. A build stops at the first
+program that fails, and its log says which.
+
+The programs are installed as `SYSTEM`, but jobs run as Administrator, so a program must install for the
+whole machine. What an installer puts into its user's profile, jobs don't find: give it a directory
+with `env` or `args`, as for Rust above. `scope = any` is for packages whose manifest does not say whom
+they are for; add an `expect` or `check` that shows where it went.
+
+`winget` and releases without a `version` or `release` follow what is newest when the template is
+built. If your jobs need one version, name it.
 
 ## Linux templates
 
@@ -361,7 +433,7 @@ Podman provider don't have it.
 | Arch | `arch` | Rolling; rebuild it often (see below) |
 
 ```sh
-NET=bridge=vmbr0,tag=2 templates/linux/build-proxmox.sh root@pve1 9132 fedora-45   # per node
+NET=bridge=vmbr0,tag=10 templates/linux/build-proxmox.sh root@pve1 9132 fedora-45  # per node
 templates/linux/build-libvirt.sh root@box fedora-45     # the domain orcjo-fedora-45
 images/build.sh root@box fedora-45                      # localhost/orcjo-runner:fedora-45
 ```
@@ -387,10 +459,9 @@ others don't is in `templates/linux/cloud-config.yml`, with the reasons.
 
 ## Windows template
 
-One template, Windows Server 2025 Standard with Desktop Experience, built the same way for Proxmox
-and libvirt by the scripts in `templates/windows/`. The build installs Windows from the evaluation
-ISO with an answer file, the virtio drivers and the QEMU guest agent, then the toolchain that
-runepad's jobs need (Git, Node.js, the Visual Studio Build Tools, Odin), forgejo-runner and the
+Windows Server 2025 Standard with Desktop Experience, built the same way for Proxmox and libvirt by the
+scripts in `templates/windows/`. The build installs Windows from the evaluation ISO with an answer
+file, the virtio drivers and the QEMU guest agent, then Git, Node.js, forgejo-runner, what you name and the
 mailbox task. Windows logs Administrator on automatically, and the task runs the runner in that
 session, so tests can open windows. Windows' own background work (Automatic Maintenance, Windows
 Update, the Store) is off in the job VMs: rebuild the template for updates.
@@ -404,15 +475,18 @@ its job instead of seconds; warm VMs keep it out of a job's wait. Give a Windows
 `os = windows` and `boot_timeout = 600`.
 
 ```sh
-templates/windows/build-proxmox.sh all pve3 9207     # from the repo root; one node at a time
-templates/windows/build-libvirt.sh all root@box      # the domain orcjo-win2025
+# from the repo root; one build at a time
+TOOLS=odin NET=bridge=vmbr0,tag=10 templates/windows/build-proxmox.sh all pve3 9207
+TOOLS=odin templates/windows/build-libvirt.sh all root@box      # the domain orcjo-win2025
 ```
 
-`build-proxmox.sh` expects the Windows and virtio-win ISOs on the node already.
-`build-libvirt.sh` copies them to the host. Each script's header lists its stages and settings.
+`TOOLS` names [tool lists](#tool-lists), and `PROVISION` a PowerShell script of your own, as `tools` and
+`provision` do in a definition; both are optional. `build-proxmox.sh` expects the Windows and
+virtio-win ISOs on the node already. `build-libvirt.sh` copies them to the host. Each script's header
+lists its stages and settings.
 
-OrcJo can also [build a Windows template itself](#windows-templates-that-orcjo-builds), with your
-own tools in place of runepad's, or with runepad's from `templates/windows/runepad-tools.ps1`.
+OrcJo can also [build a Windows template itself](#windows-templates-that-orcjo-builds), on a schedule
+and with Windows' updates.
 
 ## libvirt
 

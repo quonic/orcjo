@@ -207,13 +207,16 @@ test_windows_definitions :: proc(t: ^testing.T) {
 	script := fmt.tprintf("%s/tools.ps1", dir)
 	testing.expect(t, os.write_entire_file(script, "Write-Output 'my tools'\n") == nil)
 
-	cfg, err := config_load(fmt.tprintf(WIN_CONFIG, fmt.tprintf("[template.win]\nbase = windows-2025\nproviders = pve\nnodes = pve3\n\n[template.win-own]\nbase = windows-2025\nproviders = pve\nnodes = pve3\niso = Server2025.iso\nupdates = off\nprovision = %s\nvga = virtio\n", script)), win_env)
+	list := fmt.tprintf("%s/tools.ini", dir)
+	testing.expect(t, os.write_entire_file(list, "[a]\nwinget = A.B\n") == nil)
+
+	cfg, err := config_load(fmt.tprintf(WIN_CONFIG, fmt.tprintf("[template.win]\nbase = windows-2025\nproviders = pve\nnodes = pve3\n\n[template.win-own]\nbase = windows-2025\nproviders = pve\nnodes = pve3\niso = Server2025.iso\nupdates = off\ntools = odin, %s\nprovision = %s\nvga = virtio\n", list, script)), win_env)
 	testing.expect_value(t, err, "")
 	testing.expect_value(t, len(cfg.definitions), 2)
 	def := cfg.definitions[0]
-	testing.expect(t, def.name == "win" && def.base.windows && def.iso == "orcjo-windows-server-2025-eval.iso" && def.updates && def.provision == "" && def.vga == "std", fmt.tprint(def))
+	testing.expect(t, def.name == "win" && def.base.windows && def.iso == "orcjo-windows-server-2025-eval.iso" && def.updates && len(def.tools) == 0 && def.provision == "" && def.vga == "std", fmt.tprint(def))
 	def = cfg.definitions[1]
-	testing.expect(t, def.iso == "Server2025.iso" && !def.updates && def.provision == script && def.vga == "virtio", fmt.tprint(def))
+	testing.expect(t, def.iso == "Server2025.iso" && !def.updates && len(def.tools) == 2 && def.tools[0] == "odin" && def.tools[1] == list && def.provision == script && def.vga == "virtio", fmt.tprint(def))
 
 	bad :: proc(t: ^testing.T, section, want: string, loc := #caller_location) {
 		_, err := config_load(fmt.tprintf(WIN_CONFIG, section), win_env)
@@ -225,12 +228,16 @@ test_windows_definitions :: proc(t: ^testing.T) {
 	bad(t, WIN + "updates = sometimes", "updates must be on or off")
 	bad(t, WIN + "provision = tools.ps1", "provision: no file")
 	bad(t, fmt.tprintf("%sprovision = %s/none.ps1", WIN, dir), "provision: no file")
+	bad(t, WIN + "tools = odin, cobol", `tools: OrcJo has no list "cobol". It has: dotnet, go,`)
+	bad(t, WIN + "tools = odin, go, odin", "tools: odin is there twice")
+	bad(t, fmt.tprintf("%stools = %s/none.ini", WIN, dir), "tools: no file")
+	bad(t, WIN + "tools = a, b, c, d, e, f, g, h, i, j", "tools: at most 9 lists")
 	bad(t, "[template.win]\nbase = windows-2025\nproviders = box", "windows-2025 can't be built on box: Podman has Linux images only")
-	for line in ([]string{"iso = win.iso", "updates = on", fmt.tprintf("provision = %s", script)}) {
+	for line in ([]string{"iso = win.iso", "updates = on", "tools = odin", fmt.tprintf("provision = %s", script)}) {
 		bad(t, fmt.tprintf("[template.win]\nbase = fedora-45\nproviders = pve\nnodes = pve3\n%s", line), "is for a Windows base only")
 	}
 	// The form knows the settings.
-	for key in ([]string{"iso", "updates", "provision"}) {
+	for key in ([]string{"iso", "updates", "tools", "provision"}) {
 		found := false
 		for f in template_fields {
 			found |= f.key == key
@@ -283,6 +290,11 @@ test_windows_unattend :: proc(t: ^testing.T) {
 	testing.expect(t, os.write_entire_file(def.provision, "Write-Output 'my own tools'\n") == nil)
 	image, err = windows_unattend(def, "Oj-secret-7q", time.unix(1797626600, 0))
 	testing.expect(t, err == "" && strings.contains(string(image), "Write-Output 'my own tools'"), err)
+	testing.expect(t, !strings.contains(string(image), "Install-FromWinget"))
+	// The tool lists, with the script that reads them.
+	def.tools = {"go", "odin"}
+	image, err = windows_unattend(def, "Oj-secret-7q", time.unix(1797626600, 0))
+	testing.expect(t, err == "" && strings.contains(string(image), "Install-FromWinget") && strings.contains(string(image), "winget = GoLang.Go") && strings.contains(string(image), "github = odin-lang/Odin"), err)
 	def.provision = fmt.tprintf("%s/gone.ps1", dir)
 	_, err = windows_unattend(def, "Oj-secret-7q", time.unix(1797626600, 0))
 	testing.expect(t, strings.contains(err, "gone.ps1 (the definition's provision)"), err)
@@ -449,6 +461,12 @@ test_pve_windows_build :: proc(t: ^testing.T) {
 	id, err = pve_build(&p, &b)
 	testing.expect(t, err == "" && id == "9301", err)
 	testing.expect_value(t, win_stages(), "provision extra install RESTART check settle settle sysprep")
+	p, b = win_pve_make()
+	b.def.updates, b.def.tools = false, {"odin"}
+	id, err = pve_build(&p, &b)
+	testing.expect(t, err == "" && id == "9301", err)
+	testing.expect_value(t, win_stages(), "provision tools install RESTART check settle settle sysprep")
+	contains(t, strings.join(b.lines[:], "\n", context.temp_allocator), "installing the tools: odin")
 	testing.expect(t, !strings.contains(strings.join(wf.calls[:], "\n", context.temp_allocator), "download-url"))
 
 	// Windows Update that never has enough: the build goes on after the last round.

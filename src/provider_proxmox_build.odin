@@ -46,7 +46,7 @@ pve_build_check :: proc(p: ^Provider, def: Definition) -> (err: string) {
 	case len(def.nodes) == 0:
 		return fmt.tprintf("nodes is required for provider %s: the nodes that get a template", p.name)
 	case !pve_plain(def.net):
-		return fmt.tprintf("net: expected something like bridge=vmbr0,tag=2, got %q", def.net)
+		return fmt.tprintf("net: expected something like bridge=vmbr0,tag=10, got %q", def.net)
 	case !pve_plain(def.storage) || strings.contains_any(def.storage, ",=:"):
 		return fmt.tprintf("storage: not a storage's name: %q", def.storage)
 	case !pve_plain(def.vga):

@@ -55,6 +55,11 @@ check_setup :: proc(c: ^Checks, cfg: ^Config, fj: Forgejo, text: string) {
 		check_note(c, .Warning, "configuration", "%s", w)
 	}
 	check_note(c, .Ok, "configuration", "%d providers, %d pools, %d templates to build", len(cfg.providers), len(cfg.pools), len(cfg.definitions))
+	for def in cfg.definitions {
+		if _, err := windows_tool_files(def); err != "" {
+			check_note(c, .Failed, fmt.tprintf("template %s", def.name), "%s", err)
+		}
+	}
 	check_forgejo(c, cfg, fj)
 	machines := make([][]Machine, len(cfg.providers), context.temp_allocator)
 	nodes := make([][]Node, len(cfg.providers), context.temp_allocator)

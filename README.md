@@ -6,13 +6,15 @@ OrcJo polls Forgejo for waiting Actions jobs. For each job it registers a single
 (ephemeral) runner, clones a VM template on Proxmox VE or a libvirt host, and hands the clone
 the runner token and job details through the QEMU guest agent. The VM runs that one job and
 powers off, and OrcJo then destroys it. Linux templates (Ubuntu, Fedora and Arch) and Windows
-Server 2025 templates are supported, and OrcJo can build them itself, on a schedule.
+Server 2025 templates are supported, and OrcJo can build them itself, on a schedule. What a Windows
+template has for your jobs (Odin, Rust, Go, .NET or any winget package, for example) is up to
+[a list](docs/providers.md#tool-lists).
 
 Jobs of repositories you trust can also run in containers on a Podman host, which start in
 under a second. [docs/providers.md](docs/providers.md) explains how to set up each provider and
 how to add one.
 
-See [docs/research.md](docs/research.md) for the design research and spike results.
+[docs/research.md](docs/research.md) has the design research and spike results, as they were at the time.
 
 To report a security bug, see [SECURITY.md](SECURITY.md). It also says what is yours to keep safe
 when you run OrcJo, and what is the project's.

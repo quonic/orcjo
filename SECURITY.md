@@ -59,7 +59,7 @@ way the documentation warns about, it is yours.
 | The tokens and keys: the rights you give them, the files they are in, and who can read those | That OrcJo keeps them out of its log, its pages, its database, build logs and job machines |
 | Which repositories a pool serves, and who may run workflows in them (in Forgejo: also which pull requests from forks are approved to run) | That a job only goes to a pool whose `labels`, `repos` and `scope` allow it |
 | The network of the job machines: what a job can reach from there | That a job machine gets one single-use runner token for its own job and nothing else of OrcJo's, and that it is destroyed after the job |
-| What you add to a template: a `provision` script, templates and images you built your own way. And how often templates are rebuilt for updates | The scripts and files in this repository, and the templates and hosts they make when used as documented |
+| What you add to a template: a `provision` script, tool lists and the programs they name, templates and images you built your own way. And how often templates are rebuilt for updates | The scripts and files in this repository, and the templates and hosts they make when used as documented |
 | Everything else on the provider: your own VMs and containers | That OrcJo only changes or destroys machines that carry its tags |
 
 ## In scope
@@ -112,8 +112,8 @@ Examples:
   that is not a loopback address, or what a flood of requests does. A bug in sign-in or sessions
   stays in scope however the attacker reached the page.
 - **What an administrator can do.** An administrator can change the configuration, point OrcJo at
-  another Forgejo or provider, name a `provision` script, and remove machines and templates. None
-  of that is a way to gain rights: the account has them.
+  another Forgejo or provider, name a tool list or a `provision` script, and remove machines and
+  templates. None of that is a way to gain rights: the account has them.
 - **What someone with access to OrcJo's host can do.** Root, or anyone who can read
   `/etc/orcjo/`, the data directory or the log. The setup code is in the log on purpose.
 - **What a job does inside its own machine.** The wall around a job is its machine, not the user
@@ -127,7 +127,8 @@ Examples:
 - **Setups the documentation warns about.** For example libvirt with `mode = system`, a token
   with more rights than the documentation asks for, a provider host set up in another way than
   with `deploy/provider-host.sh`, or two OrcJos on one provider socket.
-- **What you add.** Your own `provision` script, templates, images and reverse proxy, and the
+- **What you add.** Your own `provision` script and tool lists, the programs that any tool list
+  installs (they come from their makers, from winget and from GitHub), templates, images and reverse proxy, and the
   secrets your workflows get from Forgejo.
 - **Tokens and keys that got out another way.** A leaked environment file, a key in a backup, a
   token pasted into an issue.

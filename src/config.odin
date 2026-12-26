@@ -50,7 +50,8 @@ Definition :: struct {
 	iso:       string, // Windows: the file name of the installation ISO on the provider
 	updates:   bool, // Windows: install Windows' updates in the build
 	test:      bool, // make a machine from a new template before pools use it (template_trial.odin)
-	provision: string, // Windows: a script of the site's own, on OrcJo's host, run after OrcJo's ("" = none)
+	tools:     []string, // Windows: tool lists, by name or by their path on OrcJo's host (windows_tools.odin)
+	provision: string, // Windows: a script of the site's own, on OrcJo's host, run after the tool lists ("" = none)
 	rebuild:   Rebuild,
 	keep:      int, // templates a newer one has replaced that stay, on each provider and node
 }
@@ -364,6 +365,7 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 		def.storage = strings.clone(get(m, section, "storage", "local-zfs"))
 		def.vga = strings.clone(get(m, section, "vga", "std" if def.base.windows else "serial0"))
 		def.iso = strings.clone(get(m, section, "iso", def.base.iso))
+		def.tools = split_list(get(m, section, "tools"))
 		def.provision = strings.clone(get(m, section, "provision"))
 		switch get(m, section, "test", "on") {
 		case "on", "true", "yes", "1":
@@ -383,11 +385,22 @@ config_load :: proc(src: string, getenv: proc(key: string) -> string, allocator 
 			if !plain_file_name(def.iso) {
 				return {}, fmt.tprintf("config: [%s] iso: expected the file name of the Windows ISO, without a directory, got %q", section, def.iso)
 			}
+			if len(def.tools) > WIN_TOOL_LISTS_MAX {
+				return {}, fmt.tprintf("config: [%s] tools: at most %d lists", section, WIN_TOOL_LISTS_MAX)
+			}
+			for name, i in def.tools {
+				if e = tool_list_exists(name); e != "" {
+					return {}, fmt.tprintf("config: [%s] tools: %s", section, e)
+				}
+				if slice.contains(def.tools[:i], name) {
+					return {}, fmt.tprintf("config: [%s] tools: %s is there twice", section, name)
+				}
+			}
 			if def.provision != "" && (!strings.has_prefix(def.provision, "/") || !os.is_file(def.provision)) {
 				return {}, fmt.tprintf("config: [%s] provision: no file %q on OrcJo's host (give its whole path)", section, def.provision)
 			}
 		} else {
-			for key in ([]string{"iso", "provision", "updates"}) {
+			for key in ([]string{"iso", "provision", "tools", "updates"}) {
 				if get(m, section, key) != "" {
 					return {}, fmt.tprintf("config: [%s] %s is for a Windows base only", section, key)
 				}

@@ -3,7 +3,7 @@
 # Usage: templates/linux/build-proxmox.sh ROOT@NODE VMID DISTRO
 #   DISTRO is one of those in distro.sh, for example fedora-45. VMID must be free in the cluster.
 # Settings, from the environment:
-#   NET=bridge=vmbr0      the VMs' network, for example bridge=vmbr0,tag=2 for VLAN 2
+#   NET=bridge=vmbr0      the VMs' network, for example bridge=vmbr0,tag=10 for VLAN 10
 #   STORAGE=local-zfs     where the template's disk goes (linked clones need ZFS, LVM-thin, ...)
 #   POOL=orcjo            the PVE resource pool named in OrcJo's [provider.NAME]
 #   VGA=serial0           virtio-gl gives the VMs a GPU, the node's own through virgl

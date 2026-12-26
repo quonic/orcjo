@@ -1,7 +1,7 @@
-# What every Windows template that OrcJo builds itself has, as the Linux templates do: Git, Node.js
-# (JavaScript actions such as actions/checkout need it) and forgejo-runner. build.ps1 runs it as
-# SYSTEM, from C:\orcjo-build\orcjo-provision.ps1. A site's own tools come after it, from the
-# script the template's definition names (`provision`).
+# What every Windows template has, as the Linux templates do: Git, Node.js (JavaScript actions such as
+# actions/checkout need it) and forgejo-runner. build.ps1 runs it, from
+# C:\orcjo-build\orcjo-provision.ps1. What else a template gets comes after it: the tool lists
+# (tools.ps1), then a script of the site's own.
 #
 # Every download is pinned by its SHA-256. Forgejo publishes no runner for Windows, so it is built
 # here from the release tag, checked against its commit, with a Go that is removed afterwards. The
