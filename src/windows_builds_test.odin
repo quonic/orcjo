@@ -28,6 +28,9 @@ Win_Fake :: struct {
 	keys_refused:    bool,
 	missed_starts:   int, // how often the VM starts and no key press meets the prompt
 	resets:          int,
+	presses:         int,
+	question:        bool, // Setup asks whether to quit, until one more key press than the prompt gets
+	agent_after:     int, // the installation goes on, but the agent is not there for this many asks
 	no_disk_stats:   bool, // the provider does not say what a VM has written
 	update_restarts: int, // rounds of Windows Update that end with a restart
 	sysprep_fails:   bool,
@@ -57,7 +60,7 @@ win_fake_reset :: proc() {
 // prompt of the ISO's loader.
 @(private = "file")
 win_written :: proc() -> i64 {
-	return 4096 if wf.resets < wf.missed_starts else 3 << 30
+	return 4096 if wf.resets < wf.missed_starts else 3 << 30 + i64(wf.setup_asks) * WIN_STALL_WRITTEN if wf.agent_after > 0 else 3 << 30
 }
 
 // win_fake_guest runs a command line in the fake guest. ran is false when the agent is not there.
@@ -70,8 +73,14 @@ win_fake_guest :: proc(line: string) -> (out: string, code: int, ran: bool) {
 	stage, is_stage := cut_prefix(line, WIN_STAGE)
 	switch {
 	case strings.contains(line, "orcjo-setup.done"):
+		if wf.question && wf.presses <= WIN_KEY_PRESSES {
+			return "", 0, false
+		}
 		wf.setup_asks += 1
-		switch wf.setup_asks {
+		if wf.setup_asks <= wf.agent_after {
+			return "", 0, false
+		}
+		switch wf.setup_asks - wf.agent_after {
 		case 1: return "", 0, false // Windows Setup: no agent yet
 		case 2: return "", 1, true // setup.ps1 is not done
 		}
@@ -318,6 +327,7 @@ win_pve :: proc(req: Http_Request) -> (Http_Response, string) {
 		if wf.keys_refused {
 			return {status = 403, sent = true, body = transmute([]u8)string(`{"data":null,"message":"Permission check failed (/vms/9301, VM.Console)"}`)}, ""
 		}
+		wf.presses += 1
 		return reply(`{"data":null}`)
 	case strings.has_suffix(path, "/agent/exec"):
 		argv := make([dynamic]string, context.temp_allocator)
@@ -502,6 +512,23 @@ test_pve_windows_build_fails :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, "")
 	testing.expect(t, presses() == WIN_KEY_PRESSES && wf.resets == 0)
 
+	// A key press met Setup's Cancel button: it asks whether to quit and writes nothing. One Enter.
+	HANGS :: "Windows Setup writes nothing any more"
+	p, b = win_pve_make()
+	wf.question = true
+	_, err = pve_build(&p, &b)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, presses(), WIN_KEY_PRESSES + 1)
+	testing.expect(t, strings.contains(strings.join(b.lines[:], "\n", context.temp_allocator), HANGS))
+
+	// A long installation that goes on writing gets none.
+	p, b = win_pve_make()
+	wf.agent_after = 4 * WIN_STALL_CHECKS
+	_, err = pve_build(&p, &b)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, presses(), WIN_KEY_PRESSES)
+	testing.expect(t, !strings.contains(strings.join(b.lines[:], "\n", context.temp_allocator), HANGS))
+
 	// Sysprep that comes back has failed: no template, and the log has what it said.
 	p, b = win_pve_make()
 	wf.sysprep_fails = true
@@ -541,6 +568,8 @@ win_virsh :: proc(command: []string, stdin: string, timeout: int) -> (stdout, st
 		return fmt.tprintf("vda rd_req 10\nvda rd_bytes 5000\nvda wr_req 2\nvda wr_bytes %d\nvda flush_operations 0\n\n", win_written()), "", 0, ""
 	case "reset":
 		wf.resets += 1
+	case "send-key":
+		wf.presses += 1
 	case "qemu-agent-command":
 		Exec :: struct {
 			execute:   string,
@@ -708,6 +737,14 @@ test_libvirt_windows_build_fails :: proc(t: ^testing.T) {
 	win_call(t, fmt.tprintf("domblkstat %s vda", id))
 	win_call(t, fmt.tprintf("reset %s", id))
 	testing.expect_value(t, strings.count(strings.join(wf.calls[:], "\n", context.temp_allocator), "KEY_ENTER"), 2 * WIN_KEY_PRESSES)
+
+	// Setup asks whether to quit: one more Enter.
+	p, b, _ = win_lv_make(t)
+	lv_of(&p).scratch = dir
+	wf.question = true
+	_, err = lv_build(&p, &b)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, wf.presses, WIN_KEY_PRESSES + 1)
 
 	// Sysprep fails: the domain goes with its disk, and the answer file's image is not left.
 	p, b, _ = win_lv_make(t)
