@@ -27,6 +27,13 @@ WIN_BOOT_TRIES :: 3 // how often the VM is started to meet that prompt
 WIN_BOOT_CHECKS :: 48 // one every five seconds: has the installer begun to write to the disk? More at each try
 WIN_BOOT_WRITTEN :: 16 << 20 // bytes; the firmware alone writes next to nothing
 
+// Windows Setup shows a Cancel button, which has the focus. When Setup is up before the last of the
+// WIN_KEY_PRESSES, Enter presses it, and Setup waits at "Are you sure you want to quit?" for ever. It
+// then writes nothing, where an installation that goes on writes all the time. (Another key than Enter
+// is no way out: it can open the menu of the Windows Boot Manager, which waits for Enter.)
+WIN_STALL_CHECKS :: 12 // one every 15 seconds without the guest agent: that often in a row, and it hangs
+WIN_STALL_WRITTEN :: 1 << 20 // bytes; less than this is nothing
+
 // Win_Guest: how a Windows build reaches its VM.
 Win_Guest :: struct {
 	b:       ^Build,
@@ -202,9 +209,13 @@ windows_boot_installer :: proc(g: ^Win_Guest) -> (err: string) {
 }
 
 // windows_wait_install waits for Windows Setup and setup.ps1, which installs the guest agent
-// partway and writes its marker last.
+// partway and writes its marker last. Should Setup hang at its question whether to quit, this presses
+// Enter: "No" has the focus there. If it was no such question, Enter can open it, and the next one
+// closes it again.
 windows_wait_install :: proc(g: ^Win_Guest) -> string {
 	started := time.now()
+	base := i64(-1) // what was written when the installation last went on
+	idle := 0 // checks since then
 	for {
 		_, code, ran, err := g.exec(g, {"cmd.exe", "/c", `if exist C:\orcjo-setup.done (exit 0) else (exit 1)`}, time.Minute)
 		if err != "" {
@@ -218,6 +229,23 @@ windows_wait_install :: proc(g: ^Win_Guest) -> string {
 				build_output(g.b, out)
 			}
 			return "Windows was not installed and set up in 90 minutes"
+		}
+		if ran {
+			base, idle = -1, 0 // the agent is there: Setup is over
+		} else if bytes, ok := g.written(g); ok {
+			// Less than before: the count began again.
+			if base < 0 || bytes < base || bytes - base >= WIN_STALL_WRITTEN {
+				base, idle = bytes, 0
+			} else {
+				idle += 1
+			}
+			if idle >= WIN_STALL_CHECKS {
+				build_log(g.b, "Windows Setup writes nothing any more: it may be asking whether to quit. Pressing Enter")
+				if perr := g.press(g); perr != "" {
+					build_log(g.b, "could not press Enter: %s", perr)
+				}
+				idle = 0
+			}
 		}
 		if !build_wait(g.b, 15 * time.Second) {
 			return BUILD_STOPPED

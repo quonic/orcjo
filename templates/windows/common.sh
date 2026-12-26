@@ -2,7 +2,8 @@
 # The parts of build-proxmox.sh and build-libvirt.sh that don't depend on the provider: the answer
 # file ISO, SSH into the VM, runepad's toolchain, the mailbox task, waiting for Windows to settle
 # and sysprep. Source it after defining vm_host, which prints the address SSH reaches the VM at
-# (nothing while it has none); add any options that path needs to SSH_OPTS.
+# (nothing while it has none), vm_written, which prints how many bytes the VM has written to its disk,
+# and press_enter; add any options that path needs to SSH_OPTS.
 #
 # The SSH key and the Administrator password are made on the first build and kept in
 # ~/.local/share/orcjo-win (mode 700), shared by all builds: build one template at a time.
@@ -56,12 +57,30 @@ make_unattend_iso() {
 	rm -rf "$u"
 }
 
+# unstick: call it again and again while Setup runs. Setup has a Cancel button, which has the focus:
+# when Setup is up before the last key press for the ISO's prompt, Enter presses it, and Setup waits at
+# "Are you sure you want to quit?" for ever. It then writes nothing. "No" has the focus, so after three
+# minutes without writes this presses Enter.
+stall_base=-1 stall_since=$SECONDS
+unstick() {
+	local now; now=$(vm_written 2>/dev/null) || return 0
+	[[ $now =~ ^[0-9]+$ ]] || return 0
+	if ((stall_base < 0 || now < stall_base || now - stall_base >= 1048576)); then
+		stall_base=$now stall_since=$SECONDS
+	elif ((SECONDS - stall_since >= 180)); then
+		log "Windows Setup writes nothing any more: it may be asking whether to quit. Pressing Enter"
+		press_enter >/dev/null 2>&1 || true
+		stall_since=$SECONDS
+	fi
+}
+
 # wait_for_setup: Setup and setup.ps1 (15-30 min). SSH comes up partway through setup.ps1, which
 # writes its marker last.
 wait_for_setup() {
 	log "installing Windows unattended (15-30 min)"
-	wait_for_ssh 3600
-	local deadline=$((SECONDS + 900))
+	local deadline=$((SECONDS + 3600))
+	until ssh_ok; do ((SECONDS < deadline)) || die "no SSH within 3600 s"; unstick; sleep 15; done
+	deadline=$((SECONDS + 900))
 	until vm_ssh 'if (Test-Path C:\orcjo-setup.done) { exit 0 } else { exit 1 }' 2>/dev/null; do
 		if ((SECONDS >= deadline)); then vm_ssh 'Get-Content C:\orcjo-setup.log -Tail 40' >&2 || true; die "setup.ps1 didn't finish"; fi
 		sleep 10

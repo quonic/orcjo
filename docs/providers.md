@@ -302,7 +302,9 @@ there for the next build.
 
 1. Windows installs itself from an answer file, with the virtio drivers and the QEMU guest agent.
    The answer file and OrcJo's scripts are on a small ISO image that OrcJo writes. It is removed
-   as soon as Windows is set up.
+   as soon as Windows is set up. If Windows Setup writes nothing for three minutes, OrcJo
+   presses Enter: a key press meant for the ISO's prompt can reach Setup's Cancel button, and Setup
+   then waits for an answer.
 2. Windows Update installs everything it offers, with restarts between, until nothing is left
    (at most six rounds). `updates = off` leaves that out.
 3. Git, Node.js and forgejo-runner are installed. The runner is built in the VM from its source at

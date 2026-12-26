@@ -44,6 +44,8 @@ for i in json.load(sys.stdin)["result"]:
     ip=a["ip-address"]
     if a["ip-address-type"]=="ipv4" and not ip.startswith(("127.","169.254.")): print(ip); sys.exit()' 2>/dev/null || true
 }
+vm_written() { pve GET "nodes/$NODE/qemu/$ID/status/current" | jget '["diskwrite"]'; }
+press_enter() { pve PUT "nodes/$NODE/qemu/$ID/sendkey" -d key=ret; }
 # shellcheck source=templates/windows/common.sh
 . templates/windows/common.sh
 vm_status() { pve GET "nodes/$NODE/qemu/$ID/status/current" | jget '["status"]'; }
@@ -77,9 +79,9 @@ cmd_create() {
 	pve_wait_task "$NODE" "$upid"; log "VM $ID created"
 	upid=$(pve POST "nodes/$NODE/qemu/$ID/status/start"); pve_wait_task "$NODE" "$upid"; log "started"
 	# The ISO's UEFI loader waits for a key ("Press any key to boot from CD or DVD").
-	for _ in $(seq 1 25); do pve PUT "nodes/$NODE/qemu/$ID/sendkey" -d key=ret >/dev/null 2>&1 || true; sleep 1; done
+	for _ in $(seq 1 25); do press_enter >/dev/null 2>&1 || true; sleep 1; done
 	local deadline=$((SECONDS + 3600))
-	until [[ -n "$(vm_host)" ]]; do ((SECONDS < deadline)) || die "guest agent/IP never appeared"; sleep 20; done
+	until [[ -n "$(vm_host)" ]]; do ((SECONDS < deadline)) || die "guest agent/IP never appeared"; unstick; sleep 20; done
 	log "guest agent up, IP $(vm_host)"
 	wait_for_setup
 	pve PUT "nodes/$NODE/qemu/$ID/config" -d delete=sata2 >/dev/null || true

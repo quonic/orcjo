@@ -41,6 +41,8 @@ UNATTEND=$ISOS/orcjo-unattend-$NAME.iso
 as_orcjo() { ssh -o BatchMode=yes "$HOST" "systemd-run --machine=orcjo@.host --user --quiet --collect --pipe --wait $(printf '%q ' "$@")"; }
 lv() { as_orcjo virsh -q -c qemu:///session "$@" </dev/null; }
 domstate() { lv domstate "$NAME" 2>/dev/null || true; }
+vm_written() { lv domblkstat "$NAME" vda | awk '$2 == "wr_bytes" { print $3 }'; }
+press_enter() { lv send-key "$NAME" KEY_ENTER; }
 vm_host() { [[ $(domstate) == running ]] && echo 127.0.0.1 || true; }
 # shellcheck source=templates/windows/common.sh
 . "$(dirname "$0")/common.sh"
@@ -139,7 +141,7 @@ $(cdrom "$ISOS/$(basename "$virtio")" sdb)
 $(cdrom "$UNATTEND" sdc)" "<portForward proto='tcp' address='127.0.0.1'><range start='$SSH_PORT' to='22'/></portForward>")"
 	lv start "$NAME" >/dev/null; log "$NAME started"
 	# The ISO's UEFI loader waits for a key ("Press any key to boot from CD or DVD").
-	for _ in $(seq 1 25); do lv send-key "$NAME" KEY_ENTER >/dev/null 2>&1 || true; sleep 1; done
+	for _ in $(seq 1 25); do press_enter >/dev/null 2>&1 || true; sleep 1; done
 	wait_for_setup
 	lv change-media "$NAME" sdc --eject --live --config >/dev/null || true
 	remove_unattend; trap - EXIT
