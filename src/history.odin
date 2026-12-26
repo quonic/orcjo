@@ -31,7 +31,10 @@ History :: struct {
 	failing:   bool, // the last write failed
 }
 
-// Event_Batch: the events since the last tick. All their memory is in the arena.
+UNSAVED_MAX :: 16 << 20 // bytes of events kept while the database can't be written
+
+// Event_Batch: the events that are not in the database yet, normally those since the last tick. All
+// their memory is in the arena.
 Event_Batch :: struct {
 	arena:  virtual.Arena,
 	events: [dynamic]Event,
@@ -135,10 +138,22 @@ record :: proc(d: ^Daemon, what: Event_Kind) {
 	now := time.now()
 	sync.guard(&h.mu)
 	metrics_count(&h.metrics, what, now)
+	if _, only_counted := what.(Orphan_Deleted); only_counted {
+		return
+	}
+	what := what
+	if e, ok := &what.(Ended); ok {
+		e.provider = d.cfg.providers[e.vm.provider].name
+	}
+	batch_add(h.batch, Event{at = time.time_to_unix(now), what = what})
+}
 
-	a := virtual.arena_allocator(&h.batch.arena)
+// batch_add adds an event to a batch, copying what it needs.
+@(private = "file")
+batch_add :: proc(b: ^Event_Batch, e: Event) {
+	a := virtual.arena_allocator(&b.arena)
 	copied: Event_Kind
-	switch v in what {
+	switch v in e.what {
 	case Launch_Started:
 		c := v
 		c.job = Fj_Job{id = v.job.id, repo_id = v.job.repo_id, handle = strings.to_lower(v.job.handle, a), name = strings.clone(v.job.name, a), html_url = strings.clone(v.job.html_url, a)}
@@ -149,6 +164,7 @@ record :: proc(d: ^Daemon, what: Event_Kind) {
 		c := v
 		c.handle = strings.clone(v.handle, a)
 		c.machine = strings.clone(v.machine, a)
+		c.node = strings.clone(v.node, a) // the launch's, which frees it
 		copied = c
 	case Launch_Failed:
 		c := v
@@ -161,13 +177,12 @@ record :: proc(d: ^Daemon, what: Event_Kind) {
 		c.vm.node = strings.clone(v.vm.node, a)
 		c.vm.pool = strings.clone(v.vm.pool, a)
 		c.vm.handle = strings.clone(v.vm.handle, a)
-		c.provider = d.cfg.providers[v.vm.provider].name
 		c.reason = strings.clone(v.reason, a)
 		copied = c
 	case Repo_Named:
 		copied = Repo_Named{id = v.id, name = strings.clone(v.name, a)}
 	case Orphan_Deleted:
-		return // only counted
+		copied = v
 	case Build_Started:
 		copied = Build_Started{strings.clone(v.handle, a), v.definition, v.provider, v.node, strings.clone(v.why, a)} // the others are the config's
 	case Build_Output:
@@ -177,10 +192,10 @@ record :: proc(d: ^Daemon, what: Event_Kind) {
 	case Machine_Log:
 		copied = Machine_Log{strings.clone(v.handle, a), v.pool, strings.clone(v.machine, a), strings.clone(v.node, a), strings.clone(v.why, a), strings.clone(v.text, a), strings.clone(v.err, a), v.kept} // the pool is the config's
 	}
-	if h.batch.events == nil {
-		h.batch.events = make([dynamic]Event, 0, 16, a)
+	if b.events == nil {
+		b.events = make([dynamic]Event, 0, 16, a)
 	}
-	append(&h.batch.events, Event{at = time.time_to_unix(now), what = copied})
+	append(&b.events, Event{at = e.at, what = copied})
 }
 
 // note_waiting remembers when each waiting job was first listed. Main thread only.
@@ -226,14 +241,15 @@ history_tick :: proc(d: ^Daemon, v: ^Tick_View) {
 	}
 	// Once, not every tick: a full disk stays full for a while.
 	if err != "" && !h.failing {
-		log.errorf("history: %s; the job history will have gaps", err)
+		log.errorf("history: %s; OrcJo keeps what happened and tries again", err)
 	} else if err == "" && h.failing {
 		log.infof("history: the database can be written again")
 	}
 	h.failing = err != ""
 }
 
-// write_events empties the batch into the database.
+// write_events empties the batch into the database. If that fails, the events stay in the batch for
+// the next time: without the end of a build, say, its row would stay open. Main thread only.
 write_events :: proc(h: ^History) -> (err: string) {
 	batch := h.batch
 	{
@@ -243,17 +259,41 @@ write_events :: proc(h: ^History) -> (err: string) {
 		}
 		h.batch = new(Event_Batch)
 	}
-	defer batch_free(batch)
-	if err = db_exec(h.db, "BEGIN IMMEDIATE"); err != "" {
+	if err = write_batch(h.db, batch.events[:]); err == "" {
+		batch_free(batch)
 		return
 	}
-	for e in batch.events {
-		if err = write_event(h.db, e); err != "" {
-			db_exec(h.db, "ROLLBACK")
+	if virtual.arena_total_used(&batch.arena) > UNSAVED_MAX {
+		log.errorf("history: %d events could not be written for too long; the history will lack them", len(batch.events))
+		batch_free(batch)
+		return
+	}
+	// What came in since goes after them.
+	sync.guard(&h.mu)
+	for e in h.batch.events {
+		batch_add(batch, e)
+	}
+	batch_free(h.batch)
+	h.batch = batch
+	return
+}
+
+// write_batch writes all events or none.
+@(private = "file")
+write_batch :: proc(db: Db, events: []Event) -> (err: string) {
+	if err = db_exec(db, "BEGIN IMMEDIATE"); err != "" {
+		return
+	}
+	for e in events {
+		if err = write_event(db, e); err != "" {
+			db_exec(db, "ROLLBACK")
 			return
 		}
 	}
-	return db_exec(h.db, "COMMIT")
+	if err = db_exec(db, "COMMIT"); err != "" {
+		db_exec(db, "ROLLBACK") // or the next BEGIN would fail
+	}
+	return
 }
 
 write_event :: proc(db: Db, e: Event) -> (err: string) {

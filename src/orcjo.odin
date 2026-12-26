@@ -72,7 +72,7 @@ Daemon :: struct {
 	address_wait:  time.Duration, // how long a machine that is ready for its job may still lack a network address
 	pool_failures: map[string]int, // pool -> launches and warm machines that failed since the last one that worked (guarded by mu; keys are pool names)
 	leaving:       map[string]bool, // keys of job VMs whose last words are read before they go (guarded by mu; keys heap-owned); see machine_farewell
-	heard:         map[string]i64, // job VMs whose last words were read, but that could not be destroyed, with their runners (guarded by mu; keys heap-owned)
+	given_up:      map[string]i64, // job VMs that must go but may still be there, with their runners (guarded by mu; keys heap-owned); see give_up
 	kept_gone:     map[string]time.Time, // kept machine -> when it was destroyed (main thread only; keys heap-owned); see tend_kept
 	kept:          map[string]Kept, // by machine key: failed machines that are kept for a look (guarded by mu; keys heap-owned); see keep.odin
 	// Template builds (builds.odin).
@@ -356,7 +356,7 @@ daemon_make :: proc(cfg: Config, once: bool) -> ^Daemon {
 	d.trouble = make(map[string]Pool_Trouble)
 	d.address_wait = ADDRESS_WAIT
 	d.leaving = make(map[string]bool)
-	d.heard = make(map[string]i64)
+	d.given_up = make(map[string]i64)
 	d.kept_gone = make(map[string]time.Time)
 	d.kept = make(map[string]Kept)
 	d.build_failed = make(map[string]Build_Failure)
@@ -557,7 +557,7 @@ run_tick :: proc(d: ^Daemon) {
 		forget_kept(d, kept_vms[:])
 		{
 			sync.guard(&d.mu)
-			forget_gone(&d.heard, live)
+			forget_gone(&d.given_up, live)
 		}
 		gone := make([dynamic]string, 0, 4, context.temp_allocator)
 		for k, t in d.handed_out {
@@ -653,8 +653,25 @@ waiting_jobs :: proc(d: ^Daemon) -> []Scope_Jobs {
 	return out[:]
 }
 
-// reap destroys a job VM that is done, stuck or too old. Returns true if it was destroyed: one that
-// failed at its job goes a little later, with machine_farewell.
+// give_up notes that a job VM must go, but may still be there: it could not be destroyed, or it may
+// have got a job's tags without the launch knowing. From then on every tick tries to destroy it
+// (reap), and it counts against its pool until it is gone. The runner tells it from a later machine
+// with its id, and from a warm VM that never got the tags. Any thread.
+give_up :: proc(d: ^Daemon, key: string, runner: i64) {
+	sync.guard(&d.mu)
+	key_put(&d.given_up, key, runner)
+}
+
+@(private = "file")
+is_given_up :: proc(d: ^Daemon, key: string, runner: i64) -> bool {
+	sync.guard(&d.mu)
+	r, found := d.given_up[key]
+	return found && r == runner
+}
+
+// reap destroys a job VM that is done, stuck or too old. Returns true if it is gone: one that failed
+// at its job goes a little later, with machine_farewell, and one that can't be destroyed is tried
+// again in the next tick (give_up).
 // listed holds the status of every job in Forgejo's lists, by handle: jobs that wait for a runner,
 // and jobs that are running. scope_ok says which scopes' lists could be read this tick. The
 // decision itself is stuck_reason's (model.odin).
@@ -664,6 +681,16 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 	key := owned_key(d, o)
 	if d.view.leaving[key] {
 		return false
+	}
+	if is_given_up(d, key, o.runner_id) {
+		log.infof("vm %s (pool %s, job %s): OrcJo gave it up; destroying", key, o.pool, o.handle)
+		key_drop(&d.idle_since, key)
+		key_drop(&d.gone_since, key)
+		if !destroy_job_vm(d, o, scope) {
+			return false
+		}
+		d.view.destroyed[key] = true
+		return true
 	}
 	kind: End_Kind
 	reason: string
@@ -721,15 +748,13 @@ reap :: proc(d: ^Daemon, o: Owned_Vm, listed: map[string]string, scope_ok: map[s
 		back_off(d, o.handle, fmt.tprintf("vm %s: %s", key, reason))
 	}
 	if known && machine_log_wanted(kind, listed[o.handle] == "waiting") && (p.keep_failed > 0 || (d.history != nil && d.cfg.providers[o.provider].type.logs != nil)) {
-		sync.mutex_lock(&d.mu)
-		runner, heard := d.heard[key]
-		heard &&= runner == o.runner_id // or it was an earlier machine with this id
-		sync.mutex_unlock(&d.mu)
-		if !heard && machine_farewell(d, o, kind, reason, scope) {
+		if machine_farewell(d, o, kind, reason, scope) {
 			return false
 		}
 	}
-	remove_job_vm(d, o, kind, reason, scope)
+	if !remove_job_vm(d, o, kind, reason, scope) {
+		return false
+	}
 	d.view.destroyed[key] = true
 	return true
 }
@@ -825,7 +850,7 @@ destroy_vm :: proc(d: ^Daemon, provider: int, node, id: string, running: bool) -
 // tend_warm destroys warm VMs that are stopped, stale, unhealthy or above their pool's warm
 // count, and returns the rest per pool, the one up longest first. Warm VMs that a launch took or
 // that are still being cloned are left alone: those count against max through the launch or the
-// refill. The ones returned are counted in in_use.
+// refill. The ones returned are counted in in_use, and so are those that could not be destroyed.
 //
 // held counts, per pool, warm VMs that are neither offered nor destroyed this tick, but still
 // count as the pool's warm VMs (refill_warm makes no replacement for them).
@@ -847,7 +872,9 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 			continue
 		}
 		if user, wanted := removal_of(d, o); wanted {
-			destroy_warm(d, o, fmt.tprintf("removed by %s in the web interface", user))
+			if !destroy_warm(d, o, fmt.tprintf("removed by %s in the web interface", user)) {
+				in_use[o.pool] += 1
+			}
 			continue
 		}
 		// A provider's list may lag (PVE's cluster list refreshes status about every 10 s), so a
@@ -887,7 +914,9 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 			}
 		}
 		if reason != "" {
-			destroy_warm(d, o, reason)
+			if !destroy_warm(d, o, reason) {
+				in_use[o.pool] += 1
+			}
 			continue
 		}
 		if o.pool not_in out {
@@ -900,7 +929,9 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 		p, _ := pool_now_by_name(d, pool)
 		if d.view.paused[pool] {
 			for len(list) > 0 {
-				destroy_warm(d, pop(&list), "the pool is paused")
+				if !destroy_warm(d, pop(&list), "the pool is paused") {
+					in_use[pool] += 1
+				}
 			}
 		}
 		off := false // the pool has a warm count, but not at this hour
@@ -908,19 +939,24 @@ tend_warm :: proc(d: ^Daemon, warm_vms: []Owned_Vm, claimed, filling_vms: map[st
 			off |= q.name == pool && q.warm > 0 && i < len(d.view.warm_off) && d.view.warm_off[i]
 		}
 		for len(list) > p.warm {
-			destroy_warm(d, pop(&list), "outside the pool's warm_hours" if off else fmt.tprintf("above the pool's warm count (%d)", p.warm))
+			if !destroy_warm(d, pop(&list), "outside the pool's warm_hours" if off else fmt.tprintf("above the pool's warm count (%d)", p.warm)) {
+				in_use[pool] += 1
+			}
 		}
 		in_use[pool] += len(list)
 	}
 	return out
 }
 
-destroy_warm :: proc(d: ^Daemon, o: Owned_Vm, reason: string) {
+// destroy_warm returns false if the warm VM is still there.
+destroy_warm :: proc(d: ^Daemon, o: Owned_Vm, reason: string) -> (gone: bool) {
 	key := owned_key(d, o)
 	log.infof("warm vm %s (pool %s): %s; destroying", key, o.pool, reason)
-	destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
-	d.view.destroyed[key] = true
 	key_drop(&d.warm_ready, key)
+	if gone = destroy_vm(d, o.provider, o.node, o.id, o.status == "running"); gone {
+		d.view.destroyed[key] = true
+	}
+	return
 }
 
 // Node_Cache loads a provider's node list once per tick, when a clone first needs it. Picks
@@ -1395,7 +1431,8 @@ no_address :: proc(pr: ^Provider, id: string) -> string {
 
 // launch runs in its own thread: runner, clone (or take a warm VM), boot, mailbox. On failure it
 // undoes what it made. A warm VM that fails before it is re-tagged stays warm; one that fails
-// after is destroyed, and then the job is retried on the next tick without RETRY_BACKOFF.
+// after is destroyed, and then the job is retried on the next tick without RETRY_BACKOFF. If the
+// provider only says that re-tagging failed, the main loop sees which of the two it is (give_up).
 launch :: proc(a: ^Launch_Args) {
 	context.logger = g_logger
 	d := a.d
@@ -1424,8 +1461,8 @@ launch :: proc(a: ^Launch_Args) {
 					kept = machine_keep(d, pool, o, i64(elapsed(t0)))
 					machine_log_keep(d, words, silent = stage == .Agent, kept = kept)
 				}
-				if kept == 0 {
-					destroy_vm(d, pool.provider, a.tpl.node, id, true)
+				if kept == 0 && !destroy_vm(d, pool.provider, a.tpl.node, id, true) {
+					give_up(d, machine_key(d, pool.provider, id), runner.id)
 				}
 			}
 			if runner.id != 0 && kept == 0 {
@@ -1492,6 +1529,8 @@ launch :: proc(a: ^Launch_Args) {
 		}
 		if err = pr.type.set_tags(pr, a.tpl.node, a.warm, tags, desc); err != "" {
 			err = fmt.tprintf("assigning warm vm %s/%s: %s", pr.name, a.warm, err)
+			// It may have the tags all the same, if only the answer got lost.
+			give_up(d, machine_key(d, pool.provider, a.warm), runner.id)
 			return
 		}
 		id = a.warm
