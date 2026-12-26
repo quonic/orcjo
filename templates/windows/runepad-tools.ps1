@@ -131,11 +131,18 @@ function Install-Odin($tag, $commit) {
 	$short = $commit.Substring(0, 7)
 	$dir = Join-Path $OdinRoot "odin-$tag-$short"
 	if (-not (Test-Path (Join-Path $dir 'odin.exe'))) {
-		$asset = "odin-windows-amd64-$tag.zip"
 		$json = Join-Path $Work 'odin-release.json'
 		Get-File "https://api.github.com/repos/odin-lang/Odin/releases/tags/$tag" $json
 		$release = Get-Content -Raw $json | ConvertFrom-Json
-		$digest = ($release.assets | Where-Object { $_.name -eq $asset }).digest
+		# The release's one Windows archive, found by the words in its name: some releases add one
+		# (dev-2026-12a's archives end in -christmas).
+		$found = @($release.assets | Where-Object {
+				$words = ($_.name -replace '\.zip$', '') -split '-'
+				$_.name -like '*.zip' -and $words -contains 'odin' -and $words -contains 'windows' -and $words -contains 'amd64'
+			})
+		if ($found.Count -ne 1) { throw "expected one windows amd64 .zip in Odin $tag, found: $($found.name -join ', ')" }
+		$asset = $found[0].name
+		$digest = $found[0].digest
 		if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "GitHub gives no SHA-256 for $asset (got '$digest')" }
 		$zip = Join-Path $Work $asset
 		Say "downloading $asset"
