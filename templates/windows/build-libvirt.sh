@@ -5,10 +5,13 @@
 #
 # Usage: templates/windows/build-libvirt.sh <stage> ROOT@HOST [NAME]
 #   create     unattended install, first-logon setup, guest agent
-#   provision  runepad's toolchain (provision.ps1), forgejo-runner.exe, the OrcJo mailbox task
+#   provision  Git, Node.js, forgejo-runner, the tools you name, the OrcJo mailbox task
 #   finalize   wait for Windows to settle, sysprep (it powers the VM off), make it the template
 #   all        the three in order
 #   ssh ROOT@HOST NAME [cmd]  a shell / a command in the VM
+#
+# For example, a template for Odin:  TOOLS=odin templates/windows/build-libvirt.sh all root@box
+# TOOLS and PROVISION say what it gets besides Git, Node.js and the runner: see common.sh.
 #
 # NAME (default orcjo-win2025) must not exist yet: build a new one next to the old, and remove the
 # old one once no VM uses it (virsh undefine --nvram, then its image in ~orcjo/images). finalize
@@ -29,7 +32,7 @@ DEFINITION=${DEFINITION:-win2025}
 SSH_PORT=${SSH_PORT:-2522}
 WIN_ISO=${WIN_ISO:-$HOME/iso/Windows-Server-2025-Eval.iso}
 # virtio-win drivers. The archive publishes no checksum for the ISO; this is the SHA-256 of the
-# file as first downloaded (runepad, 2026-11-06).
+# file as first downloaded (2026-11-06).
 VIRTIO_VERSION=0.1.302
 VIRTIO_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-$VIRTIO_VERSION-1/virtio-win-$VIRTIO_VERSION.iso"
 VIRTIO_SHA256=303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d
@@ -114,6 +117,7 @@ upload() {
 }
 
 cmd_create() {
+	check_tools
 	if lv dominfo "$NAME" >/dev/null 2>&1 || as_orcjo test -e "$IMG"; then die "$NAME exists already"; fi
 	[[ -f $WIN_ISO ]] || die "no Windows ISO at $WIN_ISO (set WIN_ISO)"
 	local virtio="$cache/virtio-win-$VIRTIO_VERSION.iso"

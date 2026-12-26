@@ -1,6 +1,5 @@
-# Install the OrcJo mailbox task into the template. The build scripts copy this, bootstrap.ps1 and
-# forgejo-runner.exe in over SSH and run it as Administrator; OrcJo's own build runs it as SYSTEM
-# (build.ps1).
+# Install the OrcJo mailbox task into the template. build.ps1 runs it: as SYSTEM in OrcJo's own build,
+# as Administrator in the build scripts'.
 $ErrorActionPreference = 'Stop'
 $Mailbox = 'C:\orcjo'
 New-Item -ItemType Directory -Force -Path $Mailbox, C:\runner | Out-Null
@@ -21,7 +20,7 @@ Set-Dword 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenan
 Set-Dword 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' NoAutoUpdate 1
 Set-Dword 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore' AutoDownload 2 # Microsoft Store: never
 
-# runepad's provision.ps1 may have registered its persistent daemon task; OrcJo replaces it.
+# A persistent runner that the site's own script may have registered: OrcJo's replaces it.
 Unregister-ScheduledTask -TaskName 'forgejo-runner' -Confirm:$false -ErrorAction SilentlyContinue
 
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $Mailbox `

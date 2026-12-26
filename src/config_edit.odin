@@ -107,7 +107,8 @@ template_fields := []Config_Field {
 	{key = "vga", title = "Display", help = "Proxmox: serial0 for a serial console (the default for Linux), or std (the default for Windows)."},
 	{key = "iso", title = "Windows ISO", help = "Windows: the file name of the installation ISO. On Proxmox it is on the provider's build storage of each node; on libvirt it is in the provider's storage pool. Empty: orcjo-windows-server-2025-eval.iso."},
 	{key = "updates", title = "Windows updates", help = "Windows: on (the default) installs what Windows Update offers before the template is made, which can take an hour or more. off leaves Windows as the ISO has it."},
-	{key = "provision", title = "Own setup script", help = "Windows: the path, on OrcJo's server, of a PowerShell script of yours that installs what your jobs need. It runs in the build machine as SYSTEM, after OrcJo has installed Git, Node.js and the runner."},
+	{key = "tools", title = "Tools", help = "Windows: what the template gets besides Git, Node.js and the runner, with commas between. Lists that OrcJo has: dotnet, go, java, msvc, odin, python, rust. Or the path, on OrcJo's server, of a list of your own, which can name winget packages, URLs and GitHub releases."},
+	{key = "provision", title = "Own setup script", help = "Windows: the path, on OrcJo's server, of a PowerShell script of yours, for what a list of tools can't do. It runs in the build machine as SYSTEM, after the tools are installed."},
 }
 
 // For providers that reach a socket with host_socket_open.

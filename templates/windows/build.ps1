@@ -1,12 +1,14 @@
-# The stages of a Windows template build that OrcJo runs itself (src/windows_builds.odin). OrcJo has
-# no SSH into the VM: it runs this script through the QEMU guest agent, as SYSTEM, one stage a call.
-# setup.ps1 copies it from the unattend ISO to C:\orcjo-build, with the scripts it runs.
+# The stages of a Windows template build. In a build that OrcJo runs itself (src/windows_builds.odin)
+# there is no SSH into the VM: OrcJo runs this script through the QEMU guest agent, as SYSTEM, one stage
+# a call. setup.ps1 copies it from the unattend ISO to C:\orcjo-build, with the scripts it runs. The
+# build-*.sh scripts copy the same files there over SSH, and run provision to check as Administrator.
 #
 #   build.ps1 <stage>
 #   boot       prints when Windows last started (to see that a restart happened)
 #   update     one round of Windows Update. Exit 0: nothing left. 10: installed some; restart and
 #              run it again
 #   provision  orcjo-provision.ps1: Git, Node.js, forgejo-runner
+#   tools      orcjo-tools.ps1: what the template's tool lists name, if it has any
 #   extra      orcjo-extra.ps1, the site's own script, if the template's definition names one
 #   install    the mailbox task (orcjo-install.ps1)
 #   check      after a restart: the mailbox task waits for a job. Exit 1: not yet
@@ -95,6 +97,7 @@ try {
 		'boot' { Write-Output (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); exit 0 }
 		'update' { Stop-StoreUpdates; $status = [int](Update-Windows | Select-Object -Last 1) }
 		'provision' { Stop-StoreUpdates; Run-Script 'orcjo-provision.ps1' }
+		'tools' { Run-Script 'orcjo-tools.ps1' }
 		'extra' { Run-Script 'orcjo-extra.ps1' }
 		'install' {
 			New-Item -ItemType Directory -Force -Path C:\orcjo | Out-Null
@@ -116,6 +119,9 @@ try {
 			# Nothing of this VM's own starts, and nothing of the build, may be left for the jobs' VMs.
 			Remove-Item -Force -ErrorAction SilentlyContinue C:\orcjo\bootstrap.log, C:\Windows\System32\Sysprep\Panther\setuperr.log, C:\orcjo-setup.log
 			Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Build
+			# winget registers its source for the user who runs it, unless that is SYSTEM, and sysprep refuses a
+			# Windows that has a package only one user has.
+			Get-AppxPackage -AllUsers 'Microsoft.Winget.Source*' | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
 			# /mode:vm: the VMs run on the same virtual hardware, so Windows needn't detect it again.
 			# It powers the VM off when it is done; if it returns, it failed.
 			Start-Process -Wait -FilePath C:\Windows\System32\Sysprep\sysprep.exe -ArgumentList '/generalize', '/oobe', '/mode:vm', '/shutdown', '/quiet'

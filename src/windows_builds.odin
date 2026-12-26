@@ -75,7 +75,7 @@ windows_unattend :: proc(def: Definition, password: string, now: time.Time) -> (
 		}
 		return transmute([]u8)out
 	}
-	files := make([dynamic]Image_File, 0, 10, context.temp_allocator)
+	files := make([dynamic]Image_File, 0, 20, context.temp_allocator)
 	append(&files,
 		Image_File{"autounattend.xml", fill(BUILD_WIN_AUTOUNATTEND, {"@IMAGE_NAME@", def.base.edition}, {"@COMPUTER_NAME@", "ORCJO-BUILD"}, {"@ADMIN_PASSWORD@", password})},
 		Image_File{"orcjo-setup.ps1", BUILD_WIN_SETUP},
@@ -86,6 +86,14 @@ windows_unattend :: proc(def: Definition, password: string, now: time.Time) -> (
 		Image_File{"orcjo-install.ps1", BUILD_WIN_INSTALL},
 		Image_File{"orcjo-unattend.xml", fill(BUILD_WIN_SYSPREP, {"@ADMIN_PASSWORD@", password})},
 	)
+	if len(def.tools) > 0 {
+		lists: []Image_File
+		if lists, err = windows_tool_files(def); err != "" {
+			return
+		}
+		append(&files, Image_File{"orcjo-tools.ps1", BUILD_WIN_TOOLS})
+		append(&files, ..lists)
+	}
 	if def.provision != "" {
 		extra, rerr := os.read_entire_file_from_path(def.provision, context.temp_allocator)
 		if rerr != nil {
@@ -283,6 +291,12 @@ windows_provision :: proc(g: ^Win_Guest) -> (err: string) {
 	build_log(b, "installing Git, Node.js and forgejo-runner")
 	if err = win_must(g, "provision", time.Hour); err != "" {
 		return
+	}
+	if len(b.def.tools) > 0 {
+		build_log(b, "installing the tools: %s", strings.join(b.def.tools, ", ", context.temp_allocator))
+		if err = win_must(g, "tools", 3 * time.Hour); err != "" {
+			return
+		}
 	}
 	if b.def.provision != "" {
 		build_log(b, "running %s", b.def.provision)

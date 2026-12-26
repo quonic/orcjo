@@ -2,6 +2,12 @@
 
 Status: research notes, 2026-12-15. Forgejo is at v17.0.x (LTS v15.0.x); Forgejo Runner at v13.3.0.
 
+This is a record of what was found and decided in December 2026, on one installation: its hosts, networks,
+template numbers and repositories are that installation's, as they were on the day of each section.
+It is not kept up to date. (Since then its templates have moved from VLAN 2 to VLAN 10, and Windows
+templates get their programs from tool lists.) What OrcJo does now is in the [README](../README.md),
+[providers.md](providers.md) and [web.md](web.md).
+
 ## TL;DR
 
 - **Forgejo already has the building blocks** (since v15.0): an HTTP API to create *ephemeral*
