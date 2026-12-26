@@ -6,28 +6,30 @@
 # binary asks for no newer one than GLIBC_MAX, so it also runs on systems that are a little older. The script
 # installs packages, so run it in a container as above, as .forgejo/workflows/ci.yml does.
 #
-# The compiler is built from its source, because no release of Odin has core:http/server yet. It
-# stays in .cache/odin, and is built again when ODIN_COMMIT changes.
+# The compiler is the release of Odin named here, checked against its SHA-256. It stays in .cache/odin,
+# and is downloaded again when ODIN_SHA256 changes. A release's file names can have more in them than
+# its tag (-christmas): `gh release view TAG -R odin-lang/Odin --json assets` has the names and digests.
 set -euo pipefail
 VERSION=${1:?version, such as v0.1.0}
-ODIN_COMMIT=925eee2099477134f33e7674d7f05fc14be0efc0 # of 2026-12-18
+ODIN_URL=https://github.com/odin-lang/Odin/releases/download/dev-2026-12a/odin-linux-amd64-dev-2026-12a-christmas.tar.gz
+ODIN_SHA256=891edd28dd430925b1d22de0d73e731eb9a74d049bf16ee50244e970b94c00c3
 GLIBC_MAX=2.34 # RHEL 9; Ubuntu 22.04 has 2.35, Debian 12 has 2.36
 
 [[ $VERSION =~ ^[0-9A-Za-z._-]+$ ]] || { echo "not a version: $VERSION" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -qq -y --no-install-recommends ca-certificates git clang-19 llvm-19-dev libcurl4-openssl-dev libsqlite3-dev zlib1g-dev binutils >/dev/null
+apt-get install -qq -y --no-install-recommends ca-certificates curl clang-19 libcurl4-openssl-dev libsqlite3-dev zlib1g-dev binutils >/dev/null
 
 odin=$PWD/.cache/odin
-if [ ! -x "$odin/odin" ] || [ "$(cat "$odin/commit" 2>/dev/null)" != "$ODIN_COMMIT" ]; then
+if [ ! -x "$odin/odin" ] || [ "$(cat "$odin/sha256" 2>/dev/null)" != "$ODIN_SHA256" ]; then
 	rm -rf "$odin"
-	git init -q "$odin"
-	git -C "$odin" fetch -q --depth 1 https://github.com/odin-lang/Odin.git "$ODIN_COMMIT"
-	git -C "$odin" checkout -q FETCH_HEAD
-	[ "$(git -C "$odin" rev-parse HEAD)" = "$ODIN_COMMIT" ]
-	(cd "$odin" && CXX=clang++-19 LLVM_CONFIG=llvm-config-19 ./build_odin.sh release)
-	rm -rf "$odin/.git" "$odin/tests" "$odin/examples"
-	echo "$ODIN_COMMIT" > "$odin/commit"
+	mkdir -p "$odin"
+	# Now and then a download from GitHub stalls: give that connection up and try again.
+	curl -fsSL --http1.1 --retry 5 --retry-all-errors --speed-limit 100000 --speed-time 10 -o "$odin/odin.tar.gz" "$ODIN_URL"
+	echo "$ODIN_SHA256  $odin/odin.tar.gz" | sha256sum -c --quiet
+	tar -xzf "$odin/odin.tar.gz" -C "$odin" --strip-components=1 --no-same-owner
+	rm "$odin/odin.tar.gz"
+	echo "$ODIN_SHA256" > "$odin/sha256"
 fi
 export PATH=$odin:$PATH ODIN_CLANG_PATH=clang-19
 odin version
