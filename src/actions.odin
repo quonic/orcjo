@@ -116,15 +116,15 @@ removal_of :: proc(d: ^Daemon, o: Owned_Vm) -> (user: string, wanted: bool) {
 	return strings.clone(r.user, context.temp_allocator), true
 }
 
-// removals_settle forgets the removals this tick has dealt with: the machine was removed, or it was
-// not there any more. If its provider did not answer, the removal stays for a later tick. The
-// caller holds s.mu.
+// removals_settle forgets the removals that are done: the machine was removed, or it was not there
+// any more. If its provider did not answer, or the machine is still there (its last words are being
+// read, or it can't be destroyed), the removal stays for a later tick. The caller holds s.mu.
 removals_settle :: proc(d: ^Daemon, s: ^Shared_Snapshot, v: ^Tick_View) {
 	done := make([dynamic]string, 0, 4, context.temp_allocator)
 	for key, r in s.removals {
 		provider, _, _ := strings.partition(key, "/")
 		for pr, i in d.cfg.providers {
-			if pr.name == provider && v.providers[i].ok && time.diff(r.at, v.start) > 0 {
+			if pr.name == provider && v.providers[i].ok && time.diff(r.at, v.start) > 0 && !still_there(d, v, i, key, r.handle) {
 				append(&done, key)
 			}
 		}
@@ -132,6 +132,21 @@ removals_settle :: proc(d: ^Daemon, s: ^Shared_Snapshot, v: ^Tick_View) {
 	for key in done {
 		removal_drop(s, key)
 	}
+}
+
+// still_there: whether this tick listed the machine that a removal means, and did not destroy it.
+@(private = "file")
+still_there :: proc(d: ^Daemon, v: ^Tick_View, provider: int, key, handle: string) -> bool {
+	if key in v.destroyed {
+		return false
+	}
+	for m in v.providers[provider].machines {
+		if machine_key(d, provider, m.id) == key {
+			o, ok := parse_owned(m, provider)
+			return ok && o.handle == handle
+		}
+	}
+	return false
 }
 
 @(private = "file")

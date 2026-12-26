@@ -25,7 +25,7 @@ fake_provider_type := Provider_Type {
 	new_id          = fake_new_id,
 	create          = fake_create,
 	start           = proc(p: ^Provider, node, id: string) -> string {return "fake: start failed" if fake_of(p).fail_start else fake_set_status(p, id, "running")},
-	stop            = proc(p: ^Provider, node, id: string) -> string {return fake_set_status(p, id, "stopped")},
+	stop            = proc(p: ^Provider, node, id: string) -> string {return "fake: stop failed" if fake_of(p).fail_stop else fake_set_status(p, id, "stopped")},
 	destroy         = fake_destroy,
 	status          = fake_status,
 	set_tags        = fake_set_tags,
@@ -68,6 +68,7 @@ Fake_Provider :: struct {
 	last_words:  string, // what every machine wrote
 	fail_tags:   bool,
 	fail_destroy: bool,
+	fail_stop:   bool,
 	logs_err:    string,
 	old_tags:    string, // of the first machine, if the list lags behind
 	hold_logs:   bool, // reading that waits while this is set (atomic)
@@ -1492,7 +1493,7 @@ test_daemon_keeps_last_words :: proc(t: ^testing.T) {
 	tick(d)
 	again(d)
 	tick(d)
-	testing.expect_value(t, len(d.heard), 0)
+	testing.expect_value(t, len(d.given_up), 0)
 
 	// One that switches itself off without its job. Only the newest logs of a job stay.
 	d.cfg.pools[0].assign_timeout = 600
@@ -2142,7 +2143,7 @@ test_daemon_kept_while_leaving :: proc(t: ^testing.T) {
 	tick(d)
 	testing.expect_value(t, f.creates, 2) // and now for this one
 
-	// Words that were heard are those of one runner's machine, not of whatever has its id.
+	// A machine that was given up is that of one runner, not whatever has its id.
 	d.history = new(History)
 	d.history.metrics = metrics_make(d.cfg.pools)
 	d.history.batch = new(Event_Batch)
@@ -2154,9 +2155,9 @@ test_daemon_kept_while_leaving :: proc(t: ^testing.T) {
 	clear(&d.kept)
 	append(&fj_fake.jobs, Fj_Job{id = 13, repo_id = 5, handle = "ABC-3", runs_on = {"windows"}, status = "waiting"})
 	f.last_words = "hm"
-	for runner, i in ([]i64{8, 9}) { // the first was heard
+	for runner, i in ([]i64{8, 9}) { // the first was given up
 		append(&f.machines, Fake_Machine{id = "m9", tags = vm_tags("lin", "abc-3", runner, 13, 5, "tpl", 0, context.allocator), status = "stopped"})
-		key_put(&d.heard, "fk/m9", 8)
+		key_put(&d.given_up, "fk/m9", 8)
 		d.cfg.pools[0].keep_failed = 0
 		tick(d)
 		testing.expect_value(t, f.logs_read, i)
@@ -2874,4 +2875,216 @@ test_daemon_kept_can_not_go :: proc(t: ^testing.T) {
 	tick(d)
 	testing.expect_value(t, fake_ids(f), "")
 	testing.expect(t, "fk/m1" in d.kept_gone)
+}
+
+// ---- answers that get lost, and things that fail halfway ----
+
+// memory_history gives the daemon a history in memory.
+@(private = "file")
+memory_history :: proc(t: ^testing.T, d: ^Daemon) -> Db {
+	d.history = new(History)
+	d.history.keep_days = 90
+	d.history.metrics = metrics_make(d.cfg.pools)
+	d.history.batch = new(Event_Batch)
+	err: string
+	d.history.db, err = db_open(":memory:")
+	testing.expect_value(t, err, "")
+	return d.history.db
+}
+
+// A warm machine gets its job's tags, but the launch does not hear of it: the machine must not hold
+// the job until assign_timeout. If it did not get them, it stays warm.
+@(test)
+test_daemon_lost_answer_to_tags :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("losttags", 1)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "m1")
+	good := d.cfg.providers[0].type
+	lossy := new(Provider_Type)
+	lossy^ = good^
+	lossy.set_tags = proc(p: ^Provider, node, id, tags, description: string) -> string {
+		fake_set_tags(p, node, id, tags, description)
+		return "fake: the answer got lost"
+	}
+
+	// It got the tags, and can't be destroyed at first either.
+	d.cfg.providers[0].type = lossy
+	append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "W-1", runs_on = {"linux"}, status = "waiting"})
+	quiet_tick(d)
+	d.cfg.providers[0].type = good
+	testing.expect(t, strings.contains(f.machines[0].tags, "w-1"), f.machines[0].tags)
+	testing.expect(t, len(fj_fake.runners) == 0 && "w-1" in d.backoff)
+	f.fail_destroy = true
+	quiet_tick(d)
+	testing.expect(t, strings.has_prefix(fake_ids(f), "m1"), fake_ids(f))
+	f.fail_destroy = false
+	tick(d)
+	testing.expect(t, !strings.contains(fake_ids(f), "m1"), fake_ids(f))
+	testing.expect_value(t, len(d.given_up), 0)
+	key_drop(&d.backoff, "w-1") // as after RETRY_BACKOFF
+	tick(d)
+	testing.expect_value(t, len(fj_fake.runners), 1) // the job has another machine
+
+	// Nothing got through: the machine is still a warm one, and a later job has it.
+	d, f, fj_fake = fake_daemon("losttags2", 1)
+	tick(d)
+	f.fail_tags = true
+	append(&fj_fake.jobs, Fj_Job{id = 13, repo_id = 5, handle = "W-2", runs_on = {"linux"}, status = "waiting"})
+	quiet_tick(d)
+	f.fail_tags = false
+	key_drop(&d.backoff, "w-2")
+	key_drop(&d.handed_out, "fk/m1") // as after HANDED_OUT_HOLD
+	tick(d)
+	testing.expect(t, strings.contains(f.machines[0].tags, "w-2") && f.machines[0].id == "m1", f.machines[0].tags)
+	tick(d)
+	testing.expect_value(t, f.machines[0].id, "m1") // it was given up with another runner
+}
+
+// A machine whose launch failed and that can't be destroyed goes as soon as it can.
+@(test)
+test_daemon_failed_launch_can_not_go :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("launchstays", 0)
+	append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "L-1", runs_on = {"linux"}, status = "waiting"})
+	f.fail_write, f.fail_stop, f.fail_destroy = "/run/orcjo/job.json", true, true
+	quiet_tick(d)
+	testing.expect(t, fake_ids(f) == "m1" && f.machines[0].status == "running")
+	f.fail_write, f.fail_stop, f.fail_destroy = "", false, false
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "")
+}
+
+// A machine that can't be destroyed keeps its place in the pool, is shown, and ends only once.
+@(test)
+test_daemon_machine_can_not_go :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("stays", 0)
+	d.shared = shared_make(d.cfg)
+	d.cfg.pools[0].max = 1
+	db := memory_history(t, d)
+	append(&f.machines, Fake_Machine{id = "m1", tags = vm_tags("lin", "old-1", 7, 11, 5, "tpl", 0, context.allocator), status = "running"})
+	f.next = 1
+	f.uptime = 4000 // past max_lifetime
+	f.fail_destroy = true
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "OLD-1", runs_on = {"linux"}, status = "running"})
+	append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "NEW-1", runs_on = {"linux"}, status = "waiting"})
+	for _ in 0 ..< 4 {
+		quiet_tick(d)
+		testing.expect_value(t, fake_ids(f), "m1") // max = 1
+		testing.expect_value(t, len(d.shared.cur.machines), 1)
+	}
+	f.fail_destroy = false
+	f.uptime = 1
+	ordered_remove(&fj_fake.jobs, 0)
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "m2") // now the job has its place
+	testing.expect_value(t, d.history.metrics.pools[0].removed[.Max_Lifetime], 1)
+	testing.expect_value(t, d.history.metrics.pools[0].removed[.Finished], 0) // though it was off after the first try
+	n, _ := db_int(db, "SELECT count(*) FROM jobs WHERE handle = 'old-1' AND ended <> 0 AND end_reason NOT LIKE 'finished%'")
+	testing.expect_value(t, n, 1)
+
+	// So do a warm machine and a kept one.
+	for tags, i in ([]string{warm_tags("lin", "older"), kept_tags("lin", "abc-1", 10, 5, "tpl", time.time_to_unix(time.now()) - 5)}) {
+		d, f, fj_fake = fake_daemon(fmt.tprintf("stays-%d", i), 0)
+		d.shared = shared_make(d.cfg)
+		d.cfg.pools[0].max = 1
+		d.cfg.pools[0].keep_failed = 600
+		append(&f.machines, Fake_Machine{id = "m1", tags = strings.clone(tags), status = "stopped"})
+		f.next = 1
+		f.fail_destroy = true
+		append(&fj_fake.jobs, Fj_Job{id = 12, repo_id = 5, handle = "NEW-1", runs_on = {"linux"}, status = "waiting"})
+		context.logger = log.nil_logger()
+		run_tick(d) // without free_all: tags is in the temp allocator
+		run_tick(d)
+		wait_for_launches(d)
+		testing.expect_value(t, fake_ids(f), "m1")
+		testing.expect_value(t, len(d.shared.cur.machines), 1)
+		f.fail_destroy = false
+		run_tick(d)
+		run_tick(d)
+		wait_for_launches(d)
+		testing.expect_value(t, fake_ids(f), "m2")
+	}
+}
+
+// Someone removes a machine while its last words are read, or while it can't be destroyed: that is
+// done later, not forgotten.
+@(test)
+test_daemon_removal_waits_for_machine :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, f, fj_fake := fake_daemon("removewaits", 0)
+	d.shared = shared_make(d.cfg)
+	d.cfg.pools[0].keep_failed = 600
+	d.cfg.pools[0].assign_timeout = 0
+	memory_history(t, d) // without it, no last words are read
+	append(&f.machines, Fake_Machine{id = "m1", tags = vm_tags("lin", "abc-1", 7, 11, 5, "tpl", 0, context.allocator), status = "running"})
+	f.next = 1
+	append(&fj_fake.jobs, Fj_Job{id = 11, repo_id = 5, handle = "ABC-1", runs_on = {"linux"}, status = "waiting"})
+	sync.atomic_store(&f.hold_logs, true)
+	run_tick(d)
+	free_all(context.temp_allocator)
+	testing.expect_value(t, len(d.leaving), 1)
+	removal_ask(d.shared, "fk/m1", "abc-1", "jo")
+	run_tick(d)
+	free_all(context.temp_allocator)
+	testing.expect_value(t, len(d.shared.removals), 1)
+	clear(&fj_fake.jobs)
+	sync.atomic_store(&f.hold_logs, false)
+	wait_for_launches(d)
+	testing.expect(t, "fk/m1" in d.kept) // its pool keeps failed ones
+	f.fail_destroy = true
+	quiet_tick(d)
+	testing.expect_value(t, len(d.shared.removals), 1)
+	f.fail_destroy = false
+	tick(d)
+	testing.expect_value(t, fake_ids(f), "")
+	testing.expect_value(t, len(d.shared.removals), 0)
+}
+
+// What happened while the database could not be written is written later, in order.
+@(test)
+test_daemon_history_catches_up :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	d, _, _ := fake_daemon("catchup", 0)
+	db := memory_history(t, d)
+	record(d, Build_Started{handle = "aa", definition = "lin", provider = "fk"})
+	testing.expect_value(t, write_events(d.history), "")
+	testing.expect_value(t, db_exec(db, "PRAGMA query_only = ON"), "") // as if the disk were full
+	record(d, Launch_Started{job = Fj_Job{id = 1, repo_id = 5, handle = "H-1", runs_on = {"a", "b"}}, pool = "lin", provider = "fk"})
+	record(d, Delivered{handle = "h-1", pool = "lin", machine = "m1"})
+	record(d, Build_Output{handle = "aa", text = "one "})
+	testing.expect(t, write_events(d.history) != "")
+	record(d, Build_Output{handle = "aa", text = "two"})
+	record(d, Build_Ended{handle = "aa", template = "t1", result = .Ok})
+	record(d, Ended{vm = Owned_Vm{id = "m1", pool = "lin", handle = "h-1"}, kind = .Finished, reason = "finished"})
+	testing.expect(t, write_events(d.history) != "")
+	testing.expect_value(t, db_exec(db, "PRAGMA query_only = OFF"), "")
+	testing.expect_value(t, write_events(d.history), "")
+	n, err := db_int(db, "SELECT count(*) FROM builds WHERE handle = 'aa' AND ended <> 0 AND result = 'ok' AND template = 't1' AND log = 'one two'")
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, n, 1)
+	n, err = db_int(db, "SELECT count(*) FROM jobs WHERE handle = 'h-1' AND labels = 'a b' AND delivered <> 0 AND ended <> 0 AND provider = 'fk'")
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, n, 1)
+	testing.expect_value(t, len(d.history.batch.events), 0)
+
+	// The launch frees its node before the event is written.
+	record(d, Launch_Started{job = Fj_Job{id = 2, repo_id = 5, handle = "H-2", runs_on = {"a"}}, pool = "lin", provider = "fk"})
+	node := strings.clone("pve3")
+	record(d, Delivered{handle = "h-2", pool = "lin", machine = "m2", node = node})
+	(transmute([]u8)node)[0] = 'X'
+	testing.expect_value(t, write_events(d.history), "")
+	n, _ = db_int(db, "SELECT count(*) FROM jobs WHERE handle = 'h-2' AND node = 'pve3'")
+	testing.expect_value(t, n, 1)
+
+	// It does not keep them without end.
+	db_exec(db, "PRAGMA query_only = ON")
+	big := make([]u8, UNSAVED_MAX + 1)
+	record(d, Build_Output{handle = "aa", text = string(big)})
+	{
+		context.logger = log.nil_logger()
+		testing.expect(t, write_events(d.history) != "")
+	}
+	testing.expect_value(t, len(d.history.batch.events), 0)
 }

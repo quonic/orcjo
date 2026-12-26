@@ -239,10 +239,8 @@ farewell :: proc(a: ^Farewell) {
 	machine_log_keep(d, words, kept = kept)
 	if kept != 0 {
 		record(d, Ended{vm = o, kind = a.kind, reason = a.reason})
-	} else if !remove_job_vm(d, o, a.kind, a.reason, a.scope) {
-		// The main loop tries again, but has heard its last words.
-		sync.guard(&d.mu)
-		key_put(&d.heard, owned_key(d, o), o.runner_id)
+	} else {
+		remove_job_vm(d, o, a.kind, a.reason, a.scope)
 	}
 }
 
@@ -258,11 +256,24 @@ farewell_done :: proc(a: ^Farewell) {
 	free(a)
 }
 
-// remove_job_vm destroys a job's machine and deletes its runner. Any thread. Returns false if the
-// machine is still there.
+// remove_job_vm ends a job's machine: it notes why, destroys it and deletes its runner. Any thread.
+// Returns false if the machine is still there: then it is given up, and only destroy_job_vm is left
+// to do.
 remove_job_vm :: proc(d: ^Daemon, o: Owned_Vm, kind: End_Kind, reason, scope: string) -> (gone: bool) {
 	record(d, Ended{vm = o, kind = kind, reason = reason})
-	gone = destroy_vm(d, o.provider, o.node, o.id, o.status == "running")
+	return destroy_job_vm(d, o, scope)
+}
+
+// destroy_job_vm destroys a job's machine and deletes its runner, or gives the machine up if it can't
+// be destroyed. Any thread.
+destroy_job_vm :: proc(d: ^Daemon, o: Owned_Vm, scope: string) -> (gone: bool) {
+	key := owned_key(d, o)
+	if gone = destroy_vm(d, o.provider, o.node, o.id, o.status == "running"); gone {
+		sync.guard(&d.mu)
+		key_drop(&d.given_up, key)
+	} else {
+		give_up(d, key, o.runner_id)
+	}
 	if o.runner_id != 0 {
 		if err := fj_delete_runner(d.fj, scope, o.runner_id); err != "" {
 			log.warnf("deleting runner %d: %s", o.runner_id, err)
