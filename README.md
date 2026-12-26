@@ -39,12 +39,11 @@ minor version may need a change to `orcjo.ini`, and its release notes say so.
 
 ## Build
 
-Needs the [Odin](https://odin-lang.org/) compiler, libcurl and SQLite (Fedora: `sqlite-devel`,
+Needs the [Odin](https://odin-lang.org/) compiler, `dev-2026-12a` or later, libcurl and SQLite (Fedora: `sqlite-devel`,
 Debian and Ubuntu: `libsqlite3-dev`).
 
-The web interface uses `core:http/server`, which is newer than Odin `dev-2026-12`. Until the next
-release, build with Odin's master branch at commit `534c79eed` or later. `deploy/install.sh` uses
-the compiler that the environment variable `ODIN` names.
+Older releases of Odin lack `core:http/server`, which the web interface uses. `deploy/install.sh`
+uses the compiler that the environment variable `ODIN` names.
 
 ```sh
 mkdir -p build
