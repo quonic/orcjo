@@ -90,6 +90,8 @@ table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nu
 th { text-align: left; font-size: 13px; font-weight: 500; color: var(--ink-2); padding: 0 16px 6px 0; white-space: nowrap; }
 td { padding: 9px 16px 9px 0; border-top: 1px solid var(--line); vertical-align: top; }
 th:last-child, td:last-child { padding-right: 0; }
+/* The column of links and buttons, the one without a title, stays in view when a table scrolls sideways. */
+.scroll table:has(th:last-child:empty) :is(th, td):last-child { position: sticky; right: 0; padding-left: 12px; background: var(--surface); white-space: nowrap; }
 td small { display: inline-block; }
 td small.why { display: block; max-width: 60ch; overflow-wrap: anywhere; }
 td small.error { display: block; color: var(--error-ink); max-width: 60ch; overflow-wrap: anywhere; }
