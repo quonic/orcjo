@@ -265,7 +265,7 @@ render_templates :: proc(s: ^Shared_Snapshot, builds: []Build_Row, z: Zone, now:
 			case marked: state = badge(.Neutral, "Being set aside" if mark.reject else "Being taken back")
 			case t.state == .Used: state = badge(.Good, "In use")
 			case t.state == .Rejected: state = badge(.Warning, "Set aside")
-			case t.state == .Replaced: state = badge(.Neutral, "Replaced by a newer one")
+			case t.state == .Replaced: state = badge(.Neutral, "Replaced")
 			case: state = badge(.Neutral, "Not used")
 			}
 			html(&b, `</td><td>{}</td><td>`, state)
